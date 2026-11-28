@@ -75,6 +75,8 @@ from exp.lib.sigreg import sigreg
 from exp.vision.compose import from_dict
 from exp.vision.iid import draw_lags
 from exp.vision.jepa import (
+    PRED_BLOCKS,
+    PRED_WIDTH,
     W_SEED,
     JEPAModules,
     Mix,
@@ -247,7 +249,13 @@ def draw_spacings(b: int, arm: Arm, s_max: int, gen: torch.Generator) -> Tensor:
 
 
 def build_fnd(
-    conf: RunConf, *, seed: int, token_dim: int = TOKEN_DIM, tubelet: int = TUBELET
+    conf: RunConf,
+    *,
+    seed: int,
+    token_dim: int = TOKEN_DIM,
+    tubelet: int = TUBELET,
+    pred_width: int = PRED_WIDTH,
+    pred_blocks: int = PRED_BLOCKS,
 ) -> JEPAModules:
     r"""The foundation's JEPA of ``conf`` (module docstring) on
     ``conf.device``: ``build_jepa`` of the fixed $R$ (d = ``token_dim``),
@@ -255,14 +263,22 @@ def build_fnd(
     ``tubelet`` frames drawn from ``seed + EMBED_SEED`` (LeCun's truncated
     normal, zero bias; ``models._init_vit``'s rule, the input of muP), and
     the square $W$ ``(D, D)`` of ``W_SEED``, $D = |\Omega|\,d$. The blocks
-    and the predictor are V18c's of ``seed``.
+    and the predictor (``pred_width``, ``pred_blocks``) are V18c's of
+    ``seed``.
 
     Raises:
         ValueError: The stack is no whole number of tubelets, or as
             ``build_jepa``.
     """
     m, t = conf.model, conf.data.tours
-    mods = build_jepa(conf, seed=seed, token_dim=token_dim, proj="fixed")
+    mods = build_jepa(
+        conf,
+        seed=seed,
+        token_dim=token_dim,
+        proj="fixed",
+        pred_width=pred_width,
+        pred_blocks=pred_blocks,
+    )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed + EMBED_SEED)
         embed = TubeletEmbed(
@@ -464,6 +480,8 @@ def load_fnd(path: Path, device: str) -> tuple[RunConf, dict[str, Any], JEPAModu
         seed=conf.seed,
         token_dim=settings["token_dim"],
         tubelet=settings["tubelet"],
+        pred_width=settings["predictor"]["width"],
+        pred_blocks=settings["predictor"]["blocks"],
     )
     ckpt.load_eval(path, mods.modules())
     return conf, settings, mods

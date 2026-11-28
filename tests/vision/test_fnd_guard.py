@@ -57,6 +57,7 @@ from exp.vision.fnd_jepa import (
     load_fnd,
     time_r2 as jepa_time_r2,
 )
+from exp.vision.jepa import PRED_BLOCKS, PRED_WIDTH
 from tests.vision.test_fnd_jepa import FRAMES, GRID, SIZE, TIMES, conf_of, stacks
 
 _F64 = torch.float64
@@ -248,7 +249,12 @@ def checkpoint(tmp_path):
     (run / "config.yaml").write_text(
         yaml.safe_dump(to_dict(replace(conf, device="cpu")))
     )
-    (run / "jepa.json").write_text(json.dumps({"token_dim": TOKEN_DIM, "tubelet": 2}))
+    settings = {
+        "token_dim": TOKEN_DIM,
+        "tubelet": 2,
+        "predictor": {"width": PRED_WIDTH, "blocks": PRED_BLOCKS},
+    }
+    (run / "jepa.json").write_text(json.dumps(settings))
     path = ckpt.save_eval(run, program="fnd", group="iid", t=12.8, frame=128,
                           modules=mods.modules())  # fmt: skip
     return str(path)

@@ -356,6 +356,22 @@ class TestModules:
         assert jepa_mup_roles(mods)[w] == "input"
         assert jepa_mup_lr(mods, 128)[w] == 1.0
 
+    @pytest.mark.parametrize("width,blocks", [(512, 2), (128, 1)])
+    def test_the_predictors_size_and_mups_rate_of_its_width(self, width, blocks):
+        mods = build_fnd(conf_of(), seed=0, pred_width=width, pred_blocks=blocks)
+        pred = mods.predictor
+        assert isinstance(pred, Predictor)
+        assert len(pred.blocks) == blocks
+        assert pred.out.in_features == width and pred.out.out_features == TOKEN_DIM
+        first = pred.blocks[0]
+        assert isinstance(first, Block)
+        assert first.qkv.weight.shape == (3 * width, width)
+        # Adam's muP: k^-1 for the hidden and the output matrices, k = width / 256
+        lr = jepa_mup_lr(mods, 128)
+        assert lr[first.fc1.weight] == pytest.approx(256 / width)
+        assert lr[pred.out.weight] == pytest.approx(256 / width)
+        assert lr[pred.mask_token] == 1.0
+
     def test_the_attention_is_the_blocks(self):
         mods = build_fnd(conf_of(), seed=0)
         block = block_of(mods)
@@ -569,9 +585,10 @@ class TestSigRegPenalties:
 # -- the code of a checkpoint ---------------------------------------------------
 
 
-def test_the_code_of_a_checkpoint_is_its_target_side(tmp_path):
+@pytest.mark.parametrize("width,blocks", [(256, 4), (128, 1)])
+def test_the_code_of_a_checkpoint_is_its_target_side(tmp_path, width, blocks):
     conf = conf_of(seed=4)
-    mods = build_fnd(conf, seed=4)
+    mods = build_fnd(conf, seed=4, pred_width=width, pred_blocks=blocks)
     with torch.no_grad():
         for p in mods.parameters():
             p.add_(0.01 * torch.randn_like(p))
@@ -580,7 +597,12 @@ def test_the_code_of_a_checkpoint_is_its_target_side(tmp_path):
     (run / "config.yaml").write_text(
         yaml.safe_dump(to_dict(replace(conf, device="cuda")))
     )
-    (run / "jepa.json").write_text(json.dumps({"token_dim": TOKEN_DIM, "tubelet": 2}))
+    settings = {
+        "token_dim": TOKEN_DIM,
+        "tubelet": 2,
+        "predictor": {"width": width, "blocks": blocks},
+    }
+    (run / "jepa.json").write_text(json.dumps(settings))
     path = ckpt.save_eval(
         run, program="fnd", group="iid", t=12.8, frame=128, modules=mods.modules()
     )

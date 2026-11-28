@@ -550,6 +550,8 @@ def build_jepa(
     checkpoint_blocks: bool = False,
     proj: str = "learned",
     latent_dim: int | None = None,
+    pred_width: int = PRED_WIDTH,
+    pred_blocks: int = PRED_BLOCKS,
 ) -> JEPAModules:
     r"""The JEPA of ``conf.model`` (a ViT) on ``conf.device``, $d$ =
     ``token_dim``: the encoder of ``build_vae(conf, seed=seed)`` (muP's
@@ -557,7 +559,8 @@ def build_jepa(
     ``checkpoint_blocks``); $P$ of ``proj`` (``PROJ_KINDS``): ``"learned"``
     drawn from ``seed + PROJ_SEED``, ``"fixed"`` the $R$ of ``R_SEED``
     (module docstring, whatever ``seed``); the predictor drawn from ``seed +
-    PREDICTOR_SEED`` (on the CPU, the global RNG left as it was); with
+    PREDICTOR_SEED`` (on the CPU, the global RNG left as it was; width
+    ``pred_width``, ``pred_blocks`` blocks); with
     ``latent_dim`` $D$, ``mix`` $W$ ``(D, T d)`` of ``W_SEED``. In muP the
     output matrices of a learned $P$ and ``embed`` are drawn of LeCun's std
     times $k_w^{-1/2}$. The encoder depends on neither ``token_dim`` nor
@@ -586,7 +589,13 @@ def build_jepa(
         else:
             projection = FixedProj(gaussian_projection(token_dim, m.width, R_SEED))
         torch.manual_seed(seed + PREDICTOR_SEED)
-        predictor = Predictor(width_in=m.width, grid=grid, out_dim=token_dim)
+        predictor = Predictor(
+            width_in=m.width,
+            grid=grid,
+            dim=pred_width,
+            depth=pred_blocks,
+            out_dim=token_dim,
+        )
         _init_predictor(predictor)
     if m.param == "mup":
         k = m.width / BASE_WIDTH
@@ -647,14 +656,14 @@ def jepa_mup_lr(mods: JEPAModules, width: int) -> dict[Tensor, float]:
     its role's exponent $e$ (Adam's: $-1$ for the hidden and the output
     matrices, 0 for the inputs and the vectors), $k$ = ``width`` /
     ``BASE_WIDTH`` for the encoder, $P$ and ``embed`` (of the encoder's
-    width), $k$ = ``PRED_WIDTH`` / ``BASE_WIDTH`` = 1 for the rest of the
-    predictor."""
+    width), $k$ = the predictor's width / ``BASE_WIDTH`` for the rest of the
+    predictor (1 at ``PRED_WIDTH``)."""
     roles = jepa_mup_roles(mods)
     pred = mods.predictor
     assert isinstance(pred, Predictor)  # jepa_mup_roles checked it
     of_width = {id(p) for p in (*mods.encoder.parameters(), *mods.proj.parameters())}
     of_width |= {id(p) for p in pred.embed.parameters()}
-    k_w, k_p = width / BASE_WIDTH, PRED_WIDTH / BASE_WIDTH
+    k_w, k_p = width / BASE_WIDTH, pred.out.in_features / BASE_WIDTH
     return {
         p: (k_w if id(p) in of_width else k_p) ** LR_EXPONENT[role]
         for p, role in roles.items()

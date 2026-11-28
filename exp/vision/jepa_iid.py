@@ -132,7 +132,7 @@ from exp.vision.jepa import (
     time_masks,
 )
 from exp.vision.schema import ModelConf, OptimConf, RunConf
-from exp.vision.schema.model import HEAD_DIM
+from exp.vision.schema.model import HEAD_DIM, SIZES
 
 __all__ = [
     "DELTA_SEED",
@@ -500,11 +500,16 @@ def train_fnd(
     checkpoint_blocks: bool = False,
     val_count: int = 512,
     held_count: int = 1024,
+    token_dim: int = fnd_jepa.TOKEN_DIM,
+    pred_width: int = PRED_WIDTH,
+    pred_blocks: int = PRED_BLOCKS,
 ) -> None:
-    """Learn the foundation's ``arm`` (module docstring) into ``out``: the
+    r"""Learn the foundation's ``arm`` (module docstring) into ``out``: the
     files of ``train``, its rows, and ``val.jsonl`` of ``val_count`` and
     ``held_count`` stacks (``fnd_val.val_set``; ``fnd_val.VAL_COUNT`` and
-    ``HELD_COUNT`` by default).
+    ``HELD_COUNT`` by default). $d$ is ``token_dim`` ($W$ square, $D =
+    |\Omega| d$), the predictor of width ``pred_width`` and ``pred_blocks``
+    blocks.
 
     Raises:
         ValueError: ``arm`` is not of ``fnd_jepa.ARMS``, ``lam`` is not in
@@ -523,7 +528,7 @@ def train_fnd(
     the = fnd_jepa.ARMS[arm]
     dev = torch.device(conf.device)
     t, m = conf.data.tours, conf.model
-    tubelet, token_dim = fnd_jepa.TUBELET, fnd_jepa.TOKEN_DIM
+    tubelet = fnd_jepa.TUBELET
     times, grid = t.frames // tubelet, t.size // m.patch
     tokens_count = times * grid * grid
     d = tokens_count * token_dim  # D, W square
@@ -556,9 +561,9 @@ def train_fnd(
         "checkpoint_blocks": checkpoint_blocks,
         "directions": directions_count,
         "predictor": {
-            "width": PRED_WIDTH,
-            "blocks": PRED_BLOCKS,
-            "heads": PRED_WIDTH // HEAD_DIM,
+            "width": pred_width,
+            "blocks": pred_blocks,
+            "heads": pred_width // HEAD_DIM,
         },
         "lr": lr,
         "steps": steps,
@@ -584,7 +589,14 @@ def train_fnd(
     settings["provenance"] = {k: v for k, v in prov.items() if k != "settings"}
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.yaml").write_text(yaml.safe_dump(to_dict(conf), sort_keys=False))
-    mods = fnd_jepa.build_fnd(conf, seed=seed, token_dim=token_dim, tubelet=tubelet)
+    mods = fnd_jepa.build_fnd(
+        conf,
+        seed=seed,
+        token_dim=token_dim,
+        tubelet=tubelet,
+        pred_width=pred_width,
+        pred_blocks=pred_blocks,
+    )
     opt = _optimizer(mods, conf, lr)
     params = mods.parameters()
     units = Units(conf, root, "all", seed=seed + DRAW_SEED)
@@ -698,7 +710,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--warmup", type=int, default=1000)
     ap.add_argument("--directions", type=int, default=DIRECTIONS, help="M")
     ap.add_argument("--patch", type=int, help="instead of the config's model.patch")
-    ap.add_argument("--token-dim", type=int, default=TOKEN_DIM, help="d")
+    ap.add_argument("--size", choices=SIZES, help="instead of the config's model.size")
+    ap.add_argument("--pred-width", type=int, default=PRED_WIDTH)
+    ap.add_argument("--pred-blocks", type=int, default=PRED_BLOCKS)
+    ap.add_argument(
+        "--token-dim",
+        type=int,
+        help=f"d (default: {TOKEN_DIM}, the foundation's {fnd_jepa.TOKEN_DIM})",
+    )
     ap.add_argument(
         "--sigreg-on", choices=SIGREG_ON, default="flat", help="SIGReg's data point"
     )
@@ -740,6 +759,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         d["seed"] = args.seed
     if args.patch is not None:
         d["model"]["patch"] = args.patch
+    if args.size is not None:
+        d["model"]["size"] = args.size
     conf = from_dict(d)
     root = tours_root(conf.data.tours.data_version) if args.root is None else args.root
     if args.arm is not None:
@@ -757,6 +778,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             directions_count=args.directions,
             log_every=args.log_every,
             checkpoint_blocks=args.checkpoint_blocks,
+            token_dim=fnd_jepa.TOKEN_DIM if args.token_dim is None else args.token_dim,
+            pred_width=args.pred_width,
+            pred_blocks=args.pred_blocks,
         )
         return
     if args.mask_ratio is None:
@@ -773,7 +797,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         warmup=args.warmup,
         directions_count=args.directions,
         log_every=args.log_every,
-        token_dim=args.token_dim,
+        token_dim=TOKEN_DIM if args.token_dim is None else args.token_dim,
         sigreg_on=args.sigreg_on,
         checkpoint_blocks=args.checkpoint_blocks,
         proj=args.proj,
