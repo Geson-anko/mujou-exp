@@ -405,6 +405,7 @@ def fnd_terms(
     times: int,
     ell: Tensor | None = None,
     again: bool = False,
+    stop_grad: bool = False,
 ) -> dict[str, Tensor]:
     r"""The loss of the stacks ``x`` u8 ``(B, n, 3, H, W)`` under the masks
     ``hidden`` ``(B, |Ω|)`` (``draw_masks``) and SIGReg's directions ``dirs``
@@ -413,7 +414,9 @@ def fnd_terms(
     coordinates), ``sigreg`` $S$ of $z$; detached, each stack's error
     ``per`` ``(B,)``, the target side's tokens ``tokens`` $t$ ``(B, |Ω|,
     d)`` and the codes ``z`` ``(B, D)``. ``ell`` the scales of
-    ``complete``; ``again`` of ``encode``."""
+    ``complete``; ``again`` of ``encode``. With ``stop_grad`` the prediction's
+    error takes no gradient through its targets $t$ (SIGReg's still does
+    through $z$); the values are the same."""
     mix = mods.mix
     assert mix is not None  # build_fnd's
     images = early_fusion(x)
@@ -422,7 +425,8 @@ def fnd_terms(
     keep, valid, slot = context_index(hidden)
     context = encode(mods, images, heads, keep, valid, again=again)
     t_hat = complete(mods, context, slot, hidden, times, ell)
-    err = (t_hat - t).square().mean(-1)  # (B, |Ω|)
+    target = t.detach() if stop_grad else t
+    err = (t_hat - target).square().mean(-1)  # (B, |Ω|)
     per = (err * hidden).sum(1) / hidden.sum(1)
     pred = per.mean()
     s = sigreg(z, z[:0], dirs)

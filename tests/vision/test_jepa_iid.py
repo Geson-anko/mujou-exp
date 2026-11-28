@@ -420,11 +420,12 @@ class TestArms:
 
     def test_the_sizes_are_recorded_and_the_checkpoint_reloads(self, root, tmp_path):
         flags = ("--size", "M", "--token-dim", "8")
-        flags += ("--pred-width", "128", "--pred-blocks", "1")
+        flags += ("--pred-width", "128", "--pred-blocks", "1", "--stop-grad")
         out = fnd_run(root, tmp_path, "z", "--arm", "S1", "--steps", "1", *flags)
         settings = json.loads((out / "jepa.json").read_text())
         assert settings["token_dim"] == 8 and settings["latent_dim"] == 64 * 8
         assert settings["predictor"] == {"width": 128, "blocks": 1, "heads": 2}
+        assert settings["stop_grad"] is True
         conf, _, mods = load_fnd(ckpt.eval_path(out, 0.4), "cpu")
         assert conf.model.size == "M" and conf.model.blocks == 2
         saved = torch.load(ckpt.eval_path(out, 0.4), weights_only=True)["modules"]

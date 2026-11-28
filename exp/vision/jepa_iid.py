@@ -503,13 +503,14 @@ def train_fnd(
     token_dim: int = fnd_jepa.TOKEN_DIM,
     pred_width: int = PRED_WIDTH,
     pred_blocks: int = PRED_BLOCKS,
+    stop_grad: bool = False,
 ) -> None:
     r"""Learn the foundation's ``arm`` (module docstring) into ``out``: the
     files of ``train``, its rows, and ``val.jsonl`` of ``val_count`` and
     ``held_count`` stacks (``fnd_val.val_set``; ``fnd_val.VAL_COUNT`` and
     ``HELD_COUNT`` by default). $d$ is ``token_dim`` ($W$ square, $D =
     |\Omega| d$), the predictor of width ``pred_width`` and ``pred_blocks``
-    blocks.
+    blocks; ``stop_grad`` that of ``fnd_jepa.fnd_terms``.
 
     Raises:
         ValueError: ``arm`` is not of ``fnd_jepa.ARMS``, ``lam`` is not in
@@ -558,6 +559,7 @@ def train_fnd(
             "split": "first half short, the rest long",
         },
         "lam": lam,
+        "stop_grad": stop_grad,
         "checkpoint_blocks": checkpoint_blocks,
         "directions": directions_count,
         "predictor": {
@@ -663,6 +665,7 @@ def train_fnd(
                 times=times,
                 ell=ell,
                 again=checkpoint_blocks,
+                stop_grad=stop_grad,
             )
             opt.zero_grad(set_to_none=True)
             terms["loss"].backward()
@@ -713,6 +716,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--size", choices=SIZES, help="instead of the config's model.size")
     ap.add_argument("--pred-width", type=int, default=PRED_WIDTH)
     ap.add_argument("--pred-blocks", type=int, default=PRED_BLOCKS)
+    ap.add_argument(
+        "--stop-grad", action="store_true", help="no gradient through the targets"
+    )
     ap.add_argument(
         "--token-dim",
         type=int,
@@ -781,6 +787,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             token_dim=fnd_jepa.TOKEN_DIM if args.token_dim is None else args.token_dim,
             pred_width=args.pred_width,
             pred_blocks=args.pred_blocks,
+            stop_grad=args.stop_grad,
         )
         return
     if args.mask_ratio is None:

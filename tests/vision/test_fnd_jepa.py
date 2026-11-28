@@ -447,6 +447,26 @@ class TestLoss:
             > 0
         )
 
+    def test_the_stop_gradient_keeps_the_values_and_cuts_the_target_side(self):
+        # with the stop-gradient and lam = 0 the hidden tubelets' pixels reach
+        # the loss only through the targets (P4), so their gradient is 0
+        mods = build_fnd(conf_of(), seed=0)
+        x = (stacks(2).float() / 255).requires_grad_()
+        hidden = masks(2)
+        dirs = directions(8, 1024, torch.Generator().manual_seed(0))
+        cut = fnd_terms(
+            mods, x, hidden, dirs, 0.0, heads=2, times=TIMES, stop_grad=True
+        )
+        full = fnd_terms(mods, x, hidden, dirs, 0.0, heads=2, times=TIMES)
+        torch.testing.assert_close(cut["loss"], full["loss"])
+        cut["loss"].backward()
+        assert x.grad is not None
+        per = hidden.reshape(2, TIMES, GRID, GRID).repeat_interleave(2, 1)
+        pix = per.repeat_interleave(PATCH, 2).repeat_interleave(PATCH, 3)
+        hid = x.grad.permute(0, 2, 1, 3, 4)[pix[:, None].expand(-1, 3, -1, -1, -1)]
+        assert torch.equal(hid, torch.zeros_like(hid))
+        assert x.grad.abs().sum() > 0  # the context side still learns
+
     def test_checkpointing_gives_the_same_gradient(self):
         x, hidden = stacks(2), masks(2)
         dirs = directions(8, 1024, torch.Generator().manual_seed(0))
