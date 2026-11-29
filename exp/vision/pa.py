@@ -60,8 +60,9 @@ decoding from $\mu$).
 
 **The codes of a checkpoint** (``fnd_dyn encode --places <name> <fn> <ckpt>
 --pca --hires-data <dv>``): ``h_fn`` (PA: the 128 px stacks -> the VAE's
-tokens -> the encoder of every token, no mask, ``(B, 256 w)``) and
-``vae_fn`` (``vae``: the VAE's tokens, ``(B, 8192)``)::
+tokens -> the encoder of every token, no mask, ``(B, 256 w)``; of
+``<PA's ckpt>,<VAE's ckpt>`` the encoder of one on the tokens of the other)
+and ``vae_fn`` (``vae``: the VAE's tokens, ``(B, 8192)``)::
 
     python -m exp.vision.pa --hires-data <dv> --shape t16c32 --arm S1 --lr 1e-4 \
         --steps 6000 --out runs/vae-pa/t16c32-S1-lr1e-4 [--batch 128] [--seed 0] \
@@ -547,11 +548,17 @@ def h_fn(arg: str, device: str) -> Callable[[Tensor], Tensor]:
     to the encoder's every token $\mathrm{vec}(h)$ ``(B, |Ω| w)`` float32
     of the checkpoint ``arg``, its input the tokens of the same checkpoint's
     VAE (``tok_vae.tokens``), no mask, ``fnd_jepa.EVAL_BATCH`` at a time.
+    ``arg`` = ``"<PA's ckpt>,<VAE's ckpt>"`` takes the encoder of the first
+    and the VAE of the second (the descriptive control of step 0's encoder
+    on a later step's tokens).
 
     Raises:
         ValueError: (of a call) The stacks are not of ``SIZE`` px.
     """
-    conf, _, vae, mods = load(Path(arg), device)
+    pa_path, _, vae_path = arg.partition(",")
+    conf, _, vae, mods = load(Path(pa_path), device)
+    if vae_path:
+        vae = load(Path(vae_path), device)[2]
     heads = conf.model.head_count
 
     @torch.no_grad()

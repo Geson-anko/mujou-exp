@@ -17,6 +17,7 @@ from torch.nn import functional as F
 from exp.lib.video_io import U8Reader
 from exp.vision import fnd_jepa, tok_vae
 from exp.vision.compose import from_dict, to_dict
+from exp.vision.fnd_jepa import encode
 from exp.vision.fnd_val import val_set
 from exp.vision.hi128 import hires_conf
 from exp.vision.jepa_iid import v16_config
@@ -210,6 +211,15 @@ class TestRun:
         torch.testing.assert_close(code, tok_vae.tokens(vae, x).flatten(1))
         assert code.shape == (1, 8192)
         assert h_fn(str(ck), "cpu")(x).shape == (1, 256 * PA_WIDTH)
+        # the encoder of step 0 on the tokens of step 3 (the control)
+        first = sorted((out / "ckpt").iterdir())[0]
+        assert first != ck
+        conf0, _, _, mods0 = load(first, "cpu")
+        want = encode(mods0, tok_vae.tokens(vae, x), conf0.model.head_count)
+        mixed = h_fn(f"{first},{ck}", "cpu")(x)
+        torch.testing.assert_close(mixed, want.flatten(1), rtol=0, atol=0)
+        assert torch.equal(h_fn(f"{ck},{ck}", "cpu")(x), h_fn(str(ck), "cpu")(x))
+        assert not torch.equal(mixed, h_fn(str(first), "cpu")(x))
         for fn in (h_fn, vae_fn):
             with pytest.raises(ValueError, match="--hires-data"):
                 fn(str(ck), "cpu")(x[..., :64, :64])
