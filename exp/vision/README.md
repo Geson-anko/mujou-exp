@@ -6814,13 +6814,16 @@ V19 の値を見る前に書く。
 python -m exp.vision.hi128 check --lo ad6e56b5995e --hi 5e80d07769f5 --out <dir>/p0-check.json
 # P1: VAE と PA の同時の学習（形 t16c32 / t8c8 × 腕 T0 / S1 × lr 1e-4 / 1e-3）
 python -m exp.vision.pa --hires-data 5e80d07769f5 --shape t16c32 --arm S1 --lr 1e-4 \
-    --out <run> [--steps 6000] [--batch 128] [--seed 0] [--device cuda]
+    --out <run> --checkpoint-blocks [--steps 6000] [--batch 128] [--seed 0] [--device cuda]
 # 評価: 同じ checkpoint から 2 つの符号を作る（それ以外は作り直しと同じ encode・lin・content）
 python -m exp.vision.fnd_dyn encode --config <v18c run> --sets <v18c-tlin> --out <eval> \
     --device cuda --places <name> exp.vision.pa:h_fn <run>/ckpt/<t>.pt --pca \
     --hires-data 5e80d07769f5    # PA（step 0 が init-h）
 python -m exp.vision.fnd_dyn encode ... --places <name> exp.vision.pa:vae_fn \
     <run>/ckpt/<t>.pt --pca --hires-data 5e80d07769f5    # vae
+# 記述の対照 init-h@vae: step 0 の PA のエンコーダに、step 6000 の VAE の μ を通す
+python -m exp.vision.fnd_dyn encode ... --places <name> exp.vision.pa:h_fn \
+    <run>/ckpt/<step 0>.pt,<run>/ckpt/<step 6000>.pt --pca --hires-data 5e80d07769f5
 ```
 
 **計画に書いていない細部で決めたこと**
@@ -6836,4 +6839,50 @@ python -m exp.vision.fnd_dyn encode ... --places <name> exp.vision.pa:vae_fn \
 - **PA のマスク**: 計画書のとおり、`fnd_jepa.draw_masks`（batch の前半が short、後半が long）を使った。錨の VJEPA は、1 つの stack に両方のマスクを掛けていた（`masks="both"`）。PA はそれに合わせていない
 - **checkpoint と検証**: checkpoint は VAE と PA を 1 つのファイルに入れる（step 0・1000・2000・4000・6000）。`val.jsonl` は、検証の動画の `fnd_val` と同じ場所とマスク（seed 4301、512 stack）を 128 px で読む。64 px の `fnd_val.val_set` と同じ stack・同じマスクになることは、テストで確かめた。この 512 stack で、VAE について次を書く: 負の ELBO（1 stack あたり、nats）・NLL・KL・μ から復号した像の MSE（値ごと、的は $(x + \frac12)/256$）・チャネルごとの KL の平均と、それが 0.01 nat を超えるチャネルの数（雑音は seed 4311）。同じ stack で、PA の損失・`val_rel`（隠したトークンでの $\sum \lVert \hat y - y \rVert^2 / \sum \lVert y - \bar y_\omega \rVert^2$、`recipe.val_rows` と同じ定義）・`y_var` を書く。平均トークンの実効ランクは、等間隔に置いた 1024 stack で求める。再構成の像（`recon/<step>.png`）は、そのうち 4 stack の元と、μ からの復号である
 - **2 つの符号**: `pa:h_fn` は、checkpoint の VAE の μ を 2×2 でまとめた 256 トークンを、マスクなしで PA のエンコーダに通した出力（256 × 1024）である。`pa:vae_fn` は、同じ checkpoint の VAE の μ の同じトークン（8192 次元）である。どちらも 128 px でない stack を渡されたら止める
-- **GPU のメモリ**: batch 128 で VAE の conv の活性化（t16c32 で 32768 個、t8c8 で 131072 個の tubelet）と PA を合わせて 4090 の 24 GB に収まるかは、まだ測っていない。`train.jsonl` の `max_mem` で確かめる
+- **GPU のメモリ**: 下の CUDA の試走で測った。S1 は、エンコーダのブロックを backward で計算し直さないと 4090 に載らない。そのため、P1 の 8 本は全て `--checkpoint-blocks` で回す（作り直しの `recipe --checkpoint-blocks` と同じ仕組みで、値は変わらない）
+- **記述の対照 `init-h@vae`**（計画書 9.3、値を見る前に足した）: `pa:h_fn` に `<PA の ckpt>,<VAE の ckpt>` を渡すと、前者のエンコーダに後者の VAE のトークンを通す。PA が `vae` を超えたとき、それが PA の学習によるのか、学習前の ViT を学習済みの $\mu$ に通しただけの効果なのかを分けるために読む。判定には使わない
+- **$\mu$ の尺度**: KL の項によって $\mu$ の尺度が 1 以下に収まるというのは予想で、保証ではない（計画書 2.2 節）。的の尺度は `val.jsonl` の `y_var` で確かめる
+
+### P0 の確かめ（計画書 9.2）
+
+snapshot `bc30e1a16a8c`（mujou `5aa37738dd04`）で、std-00 のコンテナの CPU で回した。64 px は `ad6e56b5995e`、128 px は `5e80d07769f5`、動画ごとに 200 フレーム（seed 9201）。記録は NAS の `/nas/geson/mujou-exp/runs/vae-pa/p0/p0-check.json`。
+
+**合格（`ok=True`、欠けた動画なし）。P1 に進む。**
+
+| 動画 | フレームの数（64 / 128） | 比べた隣 | 不合格 | `d_same`（階調） | `margin_min`（階調） |
+| -- | -- | -- | -- | -- | -- |
+| Amsterdam | 49126 / 49126 | 392 | 0 | 1.344 | 1.961 |
+| Bangkok | 105000 / 105000 | 400 | 0 | 1.527 | 1.677 |
+| Chiang_Mai | 40752 / 40752 | 393 | 0 | 1.256 | 1.393 |
+| Istanbul | 40800 / 40800 | 400 | 0 | 1.463 | 2.786 |
+| Kuala_Lampur | 43700 / 43700 | 396 | 0 | 1.201 | 1.395 |
+| Singapore | 58004 / 58004 | 397 | 0 | 1.160 | 1.449 |
+| Stockholm | 39895 / 39895 | 385 | 0 | 1.329 | 1.151 |
+| Venice | 65999 / 65999 | 391 | 0 | 1.587 | 1.680 |
+| Wildlife | 36074 / 36074 | 268 | 0 | 1.998 | 0.971 |
+| Zurich | 38996 / 38996 | 396 | 0 | 1.173 | 1.364 |
+
+- (a) フレームの数は全ての動画で一致した。(b) 同じフレームとの差 `d_same` は、全ての動画・全てのフレームで、動く隣との差より小さかった（`margin_min` > 0）
+- `d_same` は 1.2〜2.0 階調で、0 ではない。色の変換の順序による差で、計画書 9.2 節のとおり不合格にしない
+- **encode の止め（`hi128.check_places`、閾値は 2 階調）で足りるか**: 実際の参照の stack（`fill_sets` の `fit`、5998 個。Amsterdam 4905 個・Bangkok 1093 個）では、64 px に縮めた像と 64 px の stack との平均の差は 1.388 階調だった（Amsterdam 1.355、Bangkok 1.538）。閾値まで 0.6 階調の余裕があり、正しいデータで止まることはない。ただし、Wildlife の `d_same` は 1.998 で、閾値とほぼ同じである。参照の stack が Wildlife だけから来るような設定に変えるときは、この止めを見直す（記録は `p0/ref-diff.json`）
+
+### CUDA の試走（P1 の前）
+
+snapshot `bc30e1a16a8c`（`--checkpoint-blocks` なし）と `387da40d8745`（あり）で、std-00〜03 の 4090 に 1 本ずつ置いた。batch 128、20 step、lr $10^{-4}$、warmup 1、検証は既定の数（512 stack・1024 stack）。記録は NAS の `/nas/geson/mujou-exp/runs/vae-pa/trial/`。
+
+| 形 | 腕 | `--checkpoint-blocks` | `max_mem`（GiB） | nvidia-smi の最大（MiB） | 1 step（秒） |
+| -- | -- | -- | -- | -- | -- |
+| t16c32 | S1 | なし | OOM（24 GB を超える） | — | — |
+| t8c8 | S1 | なし | OOM | — | — |
+| t16c32 | T0 | なし | 22.48 | 23673 | 0.63 |
+| t8c8 | T0 | なし | 21.48 | 22699 | 0.82 |
+| t16c32 | S1 | あり | 17.82 | 20393 | 0.75 |
+| t8c8 | S1 | あり | 16.82 | 19437 | 0.95 |
+| t16c32 | T0 | あり | 17.67 | 20213 | 0.66 |
+| t8c8 | T0 | あり | 16.67 | 18777 | 0.85 |
+
+- 1 step の時間は、step 5 から 20 の 15 step の平均である。S1 は T0 より見えるトークンが多い（隠す割合 0.56 対 0.72）ので、エンコーダの活性化が大きい
+- `--checkpoint-blocks` の有無で、T0 の `train.jsonl` の `pa`・`elbo` は表示の桁まで一致した（テストでも、損失と勾配が一致することを確かめた）
+- `configure_determinism` の下で、ConvTranspose2d やインデックスの backward は CUDA で落ちなかった
+- **1 GPU に置ける本数**: `--checkpoint-blocks` ありでも 17〜18 GiB なので、4090 に 1 本ずつ置く。4060（8 GB）には載らない。5070 Ti（16 GB）にも、16.7 GiB を超えるので載らない。8 本は 4 枚の 4090 で 2 巡になる。6000 step で 1 本 66〜95 分（検証 5 回で約 2 分を足す）なので、全体で約 3 時間の見込み
+- step 0 の `val_rel` は非常に大きい（t16c32 で約 18 万）。学習前の VAE の $\mu$ は stack の間でほとんど動かず、分母の的の分散がほぼ 0 になるからである。step 0 の `val_rel` は読まない
