@@ -33,6 +33,14 @@ value for value.
   \mathrm{vec}(R h)$ of the online encoder (the foundation's), $W$ the
   square ``"gaussian"`` (the foundation's, of condition number about
   12000) or ``"orthogonal"`` (its Q factor); ``"none"``, no SIGReg (V-JEPA's).
+- ``sigreg_on`` ``"pooled"`` and ``"tokens"`` (LeJEPA's form, 1-3): SIGReg
+  of a learned head $g$ (``Head``: LeJEPA's projector, ``Linear`` ->
+  ``BatchNorm1d`` -> ReLU twice, then ``Linear``, $w \to$ ``HEAD_HIDDEN``
+  $\to$ ``HEAD_HIDDEN`` $\to$ ``HEAD_DIM``) of the online encoder, a
+  sample per stack $g(\frac{1}{|\Omega|} \sum_\omega h_\omega)$
+  (``"pooled"``, $N = B$) or per token $g(h_\omega)$ (``"tokens"``, $N =
+  B |\Omega|$), along ``HEAD_DIM``-dimensional directions; the encoder is
+  read before the head (LeJEPA's backbone).
 - ``lam`` (10): $L = (1 - \lambda) L_{\mathrm{pred}} + \lambda S$; 0 of
   ``"none"``.
 - ``masks`` (8): ``"split"`` a stack one mask, the first half of a batch
@@ -118,6 +126,7 @@ __all__ = [
     "FOUNDATION",
     "RECIPES",
     "VJEPA",
+    "Head",
     "Parts",
     "Recipe",
     "build",
@@ -142,7 +151,7 @@ class Recipe:
     target: str = "fixed"  # "fixed" (R h) | "full" (h)
     target_norm: str = "none"  # "none" | "layer"
     loss: str = "l2"  # "l2" | "l1"
-    sigreg_on: str = "mix"  # "mix" | "none"
+    sigreg_on: str = "mix"  # "mix" | "none" | "pooled" | "tokens"
     mix: str = "gaussian"  # "gaussian" | "orthogonal"
     lam: float = 0.5
     masks: str = "split"  # "split" | "both"
@@ -157,7 +166,7 @@ class Recipe:
             "target": ("fixed", "full"),
             "target_norm": ("none", "layer"),
             "loss": ("l2", "l1"),
-            "sigreg_on": ("mix", "none"),
+            "sigreg_on": ("mix", "none", "pooled", "tokens"),
             "mix": ("gaussian", "orthogonal"),
             "masks": ("split", "both"),
         }
@@ -192,6 +201,25 @@ VJEPA = Recipe(
     ema=(0.998, 1.0),
 )
 RECIPES = {"foundation": FOUNDATION, "vjepa": VJEPA}
+HEAD_SEED = 79  # added to the seed: the head's initial weights
+HEAD_HIDDEN = 2048  # the head's hidden width (LeJEPA's projector)
+HEAD_DIM = 64  # the head's output: SIGReg's dimension of "pooled", "tokens"
+
+
+class Head(nn.Sequential):
+    """LeJEPA's projector (``sigreg_on`` ``"pooled"``, ``"tokens"``): rows
+    ``(N, w)`` to ``(N, HEAD_DIM)``."""
+
+    def __init__(self, width: int) -> None:
+        super().__init__(
+            nn.Linear(width, HEAD_HIDDEN),
+            nn.BatchNorm1d(HEAD_HIDDEN),
+            nn.ReLU(),
+            nn.Linear(HEAD_HIDDEN, HEAD_HIDDEN),
+            nn.BatchNorm1d(HEAD_HIDDEN),
+            nn.ReLU(),
+            nn.Linear(HEAD_HIDDEN, HEAD_DIM),
+        )
 
 
 def ramp(step: int, steps: int, ends: tuple[float, float]) -> float:
@@ -207,16 +235,25 @@ def ramp(step: int, steps: int, ends: tuple[float, float]) -> float:
 @dataclass
 class Parts:
     """A recipe's modules: ``jepa`` (the foundation's encoder, $R$,
-    predictor and $W$) and ``ema`` (the EMA encoder of an ``"ema"`` recipe,
-    no parameter learned, else None)."""
+    predictor and $W$), ``ema`` (the EMA encoder of an ``"ema"`` recipe,
+    no parameter learned, else None) and ``head`` (``Head`` of a
+    ``"pooled"`` or ``"tokens"`` recipe, else None)."""
 
     jepa: JEPAModules
     ema: nn.Module | None = None
+    head: nn.Module | None = None
 
     def modules(self) -> dict[str, nn.Module]:
         """The modules by the names of the checkpoints."""
         mods = self.jepa.modules()
-        return mods if self.ema is None else mods | {"ema": self.ema}
+        if self.ema is not None:
+            mods |= {"ema": self.ema}
+        return mods if self.head is None else mods | {"head": self.head}
+
+    def learned(self) -> list[nn.Parameter]:
+        """The parameters the optimizer moves (the EMA's are not)."""
+        extra = [] if self.head is None else list(self.head.parameters())
+        return list(self.jepa.parameters()) + extra
 
     def reader(self) -> JEPAModules:
         """The JEPA whose encoder a checkpoint is read by (module docstring):
@@ -245,7 +282,8 @@ def build(
     again as ``build_jepa`` draws it (``seed + PREDICTOR_SEED``, its
     ``out`` to the encoder's width; muP's $k_w^{-1/2}$ on ``embed``); of
     ``"orthogonal"`` $W$ the Q factor of the same draw; of ``"ema"`` the EMA
-    encoder, a copy of the encoder."""
+    encoder, a copy of the encoder; of ``"pooled"``, ``"tokens"`` the head
+    (``Head``, PyTorch's initialization of ``seed + HEAD_SEED``)."""
     recipe.check()
     mods = fnd_jepa.build_fnd(
         conf, seed=seed, pred_width=pred_width, pred_blocks=pred_blocks
@@ -270,10 +308,14 @@ def build(
     if recipe.mix == "orthogonal":
         tokens = (t.frames // fnd_jepa.TUBELET) * (t.size // m.patch) ** 2
         mods.mix = Mix(orthogonal(tokens * fnd_jepa.TOKEN_DIM, W_SEED)).to(dev)
-    ema = None
+    ema = head = None
     if recipe.target_from == "ema":
         ema = copy.deepcopy(mods.encoder).requires_grad_(False)
-    return Parts(mods, ema)
+    if recipe.sigreg_on in ("pooled", "tokens"):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed + HEAD_SEED)
+            head = Head(m.width).to(dev)
+    return Parts(mods, ema, head)
 
 
 @torch.no_grad()
@@ -299,6 +341,11 @@ def optimizer(parts: Parts, conf: RunConf, lr: float) -> torch.optim.AdamW:
         {"params": ps, "lr": lr * m, "mult": m, "decay": decay, "weight_decay": 0.0}
         for (m, decay), ps in by.items()
     ]
+    if parts.head is not None:  # outside muP: the base rate, its matrices decayed
+        for decay in (True, False):
+            ps = [p for p in parts.head.parameters() if (p.dim() == 2) == decay]
+            groups.append({"params": ps, "lr": lr, "mult": 1.0, "decay": decay,
+                           "weight_decay": 0.0})  # fmt: skip
     return torch.optim.AdamW(groups, lr=lr, weight_decay=0.0)
 
 
@@ -324,13 +371,14 @@ def terms(
     checkpointing ``again``: ``loss``, ``pred``, ``sigreg`` (0 of
     ``"none"``); detached, each mask's error ``per`` ``(rB,)``, the targets
     ``targets`` ``(B, |Ω|, d)``, the predictor's ``predictions`` ``(rB,
-    |Ω|, d)`` (read at the hidden tokens) and the code ``z`` ``(B, D)`` of SIGReg (``(B,
-    0)`` of ``"none"``)."""
+    |Ω|, d)`` (read at the hidden tokens) and SIGReg's samples ``z``
+    (``(B, D)`` of ``"mix"``, ``(B, HEAD_DIM)`` of ``"pooled"``, ``(B |Ω|,
+    HEAD_DIM)`` of ``"tokens"``, ``(B, 0)`` of ``"none"``)."""
     mods = parts.jepa
     images = early_fusion(x)
     b = x.shape[0]
     online = None
-    if recipe.target_from == "online" or recipe.sigreg_on == "mix":
+    if recipe.target_from == "online" or recipe.sigreg_on != "none":
         online = encode(mods, images, heads, again=again)  # (B, |Ω|, w)
     if parts.ema is not None:
         with torch.no_grad():
@@ -347,6 +395,10 @@ def terms(
     if recipe.sigreg_on == "mix":
         assert online is not None and mods.mix is not None
         z = mods.mix(mods.proj(online).flatten(1))  # (B, D)
+    elif recipe.sigreg_on != "none":
+        assert online is not None and parts.head is not None
+        rows = online.mean(1) if recipe.sigreg_on == "pooled" else online.flatten(0, 1)
+        z = parts.head(rows)  # (B, HEAD_DIM) or (B |Ω|, HEAD_DIM)
     r = hidden.shape[0] // b
     keep, valid, slot = context_index(hidden)
     context = encode(mods, images.repeat(r, 1, 1, 1), heads, keep, valid, again=again)
@@ -356,7 +408,7 @@ def terms(
     err = diff.square().mean(-1) if recipe.loss == "l2" else diff.abs().mean(-1)
     per = (err * hidden).sum(1) / hidden.sum(1)
     pred = per.mean()
-    s = sigreg(z, z[:0], dirs) if recipe.sigreg_on == "mix" else pred.new_zeros(())
+    s = sigreg(z, z[:0], dirs) if recipe.sigreg_on != "none" else pred.new_zeros(())
     return {
         "loss": (1 - recipe.lam) * pred + recipe.lam * s,
         "pred": pred,
@@ -453,6 +505,8 @@ def train(
     t, m = conf.data.tours, conf.model
     times, grid = t.frames // fnd_jepa.TUBELET, t.size // m.patch
     d = times * grid * grid * fnd_jepa.TOKEN_DIM  # D of W
+    if recipe.sigreg_on in ("pooled", "tokens"):
+        d = HEAD_DIM
     heads, seed, stamps = m.head_count, conf.seed, ckpt_steps(steps)
     r = 2 if recipe.masks == "both" else 1
     settings: dict[str, Any] = {
@@ -488,7 +542,7 @@ def train(
         conf, recipe, seed=seed, pred_width=pred_width, pred_blocks=pred_blocks
     )
     opt = optimizer(parts, conf, lr)
-    params = parts.jepa.parameters()
+    params = parts.learned()
     units = Units(conf, root, "all", seed=seed + DRAW_SEED)
     vs = fnd_val.val_set(conf, root, the, s_max=s_max, times=times)
     settings["val"] = {"video": vs.video, "count": len(vs.stacks), "held": len(vs.held)}
@@ -538,7 +592,7 @@ def train(
             ell = s.to(dev).double().log2() if the.scaled else None
             dirs = (
                 directions(directions_count, d, dir_gen)
-                if recipe.sigreg_on == "mix"
+                if recipe.sigreg_on != "none"
                 else torch.zeros(0, d, device=dev)
             )
             rate = lr_at(step, lr=lr, warmup=warmup, steps=steps)
@@ -645,7 +699,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--target", choices=("fixed", "full"))
     ap.add_argument("--target-norm", choices=("none", "layer"))
     ap.add_argument("--loss", choices=("l2", "l1"))
-    ap.add_argument("--sigreg-on", choices=("mix", "none"))
+    ap.add_argument("--sigreg-on", choices=("mix", "none", "pooled", "tokens"))
     ap.add_argument("--mix", choices=("gaussian", "orthogonal"))
     ap.add_argument("--lam", type=float)
     ap.add_argument("--masks", choices=("split", "both"))

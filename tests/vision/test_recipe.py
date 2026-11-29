@@ -15,6 +15,7 @@ import torch
 import yaml
 from torch import nn
 
+from exp.lib.sigreg import sigreg
 from exp.vision.compose import to_dict
 from exp.vision.eval import PCA_SEED
 from exp.vision.fnd_dyn import code_fn
@@ -40,6 +41,7 @@ from exp.vision.jepa_iid import main as iid_main
 from exp.vision.models import early_fusion
 from exp.vision.recipe import (
     FOUNDATION,
+    HEAD_DIM,
     VJEPA,
     Recipe,
     build,
@@ -384,3 +386,49 @@ class TestCode:
         x = ref[:5]
         torch.testing.assert_close(got(x), want(x))
         assert got(x).shape == (5, 8)
+
+
+class TestHead:
+    @pytest.mark.parametrize("on", ["pooled", "tokens"])
+    def test_sigreg_of_the_head_of_the_online_tokens(self, on):
+        recipe = replace(VJEPA, sigreg_on=on, lam=0.05)
+        parts = build(conf_of(), recipe, seed=0)
+        assert parts.head is not None and parts.ema is not None
+        x, hidden = stacks(2), masks(4)
+        dirs = directions(16, HEAD_DIM, torch.Generator().manual_seed(3))
+        got = terms(parts, recipe, x, hidden, dirs, heads=2, times=TIMES)
+        h = encode(parts.jepa, early_fusion(x), 2)  # the online encoder's
+        rows = h.mean(1) if on == "pooled" else h.flatten(0, 1)
+        z = parts.head(rows)
+        assert z.shape == ((2 if on == "pooled" else 2 * TIMES * GRID * GRID), HEAD_DIM)
+        torch.testing.assert_close(got["z"], z.detach())
+        torch.testing.assert_close(got["sigreg"], sigreg(z, z[:0], dirs))
+        alone = terms(parts, VJEPA, x, hidden, dirs[:, :0], heads=2, times=TIMES)
+        torch.testing.assert_close(got["pred"], alone["pred"])  # the same targets
+        torch.testing.assert_close(
+            got["loss"], 0.95 * got["pred"] + 0.05 * got["sigreg"]
+        )
+
+    def test_sigreg_moves_the_encoder_and_the_head_but_not_the_ema(self):
+        recipe = replace(VJEPA, sigreg_on="pooled", lam=1.0, masks="both")
+        parts = build(conf_of(), recipe, seed=0)
+        assert parts.head is not None and parts.ema is not None
+        dirs = directions(16, HEAD_DIM, torch.Generator().manual_seed(3))
+        out = terms(parts, recipe, stacks(4), masks(8), dirs, heads=2, times=TIMES)
+        out["loss"].backward()  # lam 1: SIGReg alone
+        assert all(p.grad is not None for p in parts.head.parameters())
+        enc = [p.grad for p in parts.jepa.encoder.parameters()]
+        assert any(g is not None and g.abs().sum() > 0 for g in enc)
+        assert all(p.grad is None for p in parts.ema.parameters())
+
+    def test_the_optimizer_moves_every_learned_parameter_once(self):
+        recipe = replace(VJEPA, sigreg_on="tokens", lam=0.05)
+        parts = build(conf_of(), recipe, seed=0)
+        assert parts.head is not None
+        opt = optimizer(parts, conf_of(), 1e-3)
+        moved = [p for g in opt.param_groups for p in g["params"]]
+        assert len(moved) == len({id(p) for p in moved}) == len(parts.learned())
+        for g in opt.param_groups:
+            if any(p is q for p in g["params"] for q in parts.head.parameters()):
+                assert g["mult"] == 1.0
+                assert g["decay"] == all(p.dim() == 2 for p in g["params"])
