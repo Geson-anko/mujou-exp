@@ -1,6 +1,7 @@
-r"""The first level of the VAE -> PA stage (``plans/vae-pa.md`` 2.2, 8, 9.3;
-P1): a VAE of tubelets that compresses space only, each token a function of
-its own tubelet's pixels.
+r"""The first level of the VAE -> PA stage (``plans/vae-pa.md`` 2.2, 8,
+9.3): a VAE of tubelets that compresses space only, each token a function of
+its own tubelet's pixels. It learns together with PA (``pa``), by its own
+ELBO alone.
 
 **The shapes** (``SHAPES``): ``t16c32`` maps a tubelet of 2 frames x 16 x 16
 pixels (3 channels) to a token of 32 channels, the grid of a 128 px stack of
@@ -21,69 +22,23 @@ pixels decoded of a token of it alone. No normalization over the batch
 N(y; \hat y, \sigma^2 I) + \mathrm{KL}(q \Vert N(0, I))$, $y = (x + u) / 256$
 (``elbo.dequantize``), $z = \mu + e^{\ell/2} \odot \varepsilon$, one learned
 scalar $\ln \sigma$ from $\frac12 \ln$ ``SIGMA0_SQ`` (V16's), summed over the
-stack's values and latents, the mean over the stacks. BP, AdamW without
-weight decay, the warmup and cosine of ``iid.lr_at``, stacks drawn i.i.d.
-by ``iid.Units`` (``"all"``: every frame of every training video, Zurich
-held out) of the 128 px data (``hi128.hires_conf``).
+stack's values and latents, the mean over the stacks.
 
-**The validation video** (``val.jsonl`` at ``--val-every`` steps and the
-last; the dyn/copy validation video of ``dyn_eval.split_videos``, as the
-rebuild's): its ``VAL_COUNT`` stacks whose last frames are spread evenly,
-the noise of ``VAL_SEED``: ``val_loss`` (the negative ELBO a stack, nats),
-``val_nll``, ``val_kl``, ``val_mse`` (the mean over the values of $(\hat
-y(\mu) - (x + \frac12) / 256)^2$, the decoding of $\mu$ against the mean of
-$y$), ``kl_channels`` (each channel's KL, its mean over the stacks and
-tokens) and ``used`` (those above ``USED_KL`` = 0.01 nat); and
-``recon/<step>.png``: ``PICTURE_STACKS`` stacks, each a row of its frames
-and a row of their decoding from $\mu$.
-
-**The cache** (``write_cache``; 4's P2): of the frozen VAE, $\mu$ of every
-pair of frames $(g, g + 1)$ of every training video, fp16 ``(F - 1, G, G,
-C)`` (``<cache>/<video>.pt``): the stack of first frame $\tau$ has the
-tokens of the pairs $\tau, \tau + 2, \tau + 4, \tau + 6$ (``stack_pairs``).
-``<cache>/stats.pt``: the checkpoint, the shape, the data, and each
-channel's mean and standard deviation over every cached $\mu$ (float64, the
-population's), fixed from then on.
-
-**The tokens** (``Standardizer``, ``merge``): $\mu$ (rounded to fp16, the
-cache's precision) less its channel's mean over its standard deviation, then
-of ``t8c8`` each 2 x 2 of the 16 x 16 grid merged into one token of 32
+**The tokens** (``merge``, ``tokens``): $\mu$ as it is (no standardization,
+2.2), of ``t8c8`` each 2 x 2 of the 16 x 16 grid merged into one token of 32
 (channel $(2 a + b) C + c$ of the square's row $a$, column $b$): 256 tokens
-x 32 of both shapes, PA's input. ``mu_fn`` is ``fnd_dyn``'s code ``vae``
-(``--places vae exp.vision.tok_vae:mu_fn <cache> --pca --hires-data
-<dv>``): the 128 px stacks to those tokens, flattened ``(B, 8192)``::
-
-    python -m exp.vision.tok_vae train --hires-data <dv> --shape t16c32 --lr 3e-4 \
-        --steps 20000 --out runs/vae-pa/vae-t16c32-lr3e-4 [--batch 32] [--seed 0]
-    python -m exp.vision.tok_vae cache --ckpt <run>/ckpt/<t>.pt --out <cache>
+x 32 of both shapes, PA's input and target, and the code ``vae``
+(``pa.vae_fn``).
 """
 
-import argparse
-import json
 import math
-import time
-from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any
+from dataclasses import dataclass
 
 import torch
-import yaml
 from torch import Tensor, nn
 
-from exp.lib import ckpt
 from exp.lib.elbo import dequantize, gauss_kl, gauss_nll
-from exp.lib.png import tile, write_png
-from exp.lib.provenance import configure_determinism, of_diagnosis
-from exp.lib.tours.stacks import tours_root
-from exp.lib.tours.walking_tours import videos
-from exp.lib.video_io import U8Reader
-from exp.vision.compose import to_dict
-from exp.vision.dyn_eval import DynConf, split_videos
-from exp.vision.hi128 import hires_conf
-from exp.vision.iid import DRAW_SEED, NOISE_SEED, Units, lr_at
-from exp.vision.jepa_iid import v16_config
+from exp.lib.png import tile
 
 __all__ = [
     "PA_GRID",
@@ -91,40 +46,21 @@ __all__ = [
     "SIGMA0_SQ",
     "TUBELET",
     "Shape",
-    "Standardizer",
+    "WIDTH",
     "TubeletVAE",
     "build",
-    "cache_video",
-    "fit_stats",
     "from_tubelets",
-    "load",
-    "load_cache",
-    "load_code",
-    "main",
     "merge",
-    "mu_fn",
     "neg_elbo",
     "picture",
-    "split",
-    "stack_pairs",
     "to_tubelets",
-    "train",
-    "vae_tokens",
-    "val_rows",
-    "write_cache",
+    "tokens",
 ]
 
 TUBELET = 2  # frames of a tubelet
 PA_GRID = 8  # PA's grid of positions (8 x 8 a time)
 WIDTH = 64  # the convs' channels at the tubelet's size (twice that below it)
 SIGMA0_SQ = 0.0743  # V16's sigma^2 at the start (ModelConf.sigma0_sq)
-SIZE = 128  # the stacks' size
-VAL_SEED = 4311  # the validation stacks' noise
-VAL_COUNT = 256  # the validation stacks
-PICTURE_STACKS = 4  # the stacks of recon/<step>.png
-USED_KL = 0.01  # nats: a channel whose mean KL is above it is used
-EVAL_BATCH = 32  # stacks a time through the VAE
-CACHE_BATCH = 512  # pairs of frames a time through the VAE
 
 
 @dataclass(frozen=True)
@@ -171,18 +107,6 @@ def merge(tokens: Tensor) -> Tensor:
     f = g // PA_GRID
     x = tokens.reshape(b, t, PA_GRID, f, PA_GRID, f, c).permute(0, 1, 2, 4, 3, 5, 6)
     return x.reshape(b, t * PA_GRID * PA_GRID, f * f * c)
-
-
-def split(tokens: Tensor, channels: int) -> Tensor:
-    """The inverse of ``merge``: PA's tokens ``(B, T 8 8, f^2 C)`` of
-    ``channels`` $C$ as ``(B, T, G, G, C)``."""
-    b, n, d = tokens.shape
-    f = math.isqrt(d // channels)
-    t = n // (PA_GRID * PA_GRID)
-    x = tokens.reshape(b, t, PA_GRID, PA_GRID, f, f, channels).permute(
-        0, 1, 2, 4, 3, 5, 6
-    )
-    return x.reshape(b, t, PA_GRID * f, PA_GRID * f, channels)
 
 
 # -- the VAE --------------------------------------------------------------------
@@ -268,7 +192,8 @@ def neg_elbo(vae: TubeletVAE, x: Tensor, u: Tensor, eps: Tensor) -> dict[str, Te
     r"""The mean over the stacks ``x`` u8 ``(B, n, 3, S, S)`` of $-\log N(y;
     \hat y, \sigma^2 I)$ (``nll``), KL (``kl``), their sum (``loss``) and
     $\lVert y - \hat y \rVert^2$ (``sq``), with $y$ = ``dequantize(x, u)``
-    and $z = \mu + e^{\ell/2} \odot$ ``eps`` ``(B, T, G, G, C)``; and
+    and $z = \mu + e^{\ell/2} \odot$ ``eps`` ``(B, T, G, G, C)``; $\mu$
+    ``mu`` ``(B, T, G, G, C)`` (attached: the caller detaches it); and
     detached each channel's KL summed over the batch's tokens
     ``kl_channels`` ``(C,)``."""
     mu, logvar = vae.posterior(x)
@@ -279,59 +204,15 @@ def neg_elbo(vae: TubeletVAE, x: Tensor, u: Tensor, eps: Tensor) -> dict[str, Te
     kl_el = gauss_kl(mu, logvar)
     kl = kl_el.flatten(1).sum(1).mean()
     sq = (y - y_hat).square().flatten(1).sum(1).mean()
-    return {"loss": nll + kl, "nll": nll, "kl": kl, "sq": sq,
+    return {"loss": nll + kl, "nll": nll, "kl": kl, "sq": sq, "mu": mu,
             "kl_channels": kl_el.detach().flatten(0, -2).sum(0)}  # fmt: skip
 
 
-# -- the validation video -------------------------------------------------------
-
-
-def _val_stacks(conf: Any, root: Path, count: int) -> tuple[str, Tensor]:
-    """The validation video's name and its ``count`` stacks u8 whose last
-    frames are spread evenly over it."""
-    t = conf.data.tours
-    names = [v for v in videos(root) if v != t.held_out]
-    video = split_videos(names, DynConf().split_seed)["val"][0]
-    reader = U8Reader(root / video)
-    span = (t.frames - 1) * t.stride
-    back = torch.arange(t.frames - 1, -1, -1) * t.stride
-    last = torch.linspace(span, len(reader) - 1, count).round().long()
-    return video, torch.stack([reader[e - back] for e in last])
-
-
 @torch.no_grad()
-def val_rows(vae: TubeletVAE, stacks: Tensor) -> dict[str, Any]:
-    """The numbers of the validation stacks ``stacks`` u8 (module docstring),
-    the noise of ``VAL_SEED``, ``EVAL_BATCH`` stacks at a time."""
-    dev = vae.log_sigma.device
-    gen = torch.Generator().manual_seed(VAL_SEED)
-    c = vae.shape.channels
-    sums = torch.zeros(4, dtype=torch.float64)
-    kl_c = torch.zeros(c, dtype=torch.float64)
-    tokens = 0
-    for chunk in stacks.split(EVAL_BATCH):
-        x = chunk.to(dev)
-        mu = vae.posterior(x)[0]
-        u = torch.rand(x.shape, generator=gen).to(dev)
-        eps = torch.randn(mu.shape, generator=gen).to(dev)
-        terms = neg_elbo(vae, x, u, eps)
-        mse = (vae.decode(mu) - (x.float() + 0.5) / 256).square().mean()
-        n = len(x)
-        row = [terms["loss"] * n, terms["nll"] * n, terms["kl"] * n, mse * n]
-        sums += torch.stack([v.double().cpu() for v in row])
-        kl_c += terms["kl_channels"].double().cpu()
-        tokens += mu[..., 0].numel()
-    means = (sums / len(stacks)).tolist()
-    per = (kl_c / tokens).tolist()
-    return {
-        "val_loss": means[0],
-        "val_nll": means[1],
-        "val_kl": means[2],
-        "val_mse": means[3],
-        "kl_channels": per,
-        "used": sum(v > USED_KL for v in per),
-        "log_sigma": float(vae.log_sigma),
-    }
+def tokens(vae: TubeletVAE, x: Tensor) -> Tensor:
+    r"""PA's tokens ``(B, 256, 32)`` of the stacks ``x`` u8 ``(B, 8, 3, S,
+    S)``: $\mu$ merged (``merge``), no gradient."""
+    return merge(vae.posterior(x)[0])
 
 
 @torch.no_grad()
@@ -343,322 +224,3 @@ def picture(vae: TubeletVAE, stacks: Tensor) -> Tensor:
     y = vae.decode(vae.posterior(x)[0]).clamp(0, 1).cpu()
     rows = torch.stack([stacks.float() / 255, y], 1).flatten(0, 1)  # (2k, n, 3, S, S)
     return tile(rows)
-
-
-# -- a run ----------------------------------------------------------------------
-
-
-def train(
-    conf: Any,
-    out: Path,
-    *,
-    root: Path,
-    shape: Shape,
-    lr: float,
-    steps: int,
-    batch: int,
-    warmup: int,
-    val_every: int,
-    log_every: int = 100,
-    width: int = WIDTH,
-    val_count: int = VAL_COUNT,
-) -> None:
-    """Learn the VAE of ``shape`` (module docstring) on the 128 px data at
-    ``root`` of ``conf`` (``hi128.hires_conf``) into ``out``:
-    ``config.yaml``, ``vae.json`` (these settings), ``train.jsonl`` (every
-    ``log_every`` steps the means since the last row of ``loss``, ``nll``,
-    ``kl``, ``sq`` and ``grad_norm``; ``log_sigma``, ``lr``, ``sec``),
-    ``val.jsonl``, ``recon/<step>.png`` and ``ckpt/<t>.pt`` at step 0, every
-    ``val_every`` steps and the last.
-
-    Raises:
-        FloatingPointError: A mean of ``train.jsonl`` is not finite.
-    """
-    dev = torch.device(conf.device)
-    seed = conf.seed
-    settings: dict[str, Any] = {
-        "shape": asdict(shape),
-        "width": width,
-        "data_version": conf.data.tours.data_version,
-        "size": conf.data.tours.size,
-        "lr": lr,
-        "steps": steps,
-        "batch": batch,
-        "warmup": warmup,
-        "val_every": val_every,
-        "optimizer": "adamw(betas=(0.9, 0.999), eps=1e-8, weight_decay=0)",
-        "seeds": {
-            "init": seed,
-            "draw": seed + DRAW_SEED,
-            "noise": seed + NOISE_SEED,
-            "val": VAL_SEED,
-        },  # fmt: skip
-        "determinism": configure_determinism(conf.device),
-    }
-    prov = of_diagnosis({})
-    settings["provenance"] = {k: v for k, v in prov.items() if k != "settings"}
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "config.yaml").write_text(yaml.safe_dump(to_dict(conf), sort_keys=False))
-    vae = build(shape, seed=seed, device=conf.device, width=width)
-    opt = torch.optim.AdamW(vae.parameters(), lr=lr, weight_decay=0.0)
-    units = Units(conf, root, "all", seed=seed + DRAW_SEED)
-    video, val = _val_stacks(conf, root, val_count)
-    pics = val[torch.linspace(0, len(val) - 1, PICTURE_STACKS).round().long()]
-    settings["val"] = {"video": video, "count": len(val)}
-    (out / "vae.json").write_text(json.dumps(settings, indent=1))
-    noise = torch.Generator(device=dev).manual_seed(seed + NOISE_SEED)
-    start = time.monotonic()
-    val_log = (out / "val.jsonl").open("w")
-    (out / "recon").mkdir(exist_ok=True)
-
-    def save(step: int) -> None:
-        frame = step * batch
-        ckpt.save_eval(out, program="tok_vae", group="iid",
-                       t=round(frame * conf.time.frame, 6), frame=frame,
-                       modules={"vae": vae})  # fmt: skip
-        row = val_rows(vae, val)
-        val_log.write(
-            json.dumps({"step": step, **row, "sec": time.monotonic() - start}) + "\n"
-        )
-        val_log.flush()
-        write_png(out / "recon" / f"{step:06d}.png", picture(vae, pics))
-
-    keys = ("loss", "nll", "kl", "sq", "grad_norm")
-    acc = torch.zeros(len(keys), dtype=torch.float64, device=dev)
-    n = 0
-    log = (out / "train.jsonl").open("w")
-    with ThreadPoolExecutor(1) as pool:
-        nxt = pool.submit(units.draw, batch)
-        for step in range(steps):
-            if step % val_every == 0:
-                save(step)
-            x = nxt.result().to(dev, non_blocking=True)
-            nxt = pool.submit(units.draw, batch)
-            g = x.shape[-1] // shape.patch
-            u = torch.rand(x.shape, generator=noise, device=dev)
-            eps = torch.randn(len(x), x.shape[1] // TUBELET, g, g, shape.channels,
-                              generator=noise, device=dev)  # fmt: skip
-            rate = lr_at(step, lr=lr, warmup=warmup, steps=steps)
-            for group in opt.param_groups:
-                group["lr"] = rate
-            terms = neg_elbo(vae, x, u, eps)
-            opt.zero_grad(set_to_none=True)
-            terms["loss"].backward()
-            norm = torch.nn.utils.clip_grad_norm_(vae.parameters(), math.inf)
-            opt.step()
-            row = [terms[k].detach() for k in keys[:-1]]
-            acc += torch.stack([*row, norm.detach()]).double()
-            n += 1
-            if (step + 1) % log_every == 0 or step + 1 == steps:
-                means = (acc / n).tolist()
-                if not all(map(math.isfinite, means)):
-                    raise FloatingPointError(f"non-finite loss at step {step}")
-                rec = {"step": step + 1, **dict(zip(keys, means, strict=True))}
-                rec |= {"log_sigma": float(vae.log_sigma.detach()), "lr": rate,
-                        "sec": time.monotonic() - start}  # fmt: skip
-                if dev.type == "cuda":
-                    rec["max_mem"] = torch.cuda.max_memory_allocated(dev) / 2**30
-                log.write(json.dumps(rec) + "\n")
-                log.flush()
-                acc.zero_()
-                n = 0
-    save(steps)
-    log.close()
-    val_log.close()
-
-
-def load(path: Path, device: str) -> tuple[TubeletVAE, dict[str, Any]]:
-    """The VAE at the checkpoint ``path`` (``<run>/ckpt/<t>.pt``) on
-    ``device`` and its run's ``vae.json``."""
-    settings = json.loads((path.parent.parent / "vae.json").read_text())
-    vae = TubeletVAE(Shape(**settings["shape"]), settings["width"])
-    ckpt.load_eval(path, {"vae": vae})
-    return vae.to(device).eval(), settings
-
-
-# -- the cache ------------------------------------------------------------------
-
-
-@torch.no_grad()
-def cache_video(
-    vae: TubeletVAE, frames: U8Reader | Tensor, batch: int = CACHE_BATCH
-) -> Tensor:
-    """$\\mu$ fp16 ``(F - 1, G, G, C)`` (on the CPU) of every pair of
-    consecutive frames $(g, g + 1)$ of the video ``frames`` ``(F, 3, S,
-    S)`` u8, ``batch`` pairs at a time."""
-    dev = vae.log_sigma.device
-    out = []
-    for a in range(0, len(frames) - 1, batch):
-        clip = frames[a : min(a + batch, len(frames) - 1) + 1].to(dev)
-        pairs = torch.stack([clip[:-1], clip[1:]], 1)  # (m, 2, 3, S, S)
-        out.append(vae.posterior(pairs)[0][:, 0].half().cpu())
-    return torch.cat(out)
-
-
-def stack_pairs(first: Tensor, frames: int) -> Tensor:
-    """The pairs ``(B, frames / 2)`` of the stacks whose first frames are
-    ``first`` ``(B,)``: $\\tau, \\tau + 2, \\dots$ (module docstring)."""
-    return first[:, None] + TUBELET * torch.arange(frames // TUBELET)
-
-
-def fit_stats(mus: Sequence[Tensor]) -> tuple[Tensor, Tensor]:
-    """Each channel's mean and standard deviation (the population's) float64
-    ``(C,)`` over every token of the cached $\\mu$ ``mus`` (each ``(..., C)``)."""
-    c = mus[0].shape[-1]
-    s1 = torch.zeros(c, dtype=torch.float64)
-    s2 = torch.zeros(c, dtype=torch.float64)
-    count = 0
-    for m in mus:
-        x = m.reshape(-1, c).double()
-        s1 += x.sum(0)
-        count += len(x)
-    mean = s1 / count
-    for m in mus:
-        s2 += (m.reshape(-1, c).double() - mean).square().sum(0)
-    return mean, (s2 / count).sqrt()
-
-
-@dataclass(frozen=True)
-class Standardizer:
-    """$(\\mu - m_c) / s_c$ of each channel $c$ (``mean``, ``std`` ``(C,)``)
-    of $\\mu$ ``(..., C)``, in float32."""
-
-    mean: Tensor
-    std: Tensor
-
-    def __call__(self, mu: Tensor) -> Tensor:
-        m, s = self.mean.to(mu.device), self.std.to(mu.device)
-        return ((mu.double() - m) / s).float()
-
-
-def write_cache(path: Path, root: Path, out: Path, device: str) -> Path:
-    """The cache (module docstring) of the VAE at the checkpoint ``path`` on
-    the data at ``root`` into ``out``; ``stats.pt`` written last. Returns
-    ``out``."""
-    vae, settings = load(path, device)
-    d = yaml.safe_load((path.parent.parent / "config.yaml").read_text())
-    held = d["data"]["tours"]["held_out"]
-    names = [v for v in videos(root) if v != held]
-    out.mkdir(parents=True, exist_ok=True)
-    mus = []
-    for v in names:
-        mu = cache_video(vae, U8Reader(root / v))
-        torch.save(mu, out / f"{v}.pt")
-        mus.append(mu)
-    mean, std = fit_stats(mus)
-    stats = {
-        "ckpt": str(path.resolve()),
-        "shape": settings["shape"],
-        "data_version": settings["data_version"],
-        "size": settings["size"],
-        "held_out": held,
-        "videos": names,
-        "pairs": {v: len(m) for v, m in zip(names, mus, strict=True)},
-        "mean": mean,
-        "std": std,
-    }
-    torch.save(stats, out / "stats.pt")
-    return out
-
-
-def load_cache(
-    cache: Path, names: Sequence[str] | None = None
-) -> tuple[dict[str, Tensor], dict[str, Any]]:
-    """The cached $\\mu$ of the videos ``names`` (all if None) and the
-    cache's ``stats.pt``."""
-    stats = torch.load(cache / "stats.pt", weights_only=False)
-    which: Sequence[str] = stats["videos"] if names is None else names
-    return {v: torch.load(cache / f"{v}.pt") for v in which}, stats
-
-
-# -- the code -------------------------------------------------------------------
-
-
-@torch.no_grad()
-def vae_tokens(vae: TubeletVAE, std: Standardizer, x: Tensor) -> Tensor:
-    """PA's tokens ``(B, 256, 32)`` float32 of the stacks ``x`` u8 ``(B, 8,
-    3, S, S)``: $\\mu$ rounded to fp16 (the cache's precision), standardized
-    (``std``) and merged (``merge``); no gradient reaches the VAE."""
-    mu = vae.posterior(x)[0].half()
-    return merge(std(mu))
-
-
-def _check_size(x: Tensor, size: int) -> None:
-    if x.shape[-1] != size:
-        raise ValueError(
-            f"the VAE reads stacks of {size} px, not {x.shape[-1]}: "
-            "fnd_dyn encode --hires-data <the 128 px data_version>"
-        )
-
-
-def load_code(cache: Path, device: str) -> tuple[TubeletVAE, Standardizer, int]:
-    """The VAE, the ``Standardizer`` and the stacks' size of the cache
-    ``cache`` (its ``stats.pt``)."""
-    stats = torch.load(cache / "stats.pt", weights_only=False)
-    vae, _ = load(Path(stats["ckpt"]), device)
-    return vae, Standardizer(stats["mean"], stats["std"]), stats["size"]
-
-
-def mu_fn(arg: str, device: str) -> Callable[[Tensor], Tensor]:
-    """``fnd_dyn``'s factory of the code ``vae`` (module docstring): the
-    map from the 128 px stacks u8 ``(B, 8, 3, S, S)`` to their tokens
-    flattened ``(B, 8192)`` float32 of the cache ``arg`` (its VAE and
-    statistics), ``EVAL_BATCH`` at a time.
-
-    Raises:
-        ValueError: (of a call) The stacks are not of the VAE's size.
-    """
-    vae, std, size = load_code(Path(arg), device)
-
-    def fn(x: Tensor) -> Tensor:
-        _check_size(x, size)
-        return torch.cat([vae_tokens(vae, std, c.to(device)).flatten(1)
-                          for c in x.split(EVAL_BATCH)])  # fmt: skip
-
-    return fn
-
-
-# -- the CLI --------------------------------------------------------------------
-
-
-def main(argv: Sequence[str] | None = None) -> Path:
-    p = argparse.ArgumentParser(prog="python -m exp.vision.tok_vae")
-    sub = p.add_subparsers(dest="cmd", required=True)
-    t = sub.add_parser("train")
-    t.add_argument("--hires-data", required=True, help="the 128 px data_version")
-    t.add_argument("--shape", choices=list(SHAPES), required=True)
-    t.add_argument("--lr", type=float, required=True)
-    t.add_argument("--steps", type=int, required=True)
-    t.add_argument("--batch", type=int, default=32)
-    t.add_argument("--warmup", type=int, default=1000)
-    t.add_argument("--val-every", type=int, default=2000)
-    t.add_argument("--val-count", type=int, default=VAL_COUNT)
-    t.add_argument("--log-every", type=int, default=100)
-    t.add_argument("--width", type=int, default=WIDTH)
-    t.add_argument("--seed", type=int, default=0)
-    t.add_argument("--device", default="cuda")
-    t.add_argument("--root", type=Path, help="the data (default: tours_root)")
-    t.add_argument("--out", type=Path, required=True)
-    c = sub.add_parser("cache")
-    c.add_argument("--ckpt", type=Path, required=True)
-    c.add_argument("--root", type=Path, help="the data (default: the run's)")
-    c.add_argument("--device", default="cuda")
-    c.add_argument("--out", type=Path, required=True)
-    a = p.parse_args(argv)
-    if a.cmd == "train":
-        d = v16_config()
-        d["seed"] = a.seed
-        conf = hires_conf(d, a.hires_data, a.device)
-        root = a.root or tours_root(a.hires_data)
-        train(conf, a.out, root=root, shape=SHAPES[a.shape], lr=a.lr, steps=a.steps,
-              batch=a.batch, warmup=a.warmup, val_every=a.val_every,
-              log_every=a.log_every, width=a.width, val_count=a.val_count)  # fmt: skip
-        return a.out
-    configure_determinism(a.device)
-    settings = json.loads((a.ckpt.parent.parent / "vae.json").read_text())
-    root = a.root or tours_root(settings["data_version"])
-    return write_cache(a.ckpt, root, a.out, a.device)
-
-
-if __name__ == "__main__":
-    main()

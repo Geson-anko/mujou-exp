@@ -1,21 +1,30 @@
-"""Tests of PA (``exp.vision.pa``): the loss is of the hidden tokens alone,
-the VAE takes no gradient of it, the cache's stacks are the VAE's tokens of
-the same frames, the draws stay in a video, and a run and its code end to
-end."""
+"""Tests of PA and its joint step with the VAE (``exp.vision.pa``): PA's loss
+is of the hidden tokens alone, the VAE takes no gradient of it and the joint
+loss's VAE gradient is its ELBO's alone, the validation stacks are
+``fnd_val``'s places and masks of the same frames at 128 px, and a run and
+its two codes end to end."""
 
 import json
 import math
+from pathlib import Path
 
 import pytest
 import torch
 import yaml
+from torch.nn import functional as F
 
 from exp.lib.video_io import U8Reader
 from exp.vision import fnd_jepa, tok_vae
-from exp.vision.compose import from_dict
+from exp.vision.compose import from_dict, to_dict
+from exp.vision.fnd_val import val_set
+from exp.vision.hi128 import hires_conf
 from exp.vision.jepa_iid import v16_config
-from exp.vision.pa import MuStacks, build, h_fn, main, pa_terms
-from tests.vision.test_tok_vae import WIDTH, stacks, tours_128, train_run
+from exp.vision.pa import build, h_fn, joint_terms, load, main, pa_terms, pa_val, vae_fn
+from exp.vision.schema import RunConf
+from exp.vision.schema.data import DataConf, ToursConf
+from exp.vision.schema.model import ModelConf
+from tests.vision.test_hi128 import LENGTHS, LO, enlarged, lo_frames, write_data
+from tests.vision.test_tok_vae import WIDTH, stacks
 
 PA_WIDTH = 128  # the small PA's encoder (2 heads of 64)
 
@@ -27,12 +36,12 @@ def small_conf() -> dict:
     return d
 
 
-def mods_and_masks(arm: str = "S1"):
+def mods_and_masks(arm: str = "S1", b: int = 4):
     conf = from_dict(small_conf())
     mods = build(conf, seed=0)
     gen = torch.Generator().manual_seed(1)
-    hidden = fnd_jepa.draw_masks(4, 4, 8, fnd_jepa.ARMS[arm].timed, gen)[0]
-    x = torch.randn(4, 256, 32, generator=gen)
+    hidden = fnd_jepa.draw_masks(b, 4, 8, fnd_jepa.ARMS[arm].timed, gen)[0]
+    x = torch.randn(b, 256, 32, generator=gen)
     return conf, mods, hidden, x
 
 
@@ -42,11 +51,9 @@ class TestLoss:
         heads = conf.model.head_count
         with torch.no_grad():
             base = pa_terms(mods, x, x, hidden, heads=heads, times=4)["loss"]
-            y = torch.where(
-                hidden[..., None], x, x + 10.0
-            )  # every visible target moved
+            y = torch.where(hidden[..., None], x, x + 10.0)  # every visible moved
             same = pa_terms(mods, x, y, hidden, heads=heads, times=4)["loss"]
-            z = torch.where(hidden[..., None], x + 1.0, x)  # every hidden target moved
+            z = torch.where(hidden[..., None], x + 1.0, x)  # every hidden moved
             other = pa_terms(mods, x, z, hidden, heads=heads, times=4)["loss"]
         assert torch.equal(base, same)
         assert not torch.equal(base, other)
@@ -60,75 +67,111 @@ class TestLoss:
         per = (err * hidden).sum(1) / hidden.sum(1)
         torch.testing.assert_close(out["loss"].double(), per.mean(), rtol=1e-6, atol=0)
 
-    def test_the_vae_takes_no_gradient(self):
-        conf, mods, hidden, _ = mods_and_masks()
-        vae = tok_vae.build(tok_vae.SHAPES["t8c8"], seed=3, device="cpu", width=WIDTH)
-        std = tok_vae.Standardizer(torch.zeros(8, dtype=torch.float64),
-                                   torch.ones(8, dtype=torch.float64))  # fmt: skip
-        y = tok_vae.vae_tokens(vae, std, stacks(4, 8, 128))
-        out = pa_terms(mods, y, y, hidden, heads=conf.model.head_count, times=4)
-        out["loss"].backward()
-        assert all(p.grad is None for p in vae.parameters())
-        assert any(p.grad is not None for p in mods.parameters())
+
+def joint(name: str, b: int = 2):
+    """A small VAE of ``name`` and PA, ``b`` 128 px stacks, their noise and
+    masks."""
+    conf, mods, hidden, _ = mods_and_masks(b=b)
+    shape = tok_vae.SHAPES[name]
+    vae = tok_vae.build(shape, seed=3, device="cpu", width=WIDTH)
+    x = stacks(b, 8, 128)
+    gen = torch.Generator().manual_seed(7)
+    g = 128 // shape.patch
+    u = torch.rand(x.shape, generator=gen)
+    eps = torch.randn(b, 4, g, g, shape.channels, generator=gen)
+    return conf, vae, mods, (x, u, eps, hidden)
 
 
-class TestStacks:
+class TestJoint:
     @pytest.mark.parametrize("name", list(tok_vae.SHAPES))
-    def test_the_cache_stack_is_the_vaes_tokens(self, name):
-        shape = tok_vae.SHAPES[name]
-        vae = tok_vae.build(shape, seed=2, device="cpu", width=WIDTH)
-        frames = {v: stacks(1, n, 128, seed=i)[0]
-                  for i, (v, n) in enumerate({"A": 12, "B": 15}.items())}  # fmt: skip
-        mus = {v: tok_vae.cache_video(vae, f, batch=5) for v, f in frames.items()}
-        mean, sd = tok_vae.fit_stats(list(mus.values()))
-        std = tok_vae.Standardizer(mean, sd)
-        ms = MuStacks(mus, std, 8, seed=0)
-        ends = torch.tensor([7, 11, 14])
-        got = ms.tokens(ms.at(1, ends))
-        x = torch.stack([frames["B"][int(e) - 7 : int(e) + 1] for e in ends])
-        want = tok_vae.vae_tokens(vae, std, x)
-        torch.testing.assert_close(got, want, atol=5e-3, rtol=1e-3)
+    def test_pa_loss_alone_reaches_no_vae_parameter(self, name):
+        conf, vae, mods, args = joint(name)
+        out = joint_terms(vae, mods, *args, heads=conf.model.head_count, times=4)
+        out["pa"].backward()
+        assert all(p.grad is None for p in vae.parameters())
+        assert all(p.grad is not None for p in mods.encoder.parameters())
 
-    def test_the_draws_stay_in_a_video(self):
-        frames = {"A": 12, "B": 9, "C": 30}
-        # each pair's "mu" names its video and first frame
-        mus = {v: torch.stack([torch.full((1, 1, 2), 100.0 * i + g)
-                               for g in range(n - 1)]).half()
-               for i, (v, n) in enumerate(frames.items())}  # fmt: skip
-        ms = MuStacks(mus, tok_vae.Standardizer(torch.zeros(2), torch.ones(2)), 8, 5)
-        mu = ms.draw(400)[..., 0, 0, 0].double()  # (400, 4): pair numbers
-        video, first = (mu // 100).long(), mu % 100
-        assert (video == video[:, :1]).all()
-        assert torch.equal(first - first[:, :1],
-                           torch.tensor([0.0, 2, 4, 6]).expand(400, 4).double())  # fmt: skip
-        lengths = torch.tensor(list(frames.values()))[video[:, 0]]
-        assert (first[:, 3] + 1 <= lengths - 1).all()  # the stack's last frame is in
-        assert set(video[:, 0].tolist()) == {0, 1, 2}
+    @pytest.mark.parametrize("name", list(tok_vae.SHAPES))
+    def test_the_joint_loss_gives_the_vae_its_elbo_gradient(self, name):
+        conf, vae, mods, args = joint(name)
+        x, u, eps, _ = args
+        out = joint_terms(vae, mods, *args, heads=conf.model.head_count, times=4)
+        torch.testing.assert_close(out["loss"], out["elbo"] + out["pa"])
+        out["loss"].backward()
+        got = [p.grad.clone() for p in vae.parameters() if p.grad is not None]
+        vae.zero_grad(set_to_none=True)
+        elbo = tok_vae.neg_elbo(vae, x, u, eps)["loss"] / (8 * 3 * 128 * 128)
+        elbo.backward()
+        want = [p.grad for p in vae.parameters() if p.grad is not None]
+        assert len(got) == len(want) == len(list(vae.parameters()))
+        for a, b in zip(got, want, strict=True):
+            torch.testing.assert_close(a, b, rtol=1e-6, atol=0)
+        torch.testing.assert_close(out["elbo"], elbo.detach())
+
+    def test_the_targets_are_the_vaes_tokens(self):
+        conf, vae, mods, args = joint("t8c8")
+        out = joint_terms(vae, mods, *args, heads=conf.model.head_count, times=4)
+        assert not out["tokens"].requires_grad
+        torch.testing.assert_close(out["tokens"], tok_vae.tokens(vae, args[0]))
+
+
+class TestVal:
+    def test_the_places_and_masks_of_fnd_val_at_128(self, tmp_path):
+        frames = lo_frames(LENGTHS)
+        lo = write_data(tmp_path / "lo", frames)
+        hi = write_data(tmp_path / "hi", {v: enlarged(x) for v, x in frames.items()})
+        conf = RunConf(name="t", data=DataConf(tours=ToursConf(held_out="H", size=LO)),
+                       model=ModelConf(patch=LO // 8))  # fmt: skip
+        vs = val_set(conf, lo, fnd_jepa.ARMS["S1"], s_max=1, times=4, count=12,
+                     held=5, batch=2)  # fmt: skip
+        hconf = hires_conf(to_dict(conf), hi.name, "cpu")
+        got = pa_val(hi, hconf, "S1", times=4, grid=8, count=12, held=5)
+        assert got.video == vs.video
+        assert torch.equal(got.masks, vs.masks)
+        for a, b in ((got.stacks, vs.stacks), (got.held, vs.held)):
+            down = F.avg_pool2d(a.flatten(0, 1).double(), 2).unflatten(0, a.shape[:2])
+            assert torch.equal(down, b.double())
+
+
+def tours_128(root: Path, n: int = 24) -> Path:
+    g = torch.Generator().manual_seed(0)
+    return write_data(root, {
+        v: torch.randint(256, (n, 3, 128, 128), generator=g, dtype=torch.uint8)
+        for v in ("A", "B", "C", "Zurich")
+    })  # fmt: skip
 
 
 @pytest.mark.slow
 class TestRun:
-    def test_train_and_code(self, tmp_path):
+    def test_train_and_the_two_codes(self, tmp_path):
         root = tours_128(tmp_path / "d")
-        run = train_run(root, tmp_path / "vae", "t16c32")
-        ck = sorted((run / "ckpt").iterdir())[-1]
-        cache = tmp_path / "cache"
-        tok_vae.main(["cache", "--ckpt", str(ck), "--root", str(root), "--device",
-                      "cpu", "--out", str(cache)])  # fmt: skip
         cfg = tmp_path / "config.yaml"
         cfg.write_text(yaml.safe_dump(small_conf()))
-        out = tmp_path / "pa"
-        main(["--cache", str(cache), "--arm", "S1", "--lr", "1e-3", "--steps", "3",
-              "--batch", "4", "--warmup", "1", "--log-every", "1", "--config", str(cfg),
+        out = tmp_path / "run"
+        main(["--hires-data", root.name, "--root", str(root), "--shape", "t8c8",
+              "--arm", "S1", "--lr", "1e-3", "--steps", "3", "--batch", "4",
+              "--warmup", "1", "--vae-width", str(WIDTH), "--val-count", "6",
+              "--held-count", "8", "--log-every", "1", "--config", str(cfg),
               "--device", "cpu", "--out", str(out)])  # fmt: skip
         rows = [json.loads(r) for r in (out / "val.jsonl").read_text().splitlines()]
         assert [r["step"] for r in rows] == [0, 3]
-        assert all(math.isfinite(r["val_rel"]) and r["rank"] > 1 for r in rows)
+        for r in rows:
+            assert all(math.isfinite(r[k]) for k in ("val_loss", "val_mse", "val_rel"))
+            assert len(r["kl_channels"]) == 8 and r["rank"] > 1
+        train = [json.loads(r) for r in (out / "train.jsonl").read_text().splitlines()]
+        assert len(train) == 3 and train[0]["grad_vae"] > 0 < train[0]["grad_pa"]
+        assert sorted(p.name for p in (out / "recon").iterdir()) == [
+            "000000.png", "000003.png"]  # fmt: skip
         settings = json.loads((out / "pa.json").read_text())
-        assert settings["vae"] == str(ck.resolve())
         assert settings["val"]["video"] in ("A", "B", "C")
+        assert settings["vae"]["shape"]["name"] == "t8c8"
+        ck = sorted((out / "ckpt").iterdir())[-1]
         x = U8Reader(root / "Zurich")[0:8][None]
-        code = h_fn(str(sorted((out / "ckpt").iterdir())[0]), "cpu")(x)
-        assert code.shape == (1, 256 * PA_WIDTH)
-        with pytest.raises(ValueError, match="--hires-data"):
-            h_fn(str(sorted((out / "ckpt").iterdir())[0]), "cpu")(x[..., :64, :64])
+        _, _, vae, _ = load(ck, "cpu")
+        code = vae_fn(str(ck), "cpu")(x)
+        torch.testing.assert_close(code, tok_vae.tokens(vae, x).flatten(1))
+        assert code.shape == (1, 8192)
+        assert h_fn(str(ck), "cpu")(x).shape == (1, 256 * PA_WIDTH)
+        for fn in (h_fn, vae_fn):
+            with pytest.raises(ValueError, match="--hires-data"):
+                fn(str(ck), "cpu")(x[..., :64, :64])

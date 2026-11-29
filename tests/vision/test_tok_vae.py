@@ -1,38 +1,23 @@
 """Tests of the tubelet VAE (``exp.vision.tok_vae``): the tubelets and PA's
-2 x 2 merge are permutations, a token sees its own tubelet only (bit for
-bit), the ELBO of a constant VAE by hand, the standardized cache has each
-channel's mean 0 and variance 1, the cache's pairs assemble a stack's
-tokens, and a run, its cache and its code end to end."""
+2 x 2 merge are permutations of the stated order, a token sees its own
+tubelet only (bit for bit), and the ELBO of a constant VAE by hand."""
 
-import json
 import math
-from pathlib import Path
 
 import pytest
 import torch
 from torch import nn
 
-from exp.lib.video_io import U8Reader
 from exp.vision.tok_vae import (
     SHAPES,
     Shape,
-    Standardizer,
     TubeletVAE,
     build,
-    cache_video,
-    fit_stats,
     from_tubelets,
-    load,
-    main,
     merge,
-    mu_fn,
     neg_elbo,
-    split,
-    stack_pairs,
     to_tubelets,
-    vae_tokens,
 )
-from tests.vision.test_hi128 import write_data
 
 WIDTH = 8  # the small VAE's convs
 
@@ -61,20 +46,24 @@ class TestTubelets:
 
 class TestMerge:
     @pytest.mark.parametrize("grid,channels", [(8, 32), (16, 8)])
-    def test_split_inverts_merge(self, grid, channels):
-        tok = torch.randn(3, 4, grid, grid, channels)
+    def test_every_value_at_its_place(self, grid, channels):
+        f = grid // 8
+        tok = torch.arange(2 * 4 * grid * grid * channels, dtype=torch.float64)
+        tok = tok.reshape(2, 4, grid, grid, channels)
         m = merge(tok)
-        assert m.shape == (3, 256, 32)
-        assert torch.equal(split(m, channels), tok)
-
-    def test_a_merged_token_is_its_square_time_major(self):
-        tok = torch.randn(1, 4, 16, 16, 8)
-        m = merge(tok)
-        j, row, col, a, b, c = 2, 3, 5, 1, 0, 6
-        omega = j * 64 + row * 8 + col
-        assert (
-            m[0, omega, (2 * a + b) * 8 + c] == tok[0, j, 2 * row + a, 2 * col + b, c]
-        )
+        assert m.shape == (2, 256, 32)
+        want = torch.empty_like(m)
+        for j in range(4):
+            for row in range(8):
+                for col in range(8):
+                    omega = j * 64 + row * 8 + col
+                    for a in range(f):
+                        for b in range(f):
+                            k = (f * a + b) * channels
+                            want[:, omega, k : k + channels] = tok[
+                                :, j, f * row + a, f * col + b
+                            ]
+        assert torch.equal(m, want)
 
 
 class TestClosed:
@@ -159,90 +148,3 @@ class TestElbo:
         per = 0.5 * (mu0**2 + math.exp(lv0) - 1 - lv0) * 2 * 2 * 2 * 2  # B T G G
         torch.testing.assert_close(out["kl_channels"],
                                    torch.full((8,), per, dtype=torch.float64))  # fmt: skip
-
-
-class TestStandardize:
-    def test_the_cache_is_mean_0_variance_1(self):
-        g = torch.Generator().manual_seed(3)
-        scale = torch.tensor([0.1, 1.0, 5.0, 20.0])
-        shift = torch.tensor([-3.0, 0.0, 2.0, 50.0])
-        mus = [(torch.randn(n, 2, 2, 4, generator=g) * scale + shift).half()
-               for n in (7, 11, 5)]  # fmt: skip
-        mean, std = fit_stats(mus)
-        z = torch.cat([Standardizer(mean, std)(m).double().reshape(-1, 4) for m in mus])
-        torch.testing.assert_close(z.mean(0), torch.zeros(4, dtype=torch.float64),
-                                   atol=1e-6, rtol=0)  # fmt: skip
-        torch.testing.assert_close(z.var(0, correction=0),
-                                   torch.ones(4, dtype=torch.float64), atol=1e-5, rtol=0)  # fmt: skip
-
-
-class TestCache:
-    @pytest.mark.parametrize("name", list(SHAPES))
-    def test_a_stacks_pairs_are_its_tokens(self, name):
-        shape = SHAPES[name]
-        vae = build(shape, seed=2, device="cpu", width=WIDTH)
-        s = 2 * shape.patch
-        frames = stacks(1, 21, s, seed=4)[0]  # a video of 21 frames
-        mu = cache_video(vae, frames, batch=6)
-        assert mu.shape == (20, 2, 2, shape.channels) and mu.dtype == torch.float16
-        first = torch.tensor([0, 5, 13])
-        x = torch.stack([frames[int(t) : int(t) + 8] for t in first])
-        with torch.no_grad():
-            want = vae.posterior(x)[0].half()  # (3, 4, G, G, C)
-        got = mu[stack_pairs(first, 8)]
-        assert stack_pairs(first, 8)[1].tolist() == [5, 7, 9, 11]
-        torch.testing.assert_close(got.float(), want.float(), atol=2e-3, rtol=1e-3)
-
-    def test_the_tokens_take_no_gradient(self):
-        vae = build(SHAPES["t16c32"], seed=2, device="cpu", width=WIDTH)
-        std = Standardizer(torch.zeros(32, dtype=torch.float64),
-                           torch.ones(32, dtype=torch.float64))  # fmt: skip
-        tok = vae_tokens(vae, std, stacks(2, 8, 128))
-        assert tok.shape == (2, 256, 32) and not tok.requires_grad
-
-
-def tours_128(root: Path, n: int = 24) -> Path:
-    g = torch.Generator().manual_seed(0)
-    return write_data(root, {
-        v: torch.randint(256, (n, 3, 128, 128), generator=g, dtype=torch.uint8)
-        for v in ("A", "B", "C", "Zurich")
-    })  # fmt: skip
-
-
-def train_run(root: Path, out: Path, shape: str) -> Path:
-    main(["train", "--hires-data", root.name, "--root", str(root), "--shape", shape,
-          "--lr", "1e-3", "--steps", "3", "--batch", "2", "--warmup", "1",
-          "--val-every", "2", "--val-count", "4", "--width", str(WIDTH),
-          "--log-every", "1", "--device", "cpu", "--out", str(out)])  # fmt: skip
-    return out
-
-
-class TestRun:
-    def test_train_cache_and_code(self, tmp_path):
-        root = tours_128(tmp_path / "d")
-        run = train_run(root, tmp_path / "vae", "t8c8")
-        rows = [json.loads(r) for r in (run / "val.jsonl").read_text().splitlines()]
-        assert [r["step"] for r in rows] == [0, 2, 3]
-        assert len(rows[-1]["kl_channels"]) == 8
-        assert all(math.isfinite(r["val_loss"]) for r in rows)
-        assert len((run / "train.jsonl").read_text().splitlines()) == 3
-        assert sorted(p.name for p in (run / "recon").iterdir()) == [
-            "000000.png", "000002.png", "000003.png"]  # fmt: skip
-        ck = sorted((run / "ckpt").iterdir())[-1]
-        cache = tmp_path / "cache"
-        main(["cache", "--ckpt", str(ck), "--root", str(root), "--device", "cpu",
-              "--out", str(cache)])  # fmt: skip
-        stats = torch.load(cache / "stats.pt", weights_only=False)
-        assert stats["videos"] == ["A", "B", "C"]
-        assert stats["pairs"] == {"A": 23, "B": 23, "C": 23}
-        vae, _ = load(ck, "cpu")
-        x = U8Reader(root / "Zurich")[0:8][None]
-        code = mu_fn(str(cache), "cpu")(x)
-        std = Standardizer(stats["mean"], stats["std"])
-        torch.testing.assert_close(code, vae_tokens(vae, std, x).flatten(1))
-        assert code.shape == (1, 8192)
-        with pytest.raises(ValueError, match="--hires-data"):
-            mu_fn(str(cache), "cpu")(x[..., :64, :64])
-        mean = torch.cat([torch.load(cache / f"{v}.pt").double().reshape(-1, 8)
-                          for v in ("A", "B", "C")]).mean(0)  # fmt: skip
-        torch.testing.assert_close(mean, stats["mean"])
