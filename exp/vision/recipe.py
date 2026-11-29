@@ -21,6 +21,11 @@ value for value.
   \in \mathbb{R}^{w}$, the encoder's output after its last ``LayerNorm``
   (V-JEPA's, I-JEPA's: the target encoder's output). The predictor's
   ``out`` maps to that width.
+- ``target_norm`` (4): ``"layer"`` each target token standardized over its
+  coordinates without an affine map, $(y - \bar y) / \sqrt{s^2 + 10^{-5}}$
+  (``F.layer_norm``; V-JEPA's and I-JEPA's ``forward_target``, on top of the
+  encoder's last ``LayerNorm``, whose learned gain it undoes), or
+  ``"none"`` (the foundation's).
 - ``loss`` (6): each hidden token's error, ``"l2"`` the mean square over its
   coordinates (the foundation's, I-JEPA's) or ``"l1"`` the mean absolute
   (V-JEPA's).
@@ -41,7 +46,8 @@ value for value.
   over the run (V-JEPA's 0.04 to 0.4; the foundation's 0).
 
 V-JEPA computes its schedules over 1.25 times the run; here they end with
-it. Everything else of a run is ``jepa_iid.train_fnd``'s: AdamW (0.9,
+it. V-JEPA clips the gradient's norm at 10; no clip here (the anchor's norms
+stayed below 0.6, ``plans/jepa-audit.md`` 5). Everything else of a run is ``jepa_iid.train_fnd``'s: AdamW (0.9,
 0.999), muP's rates, the warmup and cosine of ``iid.lr_at``, the stacks and
 masks of the arm, the checkpoints of ``jepa_iid.ckpt_steps``.
 
@@ -70,6 +76,7 @@ from typing import Any
 import torch
 import yaml
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from exp.lib import ckpt
 from exp.lib.metrics import effective_rank
@@ -133,6 +140,7 @@ class Recipe:
     target_from: str = "online"  # "online" | "ema"
     stop_grad: bool = False
     target: str = "fixed"  # "fixed" (R h) | "full" (h)
+    target_norm: str = "none"  # "none" | "layer"
     loss: str = "l2"  # "l2" | "l1"
     sigreg_on: str = "mix"  # "mix" | "none"
     mix: str = "gaussian"  # "gaussian" | "orthogonal"
@@ -147,6 +155,7 @@ class Recipe:
         choices = {
             "target_from": ("online", "ema"),
             "target": ("fixed", "full"),
+            "target_norm": ("none", "layer"),
             "loss": ("l2", "l1"),
             "sigreg_on": ("mix", "none"),
             "mix": ("gaussian", "orthogonal"),
@@ -174,6 +183,7 @@ VJEPA = Recipe(
     target_from="ema",
     stop_grad=True,
     target="full",
+    target_norm="layer",
     loss="l1",
     sigreg_on="none",
     lam=0.0,
@@ -329,6 +339,8 @@ def terms(
         assert online is not None
         h = online
     target = mods.proj(h) if recipe.target == "fixed" else h
+    if recipe.target_norm == "layer":
+        target = F.layer_norm(target, target.shape[-1:])
     if recipe.stop_grad:
         target = target.detach()
     z = target.new_zeros(b, 0)  # no SIGReg: no code
@@ -631,6 +643,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--target-from", choices=("online", "ema"))
     ap.add_argument("--stop-grad", action=argparse.BooleanOptionalAction)
     ap.add_argument("--target", choices=("fixed", "full"))
+    ap.add_argument("--target-norm", choices=("none", "layer"))
     ap.add_argument("--loss", choices=("l2", "l1"))
     ap.add_argument("--sigreg-on", choices=("mix", "none"))
     ap.add_argument("--mix", choices=("gaussian", "orthogonal"))
@@ -665,6 +678,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "target_from",
             "stop_grad",
             "target",
+            "target_norm",
             "loss",
             "sigreg_on",
             "mix",

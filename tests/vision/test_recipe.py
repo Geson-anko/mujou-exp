@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 import torch
 import yaml
+from torch import nn
 
 from exp.vision.compose import to_dict
 from exp.vision.eval import PCA_SEED
@@ -149,6 +150,9 @@ class TestVJEPA:
                 b = i % 2
                 img = early_fusion(x[b : b + 1])
                 y = encode(parts.reader(), img, 2)  # the EMA's, full width
+                mu = y.mean(-1, keepdim=True)
+                var = (y - mu).square().mean(-1, keepdim=True)
+                y = (y - mu) / (var + 1e-5).sqrt()  # standardized, no affine
                 vis = (~hidden[i]).nonzero().flatten()[None]
                 ctx = encode(mods, img, 2, vis)
                 slot = context_index(hidden[i : i + 1])[2]
@@ -159,6 +163,25 @@ class TestVJEPA:
         torch.testing.assert_close(got["loss"], got["pred"])
         assert got["z"].shape == (2, 0) and got["sigreg"] == 0
         assert got["targets"].shape == (2, TIMES * GRID * GRID, conf.model.width)
+
+    def test_the_layer_norm_undoes_the_encoders_last_gain_and_shift(self):
+        parts = build(conf_of(), VJEPA, seed=0)
+        assert parts.ema is not None
+        last = [m for m in parts.ema.modules() if isinstance(m, nn.LayerNorm)][-1]
+        with torch.no_grad():  # a learned gain and shift of the target side
+            last.weight.fill_(0.5)
+            last.bias.fill_(0.3)
+        x, hidden = stacks(2), masks(4)
+        y = terms(parts, VJEPA, x, hidden, dirs_of(), heads=2, times=TIMES)["targets"]
+        mean, var = y.mean(-1), y.var(-1, unbiased=False)
+        torch.testing.assert_close(mean, torch.zeros_like(mean), atol=1e-5, rtol=0)
+        torch.testing.assert_close(var, torch.ones_like(var), atol=1e-3, rtol=0)
+        off = replace(VJEPA, target_norm="none")
+        raw = terms(parts, off, x, hidden, dirs_of(), heads=2, times=TIMES)["targets"]
+        torch.testing.assert_close(raw.mean(-1), torch.full_like(mean, 0.3))
+        torch.testing.assert_close(
+            raw.var(-1, unbiased=False), torch.full_like(var, 0.25), atol=1e-3, rtol=0
+        )
 
     def test_both_masks_are_the_mean_of_each_alone(self):
         parts = build(conf_of(), VJEPA, seed=0)
@@ -263,6 +286,7 @@ class TestParts:
         ("change", "match"),
         [
             ({"target": "half"}, "target"),
+            ({"target_norm": "batch"}, "target_norm"),
             ({"lam": 0.5, "sigreg_on": "none"}, "without SIGReg"),
             ({"target_from": "ema", "stop_grad": False}, "stop_grad"),
             ({"lam": 1.5}, "lam"),
