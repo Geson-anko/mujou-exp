@@ -272,8 +272,11 @@ def code_fn(
     kind: str, conf: Any, ref: Tensor, *, arg: str = "", gconf: GeomConf = GeomConf()
 ) -> CodeFn:
     """The map from stacks u8 to codes of ``kind`` (module docstring):
-    ``pca``, ``mean8``, ``vae`` (of the checkpoint ``arg``) or ``places``
-    (``arg`` = ``"module:function=<its arg>"``).
+    ``pca``, ``mean8``, ``vae`` (of the checkpoint ``arg``), ``places``
+    (``arg`` = ``"module:function=<its arg>"``) or ``places-pca`` (the PCA
+    of ``GeomConf.pca_dim`` components of a ``places`` code on the
+    reference stacks, as ``pca``'s of the pixels and of its seed: a code too
+    wide to whiten, such as an encoder's every token).
 
     Raises:
         ValueError: ``kind`` is unknown, or a VAE's stacks are not
@@ -296,10 +299,14 @@ def code_fn(
         assert isinstance(mods, VAEModules)
         places = VaeTokenCode(mods).places
         return lambda x: places(x)["own"]
-    if kind == "places":
+    if kind in ("places", "places-pca"):
         spec, _, a = arg.partition("=")
-        return _factory(spec)(a, conf.device)
-    raise ValueError(f"no code kind {kind!r} (pca, mean8, vae, places)")
+        fn = _factory(spec)(a, conf.device)
+        if kind == "places":
+            return fn
+        gen = torch.Generator().manual_seed(conf.seed + PCA_SEED)
+        return PCACode.fit(fn, ref, gconf.pca_dim, gen=gen, device=conf.device).mu
+    raise ValueError(f"no code kind {kind!r} (pca, mean8, vae, places, places-pca)")
 
 
 def encode_code(
@@ -568,6 +575,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
     enc.add_argument("--code", choices=CODES)
     enc.add_argument("--vae", nargs=2, metavar=("NAME", "CKPT"))
     enc.add_argument("--places", nargs=3, metavar=("NAME", "MODULE:FUNCTION", "ARG"))
+    enc.add_argument(
+        "--pca", action="store_true", help="--places's code by its PCA (places-pca)"
+    )
     enc.add_argument("--root", type=Path)
     enc.add_argument("--device")
     rot = sub.add_parser("rot")
@@ -602,7 +612,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
             (name, arg), kind = a.vae, "vae"
         else:
             name, spec, arg0 = a.places
-            kind, arg = "places", f"{spec}={arg0}"
+            kind, arg = "places-pca" if a.pca else "places", f"{spec}={arg0}"
         return encode_code(name, kind, conf, a.sets, a.out, arg=arg, root=a.root,
                            fconf=fconf)  # fmt: skip
     if a.cmd == "rot":
