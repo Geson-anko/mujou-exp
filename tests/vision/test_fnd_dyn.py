@@ -13,17 +13,24 @@ the two-point linear; its filter is each state's scalar one, whose prior
 variance $M$ solves $M^2 + (R(1 - \phi^2) - q) M - qR = 0$, of a decay
 $\phi R / (M + R)$ in (0, 1): a minGRU's unit), (c) a reversible process (the future and the past
 alike), (d) white noise ($R_{\mathrm{clim}} \approx 1$); untrained (the
-two-point linear alone) it fails (b), so the check is not empty.
+two-point linear alone) it fails (b), so the check is not empty. Of
+``--hires-data``: a data of every frame enlarged 2 x 2, read by a code that
+shrinks it back, gives the pixels' sequences to the bit.
 """
 
 import json
 import math
+from dataclasses import replace
 
 import pytest
 import torch
+from torch.nn import functional as F
 
 from exp.lib.gru_dyn import GRUConf, seq_set
 from exp.lib.synth_series import kalman_errors, ou
+from exp.lib.tours.walking_tours import videos
+from exp.lib.video_io import U8Reader
+from exp.vision import fnd_dyn, width_eval
 from exp.vision.fnd_dyn import (
     CheckConf,
     check_model,
@@ -38,6 +45,14 @@ from exp.vision.fnd_dyn import (
     save_sets,
     stack_starts,
 )
+from exp.vision.geom_eval import _sets_at
+from exp.vision.jepa_eval import pixels
+from tests.vision.test_fill_eval import TINY as FILL_TINY
+from tests.vision.test_geom_eval import TINY, tours_with_zurich
+from tests.vision.test_hi128 import enlarged, write_data
+from tests.vision.test_jepa_eval import SPAN, conf_of as jepa_conf_of
+from tests.vision.test_stream_eval import EVERY
+from tests.vision.test_width_eval import WTINY
 
 SMALL = GRUConf(width=16, window=32, burn=4, lags=(1, 2, 4), batch=32, patience=5,
                 max_epochs=300)  # fmt: skip
@@ -217,3 +232,61 @@ class TestHires:
     def test_the_128px_stacks_are_of_a_places_code(self, tmp_path):
         with pytest.raises(ValueError, match="places code"):
             encode_code("pca", "pca", None, tmp_path, tmp_path, hires=tmp_path)
+
+    def test_the_128px_stacks_are_of_the_same_frames(self, tmp_path, monkeypatch):
+        """Every frame of ``hires`` is the frame enlarged 2 x 2: a code that
+        shrinks it back by the area average is given the stacks of the same
+        places in every set (train, val, rec, Zurich) and the reference, so
+        its sequences are the pixels' without ``hires`` to the bit; a
+        ``hires`` shifted by one frame is refused."""
+
+        def tiny(conf, sets_dir, root, gconf, wconf, fconf, spacing, span, *,
+                 hires=None):  # fmt: skip
+            # the data too small for the plan's widths and fill sets
+            return width_eval.sets_and_ref(conf, sets_dir, root, gconf, WTINY,
+                                           FILL_TINY, EVERY, SPAN, hires=hires)  # fmt: skip
+
+        monkeypatch.setattr(fnd_dyn, "sets_and_ref", tiny)
+        root = tours_with_zurich(tmp_path / "d")
+        frames = {v: U8Reader(root / v)[0 : len(U8Reader(root / v))]
+                  for v in videos(root)}  # fmt: skip
+        hi = write_data(tmp_path / "hi", {v: enlarged(x) for v, x in frames.items()})
+        conf = replace(jepa_conf_of(), device="cpu")
+        sets_dir = tmp_path / "tlin"
+        _sets_at(sets_dir, conf, root, TINY)
+        me = "tests.vision.test_fnd_dyn"
+        want, _ = load_sets(encode_code("px", "places", conf, sets_dir, tmp_path / "lo",
+                                        arg=f"{me}:pixels_fn=", root=root,
+                                        gconf=TINY))  # fmt: skip
+        target = encode_code("px", "places", conf, sets_dir, tmp_path / "hi_out",
+                             arg=f"{me}:shrunk_pixels_fn=", root=root, gconf=TINY,
+                             hires=hi)  # fmt: skip
+        got, meta = load_sets(target)
+        assert meta["hires"] == str(hi)
+        assert sorted(got) == sorted(want) == ["rec", "train", "val", "zurich"]
+        for role in want:
+            assert len(want[role].w) > 0
+            assert torch.equal(got[role].w, want[role].w), role
+        shifted = write_data(tmp_path / "shift", {
+            v: enlarged(torch.cat([x[1:], x[-1:]])) for v, x in frames.items()
+        })  # fmt: skip
+        with pytest.raises(ValueError, match="differ from the places"):
+            encode_code("px", "places", conf, sets_dir, tmp_path / "s",
+                        arg=f"{me}:shrunk_pixels_fn=", root=root, gconf=TINY,
+                        hires=shifted)  # fmt: skip
+
+
+def pixels_fn(arg: str, device: str):
+    """A ``places`` factory: the stacks' pixels (``jepa_eval.pixels``)."""
+    return pixels
+
+
+def shrunk_pixels_fn(arg: str, device: str):
+    """A ``places`` factory: the pixels of the stacks shrunk 2 x 2 by the
+    area average (of an enlarged stack, its own pixels)."""
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        down = F.avg_pool2d(x.flatten(0, 1).double(), 2).unflatten(0, x.shape[:2])
+        return pixels(down)
+
+    return fn
