@@ -321,10 +321,12 @@ def encode_code(
     root: Path | None = None,
     fconf: FndConf = FndConf(),
     gconf: GeomConf = GeomConf(),
+    k: int | None = None,
 ) -> Path:
     """The whitened sequences of the code ``name`` (of ``kind``, ``arg``)
     into ``out / "codes" / f"{name}.pt"`` (module docstring; the sets of
-    ``conf``'s data, Zurich's cuts of ``sets_dir``). Returns the file."""
+    ``conf``'s data, Zurich's cuts of ``sets_dir``), of ``k`` components
+    (``gconf.k`` if None; more as a diagnosis). Returns the file."""
     dev = torch.device(conf.device)
     ws, zurich, ref, root = sets_and_ref(
         conf, sets_dir, root, gconf, WidthConf(), FillConf(), None, None
@@ -333,10 +335,10 @@ def encode_code(
     t = conf.data.tours
     with torch.no_grad():
         raw_ref = torch.cat([fn(c.to(dev)).double().cpu() for c in ref.split(BATCH)])
-    wh = Whitener.fit(raw_ref, gconf.k, c_eps=gconf.c_eps)
+    wh = Whitener.fit(raw_ref, k or gconf.k, c_eps=gconf.c_eps)
     target = out / "codes" / f"{name}.pt"
     meta: dict[str, Any] = {"code": name, "kind": kind, "arg": arg,
-                            "spec": wh.spec(), "geom": asdict(gconf),
+                            "spec": wh.spec(), "geom": asdict(gconf), "k": k or gconf.k,
                             "fnd": json.loads(json.dumps(asdict(fconf)))}  # fmt: skip
     if not wh.scoreable:
         save_sets(target, {}, meta | {"unmeasurable": wh.why})
@@ -580,7 +582,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
         "--pca", action="store_true", help="--places's code by its PCA (places-pca)"
     )
     enc.add_argument(
-        "--k", type=int, help="whitened components (GeomConf.k; a diagnosis)"
+        "--k", type=int, help="whitened components (GeomConf.k if not given)"
     )
     enc.add_argument("--root", type=Path)
     enc.add_argument("--device")
@@ -617,9 +619,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
         else:
             name, spec, arg0 = a.places
             kind, arg = "places-pca" if a.pca else "places", f"{spec}={arg0}"
-        gconf = GeomConf() if a.k is None else replace(GeomConf(), k=a.k)
         return encode_code(name, kind, conf, a.sets, a.out, arg=arg, root=a.root,
-                           fconf=fconf, gconf=gconf)  # fmt: skip
+                           fconf=fconf, k=a.k)  # fmt: skip
     if a.cmd == "rot":
         sets, meta = load_sets(_codes_path(a.out, "pca"))
         target = _codes_path(a.out, "rot")
