@@ -54,4 +54,4 @@ Walking Tours（[exp/video/](exp/video/) の M15 の実動画）は、ホスト�
 
 ## mujou を変更するとき
 
-[CLAUDE.md](CLAUDE.md) と skill `mujou-upstream`（`.claude/skills/mujou-upstream/SKILL.md`）を参照。
+[AGENTS.md](AGENTS.md) と skill `mujou-upstream`（`.agents/skills/mujou-upstream/SKILL.md`）を参照。

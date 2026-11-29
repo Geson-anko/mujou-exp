@@ -29,7 +29,7 @@
 
 ## feedback
 
-- [ルーティンは sonnet に](feedback_routine_to_sonnet.md) — 2026-11-18、run の投入・監視・posthoc・集計は sonnet のサブエージェントか Workflow に任せる。std-00〜03 に並列、mini-00 は試し
+- [ルーティンは flash に](feedback_routine_to_flash.md) — 2026-11-18、run の投入・監視・posthoc・集計は flash のサブエージェントか Workflow に任せる。std-00〜03 に並列、mini-00 は試し
 - [質問は最後にまとめる](feedback_questions_at_end.md) — 推奨案で進み、質問は区切りにまとめて出す
 - [ドキュメントは日本語](feedback_docs_in_japanese.md) — README・規約・計画書・skill・memory は日本語。docstring とコメントは英語
 - [指標は定性評価と照合](feedback_metrics_need_qualitative_check.md) — 予測の数値はデコードした画像と合うか確かめてから条件に使う
@@ -37,4 +37,4 @@
 - [手法はシンプルで基礎的に](feedback_simple_fundamental.md) — 2026-11-12、理論の裏付けのないヒューリスティック（後付けの正規化・罰・拡張）は入れない。自明な解を目的の式から導出で確かめる
 - [ソースを tmp に置かない](feedback_no_sources_in_tmp.md) — 解析・較正のスクリプトは必ずリポジトリへ（tmp は消える）
 - [手法の前に学習の設定](feedback_learn_setting_first.md) — 2026-11-13、うまくいかないときは optimizer（SGD・RMSProp・Adam）と学習率を 10 倍刻みで掃引して損失が下がる条件を先に探す
-- [結果の書き方](feedback_results_writing.md) — 2026-11-18、体系的に順を追って説明し、日本語は sonnet/haiku に /yomiyasu で推敲させる。文科省の HP の文体が手本
+- [結果の書き方](feedback_results_writing.md) — 2026-11-18、体系的に順を追って説明し、日本語は flash サブエージェントに yomiyasu で推敲させる。文科省の HP の文体が手本
