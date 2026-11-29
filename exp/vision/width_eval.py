@@ -138,6 +138,7 @@ from exp.vision.geom_eval import (  # the geom job's own helpers, reused as they
     population_whitener,
     variants,
 )
+from exp.vision.hi128 import check_places, stacks_at
 from exp.vision.jepa_diag import run_ckpts
 from exp.vision.jepa_eval import PCA_SEED, ColorCode, PCACode, pixels, vae_at
 from exp.vision.models import VAEModules, build_vae
@@ -1626,14 +1627,28 @@ def places_of(
 def sets_and_ref(
     conf: Any, sets_dir: Path, root: Path | None, gconf: GeomConf, wconf: WidthConf,
     fconf: FillConf, spacing: Mapping[str, Any] | None, span: float | None,
+    *, hires: Path | None = None,
 ) -> tuple[WidthSets, Any, Tensor, Path]:  # fmt: skip
+    """The width sets, Zurich, the reference stacks (``fill_sets``'s ``fit``)
+    and the data's root; with ``hires`` (another prepared data of the same
+    frames, ``hi128``) the reference stacks read from it at the same places
+    (``hi128.check_places``).
+
+    Raises:
+        ValueError: ``hires``'s stacks are not of the places (``check_places``).
+    """
     root = tours_root(conf.data.tours.data_version) if root is None else root
     sets, zurich = _sets_at(sets_dir, conf, root, gconf)
     t = conf.data.tours
     ws = width_sets(sets, gconf, wconf, zurich.frames, stack=t.frames, stride=t.stride,
                     dev=torch.device(conf.device))  # fmt: skip
     kw: dict[str, Any] = {} if span is None else {"span": span}
-    ref = fill_sets(conf, root, fconf, spacing=spacing, **kw).fit
+    fs = fill_sets(conf, root, fconf, spacing=spacing, **kw)
+    ref = fs.fit
+    if hires is not None:
+        assert fs.places is not None  # fill_sets's
+        ref = stacks_at(hires, fs.places["fit"], t.frames, t.stride)
+        check_places(ref, fs.fit)
     return ws, zurich, ref, root
 
 

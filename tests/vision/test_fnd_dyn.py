@@ -29,6 +29,7 @@ from exp.vision.fnd_dyn import (
     check_model,
     check_unit,
     cut_keep,
+    encode_code,
     encode_stacks,
     gru_rows,
     lin_rows,
@@ -210,3 +211,9 @@ class TestCli:
         rows = json.loads(target.read_text())
         assert [r["dir"] for r in rows] == ["future", "past"]
         assert all(r["lags"] == list(LAGS) and r["code"] == "rot" for r in rows)
+
+
+class TestHires:
+    def test_the_128px_stacks_are_of_a_places_code(self, tmp_path):
+        with pytest.raises(ValueError, match="places code"):
+            encode_code("pca", "pca", None, tmp_path, tmp_path, hires=tmp_path)

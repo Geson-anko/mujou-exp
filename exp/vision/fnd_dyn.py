@@ -41,6 +41,7 @@ synthetic checks ``check`` (``CHECKS``, below)::
     python -m exp.vision.fnd_dyn encode --config <v18c run> --sets runs/v18c-tlin \
         --out runs/fnd-dyn --code pca [--vae v16 <ckpt>] [--places init <mod:fn> <arg>] \
         [--k 256]   # a diagnosis: more whitened components than GeomConf.k
+        [--hires-data <data_version>]   # a places code given the 128 px stacks (hi128)
     python -m exp.vision.fnd_dyn rot --out runs/fnd-dyn
     python -m exp.vision.fnd_dyn gru --out runs/fnd-dyn --code pca --layers 1 \
         --dir future --seed 6001 [--device cuda]
@@ -121,6 +122,7 @@ from exp.lib.gru_dyn import (
 from exp.lib.midpoint import Whitener
 from exp.lib.provenance import configure_determinism
 from exp.lib.synth_series import kalman_errors, lgssm, lgssm_gamma, white
+from exp.lib.tours.stacks import tours_root
 from exp.lib.tours.walking_tours import videos
 from exp.lib.video_io import U8Reader
 from exp.vision.content_eval import ContentConf, orthogonal
@@ -322,14 +324,26 @@ def encode_code(
     fconf: FndConf = FndConf(),
     gconf: GeomConf = GeomConf(),
     k: int | None = None,
+    hires: Path | None = None,
 ) -> Path:
     """The whitened sequences of the code ``name`` (of ``kind``, ``arg``)
     into ``out / "codes" / f"{name}.pt"`` (module docstring; the sets of
     ``conf``'s data, Zurich's cuts of ``sets_dir``), of ``k`` components
-    (``gconf.k`` if None; more as a diagnosis). Returns the file."""
+    (``gconf.k`` if None; more as a diagnosis). With ``hires`` (the 128 px
+    data of the same frames, ``hi128``; a ``places`` code only) the code is
+    given the stacks of the same places read from it, every set, sequence
+    and stack chosen as without. Returns the file.
+
+    Raises:
+        ValueError: ``hires`` with a code that is not ``places`` or
+            ``places-pca``, or a video of ``hires`` has another number of
+            frames.
+    """
+    if hires is not None and kind not in ("places", "places-pca"):
+        raise ValueError(f"the 128 px stacks are of a places code, not {kind!r}")
     dev = torch.device(conf.device)
     ws, zurich, ref, root = sets_and_ref(
-        conf, sets_dir, root, gconf, WidthConf(), FillConf(), None, None
+        conf, sets_dir, root, gconf, WidthConf(), FillConf(), None, None, hires=hires
     )
     fn = code_fn(kind, conf, ref, arg=arg, gconf=gconf)
     t = conf.data.tours
@@ -340,6 +354,8 @@ def encode_code(
     meta: dict[str, Any] = {"code": name, "kind": kind, "arg": arg,
                             "spec": wh.spec(), "geom": asdict(gconf), "k": k or gconf.k,
                             "fnd": json.loads(json.dumps(asdict(fconf)))}  # fmt: skip
+    if hires is not None:
+        meta["hires"] = str(hires)
     if not wh.scoreable:
         save_sets(target, {}, meta | {"unmeasurable": wh.why})
         return target
@@ -350,7 +366,7 @@ def encode_code(
     for role in ROLES:
         ws_, lengths = [], []
         for v in roles[role]:
-            reader = U8Reader(root / v)
+            reader = _same_frames(root, hires, v)
             starts = stack_starts(len(reader), t.frames, t.stride)
             ws_.append(encode_stacks(fn, lambda a, b, r=reader: r[a:b], starts, t.frames,
                                      t.stride, dev, wh.white, fconf.read))  # fmt: skip
@@ -359,7 +375,10 @@ def encode_code(
                              shifted=role == "rec")  # fmt: skip
     frames = zurich.frames
     starts = stack_starts(len(frames), t.frames, t.stride)
-    wz = encode_stacks(fn, lambda a, b: frames[a:b], starts, t.frames, t.stride, dev,
+    src: Tensor | U8Reader = frames
+    if hires is not None:
+        src = _same_frames(root, hires, t.held_out)
+    wz = encode_stacks(fn, lambda a, b: src[a:b], starts, t.frames, t.stride, dev,
                        wh.white, fconf.read)  # fmt: skip
     keep = cut_keep(ws.before, starts, (t.frames - 1) * t.stride, margin)
     sets["zurich"] = seq_set(
@@ -369,6 +388,22 @@ def encode_code(
              "frames": t.frames, "stride": t.stride}  # fmt: skip
     save_sets(target, sets, meta)
     return target
+
+
+def _same_frames(root: Path, hires: Path | None, video: str) -> U8Reader:
+    """The frames of ``video`` from ``root``, or from ``hires`` if given.
+
+    Raises:
+        ValueError: ``hires``'s video has another number of frames.
+    """
+    reader = U8Reader(root / video)
+    if hires is None:
+        return reader
+    hi = U8Reader(hires / video)
+    if len(hi) != len(reader):
+        raise ValueError(f"{video} has {len(hi)} frames at {hires}, {len(reader)} at "
+                         f"{root}")  # fmt: skip
+    return hi
 
 
 # -- the rows -----------------------------------------------------------------------
@@ -585,6 +620,11 @@ def main(argv: Sequence[str] | None = None) -> Path:
         "--k", type=int, help="whitened components (GeomConf.k if not given)"
     )
     enc.add_argument("--root", type=Path)
+    enc.add_argument(
+        "--hires-data",
+        help="a places code reads the stacks of this 128 px data_version (hi128)",
+    )
+    enc.add_argument("--hires-root", type=Path, help="instead of --hires-data's root")
     enc.add_argument("--device")
     rot = sub.add_parser("rot")
     rot.add_argument("--out", type=Path, required=True)
@@ -619,8 +659,11 @@ def main(argv: Sequence[str] | None = None) -> Path:
         else:
             name, spec, arg0 = a.places
             kind, arg = "places-pca" if a.pca else "places", f"{spec}={arg0}"
+        hires = a.hires_root
+        if hires is None and a.hires_data:
+            hires = tours_root(a.hires_data)
         return encode_code(name, kind, conf, a.sets, a.out, arg=arg, root=a.root,
-                           fconf=fconf, k=a.k)  # fmt: skip
+                           fconf=fconf, k=a.k, hires=hires)  # fmt: skip
     if a.cmd == "rot":
         sets, meta = load_sets(_codes_path(a.out, "pca"))
         target = _codes_path(a.out, "rot")
