@@ -39,7 +39,8 @@ linear of every lag in both directions, ``dynpred.fit_linear``), and the
 synthetic checks ``check`` (``CHECKS``, below)::
 
     python -m exp.vision.fnd_dyn encode --config <v18c run> --sets runs/v18c-tlin \
-        --out runs/fnd-dyn --code pca [--vae v16 <ckpt>] [--places init <mod:fn> <arg>]
+        --out runs/fnd-dyn --code pca [--vae v16 <ckpt>] [--places init <mod:fn> <arg>] \
+        [--k 256]   # a diagnosis: more whitened components than GeomConf.k
     python -m exp.vision.fnd_dyn rot --out runs/fnd-dyn
     python -m exp.vision.fnd_dyn gru --out runs/fnd-dyn --code pca --layers 1 \
         --dir future --seed 6001 [--device cuda]
@@ -578,6 +579,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
     enc.add_argument(
         "--pca", action="store_true", help="--places's code by its PCA (places-pca)"
     )
+    enc.add_argument(
+        "--k", type=int, help="whitened components (GeomConf.k; a diagnosis)"
+    )
     enc.add_argument("--root", type=Path)
     enc.add_argument("--device")
     rot = sub.add_parser("rot")
@@ -613,8 +617,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
         else:
             name, spec, arg0 = a.places
             kind, arg = "places-pca" if a.pca else "places", f"{spec}={arg0}"
+        gconf = GeomConf() if a.k is None else replace(GeomConf(), k=a.k)
         return encode_code(name, kind, conf, a.sets, a.out, arg=arg, root=a.root,
-                           fconf=fconf)  # fmt: skip
+                           fconf=fconf, gconf=gconf)  # fmt: skip
     if a.cmd == "rot":
         sets, meta = load_sets(_codes_path(a.out, "pca"))
         target = _codes_path(a.out, "rot")

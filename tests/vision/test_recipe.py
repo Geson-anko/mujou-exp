@@ -50,6 +50,7 @@ from exp.vision.recipe import (
     orthogonal,
     ramp,
     terms,
+    tokens_fn,
 )
 from tests.vision.test_fnd_jepa import GRID, PATCH, TIMES, conf_of, masks, stacks
 from tests.vision.test_jepa_iid import conf_of as iid_conf_of, random_tours
@@ -333,6 +334,17 @@ class TestCode:
         torch.testing.assert_close(got, want)
         not_online = encode(parts.jepa, early_fusion(x), conf.model.head_count)
         assert not torch.equal(got, not_online.flatten(1))
+
+    def test_tokens_fn_is_h_by_time_and_place(self, tmp_path):
+        root = random_tours(tmp_path / "d")
+        out = vjepa_run(root, tmp_path)
+        last = sorted((out / "ckpt").glob("*.pt"))[-1]
+        conf, _, parts = load(last, "cpu")
+        x = torch.randint(256, (3, 8, 3, 16, 16), dtype=torch.uint8)
+        got = tokens_fn(str(last), "cpu")(x)
+        h = encode(parts.reader(), early_fusion(x), conf.model.head_count)
+        assert got.shape == (3, TIMES, GRID * GRID, conf.model.width)
+        torch.testing.assert_close(got.flatten(1, 2), h)
 
     def test_places_pca_is_pcas_rule_of_the_code(self, tmp_path):
         root = random_tours(tmp_path / "d")

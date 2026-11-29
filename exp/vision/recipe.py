@@ -610,6 +610,15 @@ def h_fn(arg: str, device: str) -> Callable[[Tensor], Tensor]:
     return fn
 
 
+def tokens_fn(arg: str, device: str) -> Callable[[Tensor], Tensor]:
+    """``fnd_guard time-r2``'s factory of tokens (``--places``): ``h_fn``'s
+    $\\mathrm{vec}(h)$ as the tokens ``(B, T, P, w)``, time-major."""
+    conf = load(Path(arg), device)[0]
+    times = conf.data.tours.frames // fnd_jepa.TUBELET
+    fn = h_fn(arg, device)
+    return lambda x: fn(x).unflatten(1, (times, -1, conf.model.width))
+
+
 def _pair(text: str) -> tuple[float, float]:
     """``a:b`` as ``(a, b)``; ``a`` as ``(a, a)``."""
     a, _, b = text.partition(":")
