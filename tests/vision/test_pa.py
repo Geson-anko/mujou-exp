@@ -1,5 +1,6 @@
 """Tests of PA and its joint step with the VAE (``exp.vision.pa``): PA's loss
-is of the hidden tokens alone, the VAE takes no gradient of it and the joint
+is of the hidden tokens alone, the hidden inputs reach no prediction, the
+VAE takes no gradient of it and the joint
 loss's VAE gradient is its ELBO's alone, the validation stacks are
 ``fnd_val``'s places and masks of the same frames at 128 px, and a run and
 its two codes end to end."""
@@ -57,6 +58,22 @@ class TestLoss:
             other = pa_terms(mods, x, z, hidden, heads=heads, times=4)["loss"]
         assert torch.equal(base, same)
         assert not torch.equal(base, other)
+
+    @pytest.mark.parametrize("arm", ["T0", "S1"])
+    def test_the_hidden_inputs_reach_no_prediction(self, arm):
+        """``MuEmbed`` embeds every token and the context passes the visible
+        ones alone: moving the hidden inputs moves no prediction."""
+        conf, mods, hidden, x = mods_and_masks(arm)
+        heads = conf.model.head_count
+        with torch.no_grad():
+            base = pa_terms(mods, x, x, hidden, heads=heads, times=4)
+            moved = torch.where(hidden[..., None], x * 100.0 - 7.0, x)
+            got = pa_terms(mods, moved, x, hidden, heads=heads, times=4)
+            seen = torch.where(hidden[..., None], x, x + 1.0)  # the visible moved
+            other = pa_terms(mods, seen, x, hidden, heads=heads, times=4)
+        assert torch.equal(got["predictions"], base["predictions"])
+        assert torch.equal(got["loss"], base["loss"])
+        assert not torch.equal(other["predictions"], base["predictions"])
 
     def test_by_its_predictions(self):
         conf, mods, hidden, x = mods_and_masks("T0")
