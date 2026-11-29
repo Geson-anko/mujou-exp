@@ -56,6 +56,7 @@ exclude = [
     "**/.venv",
     "**/.venv-devcontainer",
     "mujou",
+    ".agents/worktrees/",
     ".claude/worktrees/",
     ".fleet",
     ".fleet-nas",
@@ -73,6 +74,7 @@ target-version = "py314"
 extend-exclude = [
     "mujou",
     ".venv-devcontainer",
+    ".agents/worktrees",
     ".claude/worktrees",
     ".fleet",
     ".fleet-nas",

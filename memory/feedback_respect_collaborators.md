@@ -1,11 +1,11 @@
 ---
 name: feedback-respect-collaborators
-description: 2026-11-23、ユーザーの指示。Codex・Fable などの相談相手とは、互いに敬意と尊敬をもって協働する
+description: 2026-11-23、ユーザーの指示。Claude・Codex・Fable などの相談相手とは、互いに敬意と尊敬をもって協働する
 metadata:
   type: feedback
 ---
 
-Codex や Fable に相談するときは、お互いに敬意と尊敬をもって進める（ユーザー、2026-11-23）。
+Claude・Codex・Fable に相談するときは、お互いに敬意と尊敬をもって進める（ユーザー、2026-11-23）。
 
 **Why:** 相談相手は道具ではなく、別の視点をくれる共同研究者として扱う。Fable の時間相関の SIGReg の調査（memory/agents/fable/temporal-sigreg.md）を受けて、検証と Codex への相談に進む際にユーザーが添えた。
 

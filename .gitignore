@@ -31,9 +31,9 @@ logs/
 *.pt
 *.pth
 
-# Claude Code
+# AI coding agents
+.agents/worktrees/
 .claude/worktrees/
-.claude/settings.local.json
 
 # Environment overrides
 .env
