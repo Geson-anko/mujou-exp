@@ -125,6 +125,26 @@ class TestJoint:
             torch.testing.assert_close(a, b, rtol=1e-6, atol=0)
         torch.testing.assert_close(out["elbo"], elbo.detach())
 
+    def test_the_blocks_computed_again_give_the_same_step(self):
+        """``again`` (``--checkpoint-blocks``) recomputes the same operations
+        in the backward: the same loss and gradients."""
+        conf, vae, mods, args = joint("t16c32")
+        params = [*vae.parameters(), *mods.parameters()]
+        grads = []
+        for again in (False, True):
+            for p in params:
+                p.grad = None
+            out = joint_terms(vae, mods, *args, heads=conf.model.head_count, times=4,
+                              again=again)  # fmt: skip
+            out["loss"].backward()
+            grads.append((out["loss"].detach(), [p.grad for p in params]))
+        (l0, g0), (l1, g1) = grads
+        assert torch.equal(l0, l1)
+        for a, b in zip(g0, g1, strict=True):
+            assert (a is None) == (b is None)
+            if a is not None:
+                torch.testing.assert_close(a, b, rtol=1e-6, atol=0)
+
     def test_the_targets_are_the_vaes_tokens(self):
         conf, vae, mods, args = joint("t8c8")
         out = joint_terms(vae, mods, *args, heads=conf.model.head_count, times=4)
@@ -169,7 +189,7 @@ class TestRun:
               "--arm", "S1", "--lr", "1e-3", "--steps", "3", "--batch", "4",
               "--warmup", "1", "--vae-width", str(WIDTH), "--val-count", "6",
               "--held-count", "8", "--log-every", "1", "--config", str(cfg),
-              "--device", "cpu", "--out", str(out)])  # fmt: skip
+              "--checkpoint-blocks", "--device", "cpu", "--out", str(out)])  # fmt: skip
         rows = [json.loads(r) for r in (out / "val.jsonl").read_text().splitlines()]
         assert [r["step"] for r in rows] == [0, 3]
         for r in rows:
@@ -182,6 +202,7 @@ class TestRun:
         settings = json.loads((out / "pa.json").read_text())
         assert settings["val"]["video"] in ("A", "B", "C")
         assert settings["vae"]["shape"]["name"] == "t8c8"
+        assert settings["checkpoint_blocks"]
         ck = sorted((out / "ckpt").iterdir())[-1]
         x = U8Reader(root / "Zurich")[0:8][None]
         _, _, vae, _ = load(ck, "cpu")

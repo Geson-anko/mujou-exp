@@ -64,7 +64,8 @@ tokens -> the encoder of every token, no mask, ``(B, 256 w)``) and
 ``vae_fn`` (``vae``: the VAE's tokens, ``(B, 8192)``)::
 
     python -m exp.vision.pa --hires-data <dv> --shape t16c32 --arm S1 --lr 1e-4 \
-        --steps 6000 --out runs/vae-pa/t16c32-S1-lr1e-4 [--batch 128] [--seed 0]
+        --steps 6000 --out runs/vae-pa/t16c32-S1-lr1e-4 [--batch 128] [--seed 0] \
+        [--checkpoint-blocks]
 """
 
 import argparse
@@ -179,15 +180,23 @@ def build(
 
 
 def pa_terms(
-    mods: JEPAModules, x: Tensor, y: Tensor, hidden: Tensor, *, heads: int, times: int
+    mods: JEPAModules,
+    x: Tensor,
+    y: Tensor,
+    hidden: Tensor,
+    *,
+    heads: int,
+    times: int,
+    again: bool = False,
 ) -> dict[str, Tensor]:
     r"""PA's loss (module docstring) of the input tokens ``x`` ``(B, |Ω|,
     d)`` and their targets ``y`` (the same of a run) under the masks
     ``hidden`` ``(B, |Ω|)`` (True hidden): ``loss``; detached, each stack's
     error ``per`` ``(B,)`` and the predictions ``predictions`` ``(B, |Ω|,
-    d)`` (read at the hidden tokens)."""
+    d)`` (read at the hidden tokens). With ``again`` the encoder's blocks
+    are computed again in the backward (``fnd_jepa.encode``)."""
     keep, valid, slot = context_index(hidden)
-    context = encode(mods, x, heads, keep, valid)
+    context = encode(mods, x, heads, keep, valid, again=again)
     y_hat = complete(mods, context, slot, hidden, times)
     err = (y_hat - y).square().mean(-1)  # (B, |Ω|)
     per = (err * hidden).sum(1) / hidden.sum(1)
@@ -204,6 +213,7 @@ def joint_terms(
     *,
     heads: int,
     times: int,
+    again: bool = False,
 ) -> dict[str, Tensor]:
     r"""One step's loss (module docstring) of the stacks ``x`` u8 ``(B, 8, 3,
     S, S)`` with the dequantization ``u`` (as ``x``) and the VAE's noise
@@ -212,11 +222,11 @@ def joint_terms(
     ($-\mathcal{L} / D$) and ``pa``; of ``tok_vae.neg_elbo`` ``nll``,
     ``kl``, ``sq`` and ``kl_channels`` (a stack, or summed); detached,
     $\mu$ ``mu`` ``(B, T, G, G, C)`` and merged, PA's ``tokens`` ``(B, |Ω|,
-    32)``; of ``pa_terms`` ``per`` and ``predictions``."""
+    32)``; of ``pa_terms`` ``per`` and ``predictions`` (``again`` its)."""
     v = tok_vae.neg_elbo(vae, x, u, eps)
     mu = v["mu"].detach()
     y = tok_vae.merge(mu)
-    p = pa_terms(mods, y, y, hidden, heads=heads, times=times)
+    p = pa_terms(mods, y, y, hidden, heads=heads, times=times, again=again)
     elbo = v["loss"] / x[0].numel()
     return {"loss": elbo + p["loss"], "elbo": elbo, "pa": p["loss"],
             "nll": v["nll"], "kl": v["kl"], "sq": v["sq"],
@@ -361,6 +371,7 @@ def train(
     pred_blocks: int = PRED_BLOCKS,
     val_count: int | None = None,
     held_count: int | None = None,
+    checkpoint_blocks: bool = False,
 ) -> None:
     """Learn the VAE of ``shape`` and PA together (module docstring) on the
     128 px data ``hires_data`` at ``root`` into ``out``: ``config.yaml``
@@ -370,7 +381,8 @@ def train(
     ``hidden``; ``log_sigma``, ``lr``, ``sec``, ``draw_sec`` (the waits for
     the next batch)), ``val.jsonl``, ``recon/<step>.png`` and ``ckpt/<t>.pt``
     at the checkpoints. ``val_count`` and ``held_count`` (``fnd_val``'s if
-    None) are the validation's stacks.
+    None) are the validation's stacks; ``checkpoint_blocks`` computes the
+    encoder's blocks again in the backward (the same numbers, less memory).
 
     Raises:
         ValueError: ``arm`` is not of ``ARMS``.
@@ -415,6 +427,7 @@ def train(
             "vae_val": VAE_VAL_SEED,
         },  # fmt: skip
         "val": {"video": val.video, "count": len(val.stacks), "held": len(val.held)},
+        "checkpoint_blocks": checkpoint_blocks,
         "determinism": configure_determinism(conf.device),
     }
     prov = of_diagnosis({})
@@ -473,7 +486,8 @@ def train(
             rate = lr_at(step, lr=lr, warmup=warmup, steps=steps)
             for group in opt.param_groups:
                 group["lr"] = rate * group["mult"]
-            terms = joint_terms(vae, mods, x, u, eps, hidden, heads=heads, times=times)
+            terms = joint_terms(vae, mods, x, u, eps, hidden, heads=heads, times=times,
+                                again=checkpoint_blocks)  # fmt: skip
             opt.zero_grad(set_to_none=True)
             terms["loss"].backward()
             norms = [_grad_norm(vae_params), _grad_norm(pa_params)]
@@ -594,6 +608,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
     ap.add_argument("--val-count", type=int, help="default: fnd_val.VAL_COUNT")
     ap.add_argument("--held-count", type=int, help="default: fnd_val.HELD_COUNT")
     ap.add_argument("--log-every", type=int, default=100)
+    ap.add_argument("--checkpoint-blocks", action="store_true",
+                    help="compute the encoder's blocks again in the backward")  # fmt: skip
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", type=Path, required=True)
@@ -606,7 +622,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
           hires_data=a.hires_data, shape=SHAPES[a.shape], arm=a.arm, lr=a.lr,
           steps=a.steps, batch=a.batch, warmup=a.warmup, log_every=a.log_every,
           vae_width=a.vae_width, pred_width=a.pred_width, pred_blocks=a.pred_blocks,
-          val_count=a.val_count, held_count=a.held_count)  # fmt: skip
+          val_count=a.val_count, held_count=a.held_count,
+          checkpoint_blocks=a.checkpoint_blocks)  # fmt: skip
     return a.out
 
 
