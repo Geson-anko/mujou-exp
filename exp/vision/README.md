@@ -6800,3 +6800,40 @@ V19 の値を見る前に書く。
 2. したがって、主の比べで「広い」と言える見込みは低い。内容のガードが要る場面は来ないと予想する
 3. 内容は、i.i.d. の V18c（学習率 $10^{-4}$・$\lambda$ 0.5）と同じ程度と予想する。v3 で読んで、$E$ は 0.45〜0.62、$E^d$ は 0.01〜0.05 である
 4. それでも、V19 で「広い」が出たときに判定できるようにする。そのため、v3 の作り直し（「直す方向」の 1・2）を V19 の値を見る前に登録し、V-h5a1 を含む確かめを通しておく。通らなければ、幅の比べだけを記述し、「広い」とは書かない
+
+## VAE → PA の段（2026-11-29、[plans/vae-pa.md](plans/vae-pa.md)）
+
+### 実装
+
+計画書の 2・7・8・9 節を実装した。VAE と PA は 1 step で同時に学ぶ（8 節の 4）。値を見る run はまだ回していない。
+
+**コマンド**（コンテナの中、snapshot の checkout で。128 px の `data_version` は `5e80d07769f5`）
+
+```bash
+# P0: 128 px のデータの確かめ（9.2 節。CPU、動画ごとに 200 フレーム）
+python -m exp.vision.hi128 check --lo ad6e56b5995e --hi 5e80d07769f5 --out <dir>/p0-check.json
+# P1: VAE と PA の同時の学習（形 t16c32 / t8c8 × 腕 T0 / S1 × lr 1e-4 / 1e-3）
+python -m exp.vision.pa --hires-data 5e80d07769f5 --shape t16c32 --arm S1 --lr 1e-4 \
+    --out <run> [--steps 6000] [--batch 128] [--seed 0] [--device cuda]
+# 評価: 同じ checkpoint から 2 つの符号を作る（それ以外は作り直しと同じ encode・lin・content）
+python -m exp.vision.fnd_dyn encode --config <v18c run> --sets <v18c-tlin> --out <eval> \
+    --device cuda --places <name> exp.vision.pa:h_fn <run>/ckpt/<t>.pt --pca \
+    --hires-data 5e80d07769f5    # PA（step 0 が init-h）
+python -m exp.vision.fnd_dyn encode ... --places <name> exp.vision.pa:vae_fn \
+    <run>/ckpt/<t>.pt --pca --hires-data 5e80d07769f5    # vae
+```
+
+**計画に書いていない細部で決めたこと**
+
+- **1 step**（`pa.joint_terms`）: 損失は $-\mathcal{L}/D + L_{\mathrm{PA}}$ である。$D = 8 \cdot 3 \cdot 128^2 = 393216$（1 stack の値の数）で割り、ELBO を次元あたりにした。$\mu$ は `detach` してから 2×2 をまとめ、PA の入力と的にする。標準化も fp16 への丸めもしない。backward は 1 回で、AdamW は 1 つ（weight decay 0）。学習率は 1 つの値を共有し、PA には錨と同じ muP の倍率を掛け、VAE の倍率は 1 とした。warmup は 1000 step で、その後は cosine（`iid.lr_at`）
+- **128 px の stack の渡し方**（`fnd_dyn encode --hires-data`）: 選び方は 64 px のまま変えない。符号に渡す stack だけを、同じ (動画, フレーム番号) で 128 px のデータから読む。白色化と `--pca` の当てはめに使う参照の stack は、`fill_sets` の場所（`places["fit"]`）から読む（`width_eval.sets_and_ref` の `hires`）。参照の stack を 64 px に縮めた像が、同じ場所の 64 px の stack と平均で 2 階調以上違うときは止める（`hi128.check_places`）。学習の動画と Zurich は、同じフレーム番号の 128 px のフレームから読む。フレームの数が 64 px と違う動画があれば、止める。`--hires-data` は `--places` の符号にだけ使え、`pca`・`mean8` の値は作り直しのものをそのまま使う。符号のファイルの meta に `hires` を残す
+- **P0 の確かめ**（`hi128 check`）: 64 px のデータの全ての動画（Zurich を含む）について調べる。(b) は、両隣があるフレームから、動画ごとに 200 フレームを重複なしで引く（seed 9201）。動く隣（64 px で平均の差が 2 階調より大きいもの）とだけ比べ、動画ごとに比べた隣が 1 つ以上あることも合格の条件に含める
+- **学習の stack**: `iid.Units`（`"all"`）を 128 px のデータで使う（`hi128.hires_conf`）。64 px と同じ seed なら、同じ (動画, フレーム) を引く（テストで確かめた）。検証の動画（Amsterdam）は、作り直しと同じく学習の動画に含まれる。seed は、初期値が seed（VAE と PA は同じ値から別々に引く）、stack が seed + 17、VAE の雑音が seed + 13、マスクが seed + 29 である
+- **読み込みの時間**: page cache に載った 128 px の合成データで、1 stack の読み込みは約 0.15 ms だった（Mac の CPU、batch 128 で約 20 ms）。次の batch は別スレッドで先に引くので、1 step の時間はほぼ計算で決まる。Mac の CPU で batch 4 の 1 step は 2.4 から 3.2 秒かかり、読み込みの割合は 0.1% 未満だった。128 px のデータは 24 GB で、std の RAM（61 GB）の page cache に収まる。実際の待ちは `train.jsonl` の `draw_sec` に残す
+- **VAE の作り**: conv の幅は 64 で、活性化は GELU。tubelet の大きさの層の後に、stride 2 の conv で 4×4 まで縮め、`Linear` で $(\mu, \ln s^2)$ を出す。デコーダはこの鏡写しにした。batch をまたぐ正規化は入れない（tubelet どうしが混ざるため）。パラメータの数は t16c32 が約 99 万、t8c8 が約 32 万である。$\ln s^2$ の行は 0 から始め、$\ln\sigma$ は V16 と同じ $\frac12 \ln 0.0743$ から始める。エンコーダは $x/255$ を読み、的は脱量子化した $(x+u)/256$ とした（V16 と同じ）
+- **2×2 のまとめ方**（t8c8）: 8×8 の格子の 1 マスが、16×16 の 2×2 にあたる。チャネルは $(2a + b)\,C + c$ の順に並べた（$a$ が行、$b$ が列）。トークンの順は時刻が先である（`fnd_jepa` と同じ）
+- **PA の作り**: エンコーダは錨と同じ設定から作る（`v16_config`、patch 8、幅 1024・4 ブロック・16 head・muP、`build_jepa` の seed）。そのため、ブロックの初期の重みは錨と同じになる。入口だけを `MuEmbed`（32→1024 の `Linear`、LeCun の切断正規、seed + 71）に替えた。予測器は `build_jepa` のもの（幅 256・4 ブロック、出力 32）である。使わない固定の $R$ も checkpoint に入っている
+- **PA のマスク**: 計画書のとおり、`fnd_jepa.draw_masks`（batch の前半が short、後半が long）を使った。錨の VJEPA は、1 つの stack に両方のマスクを掛けていた（`masks="both"`）。PA はそれに合わせていない
+- **checkpoint と検証**: checkpoint は VAE と PA を 1 つのファイルに入れる（step 0・1000・2000・4000・6000）。`val.jsonl` は、検証の動画の `fnd_val` と同じ場所とマスク（seed 4301、512 stack）を 128 px で読む。64 px の `fnd_val.val_set` と同じ stack・同じマスクになることは、テストで確かめた。この 512 stack で、VAE について次を書く: 負の ELBO（1 stack あたり、nats）・NLL・KL・μ から復号した像の MSE（値ごと、的は $(x + \frac12)/256$）・チャネルごとの KL の平均と、それが 0.01 nat を超えるチャネルの数（雑音は seed 4311）。同じ stack で、PA の損失・`val_rel`（隠したトークンでの $\sum \lVert \hat y - y \rVert^2 / \sum \lVert y - \bar y_\omega \rVert^2$、`recipe.val_rows` と同じ定義）・`y_var` を書く。平均トークンの実効ランクは、等間隔に置いた 1024 stack で求める。再構成の像（`recon/<step>.png`）は、そのうち 4 stack の元と、μ からの復号である
+- **2 つの符号**: `pa:h_fn` は、checkpoint の VAE の μ を 2×2 でまとめた 256 トークンを、マスクなしで PA のエンコーダに通した出力（256 × 1024）である。`pa:vae_fn` は、同じ checkpoint の VAE の μ の同じトークン（8192 次元）である。どちらも 128 px でない stack を渡されたら止める
+- **GPU のメモリ**: batch 128 で VAE の conv の活性化（t16c32 で 32768 個、t8c8 で 131072 個の tubelet）と PA を合わせて 4090 の 24 GB に収まるかは、まだ測っていない。`train.jsonl` の `max_mem` で確かめる
