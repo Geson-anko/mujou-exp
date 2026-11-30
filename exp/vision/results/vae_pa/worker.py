@@ -678,6 +678,112 @@ def v2s1a_specs() -> list[TrainSpec]:
     ]
 
 
+def v2s1b_specs() -> list[TrainSpec]:
+    """VAE -> PA v2 Stage 1b (5 simultaneous runs across all 5 hosts):
+    builds on the Stage 1a winner (HybridNorm + Gs) to test full-token
+    visible+masked prediction (--vis-weight 0.5 / 1.0), pure encoder scaling
+    (--enc-width 512 --enc-blocks 8), their synergy, and t16c32 under v2.
+    Ordered longest-first (LPT) so 4090s claim the scaled 512x8 runs."""
+    return [
+        TrainSpec(
+            "v2b-hyb-scale-vis05",
+            "t8c8",
+            "Gs",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+                "--enc-width",
+                "512",
+                "--enc-blocks",
+                "8",
+                "--vis-weight",
+                "0.5",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2b-hyb-scale",
+            "t8c8",
+            "Gs",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+                "--enc-width",
+                "512",
+                "--enc-blocks",
+                "8",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2b-hyb-vis05",
+            "t8c8",
+            "Gs",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+                "--vis-weight",
+                "0.5",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2b-hyb-vis10",
+            "t8c8",
+            "Gs",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+                "--vis-weight",
+                "1.0",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2b-hyb-t16-vis05",
+            "t16c32",
+            "Gs",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+                "--vis-weight",
+                "0.5",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+    ]
+
+
 def _ckpt_name(step: int, batch: int = 128) -> str:
     return f"{step * batch * 0.1:07.1f}.pt"
 
@@ -1208,7 +1314,7 @@ def main(argv: list[str] | None = None) -> None:
     init.add_argument("--root", required=True)
     init.add_argument(
         "--preset",
-        choices=("p1", "p2", "p2b", "p2c", "p2d", "p3", "p3t16", "v2s1a"),
+        choices=("p1", "p2", "p2b", "p2c", "p2d", "p3", "p3t16", "v2s1a", "v2s1b"),
         default="p1",
     )
 
@@ -1245,6 +1351,7 @@ def main(argv: list[str] | None = None) -> None:
             "p3": p3_specs,
             "p3t16": p3_t16_specs,
             "v2s1a": v2s1a_specs,
+            "v2s1b": v2s1b_specs,
         }
         chosen = presets[args.preset]()
         spec_data = [
