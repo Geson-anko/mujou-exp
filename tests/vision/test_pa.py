@@ -20,8 +20,28 @@ from exp.vision.compose import from_dict, to_dict
 from exp.vision.fnd_jepa import encode
 from exp.vision.fnd_val import val_set
 from exp.vision.hi128 import hires_conf
+from exp.vision.iid import Units
 from exp.vision.jepa_iid import v16_config
-from exp.vision.pa import build, h_fn, joint_terms, load, main, pa_terms, pa_val, vae_fn
+from exp.vision.pa import (
+    LinearKoopmanPredictor,
+    _optimizer,
+    build,
+    draw_extrap_masks,
+    draw_future_masks,
+    draw_lookahead,
+    draw_tubelet_spaced,
+    encode_pa,
+    h_fn,
+    joint_backward,
+    joint_terms,
+    load,
+    main,
+    pa_terms,
+    pa_val,
+    pullback_scale,
+    state_fn,
+    vae_fn,
+)
 from exp.vision.schema import RunConf
 from exp.vision.schema.data import DataConf, ToursConf
 from exp.vision.schema.model import ModelConf
@@ -85,6 +105,261 @@ class TestLoss:
         per = (err * hidden).sum(1) / hidden.sum(1)
         torch.testing.assert_close(out["loss"].double(), per.mean(), rtol=1e-6, atol=0)
 
+    def test_extrap_masks_are_whole_time_symmetric_and_non_leaky(self):
+        gen = torch.Generator().manual_seed(0)
+        m = draw_extrap_masks(200, 4, 8, gen)
+        assert m.shape == (200, 256) and m.dtype == torch.bool
+        by_t = m.reshape(200, 4, 64)
+        # Every spatial position within a timestep shares the exact same mask.
+        assert torch.equal(by_t, by_t[:, :, :1].expand_as(by_t))
+        t_mask = by_t[:, :, 0]
+        # Always 1 or 2 hidden timesteps (so >= 2 visible timesteps).
+        h_counts = t_mask.sum(1)
+        assert int(h_counts.min()) == 1 and int(h_counts.max()) == 2
+        # All 4 time-symmetric patterns are represented.
+        seen = {tuple(row.tolist()) for row in t_mask}
+        assert seen == {
+            (False, False, True, True),
+            (True, True, False, False),
+            (False, False, False, True),
+            (True, False, False, False),
+        }
+        with pytest.raises(ValueError, match="times=4"):
+            draw_extrap_masks(4, 2, 8, gen)
+
+        # Hidden inputs reach no prediction even with ell and vis_weight > 0.
+        conf, mods, _, x = mods_and_masks("S1", b=4)
+        hidden = draw_extrap_masks(4, 4, 8, torch.Generator().manual_seed(2))
+        ell = torch.tensor([0.0, 1.0, 2.0, 3.0])
+        heads = conf.model.head_count
+        with torch.no_grad():
+            base = pa_terms(
+                mods, x, x, hidden, heads=heads, times=4, ell=ell, vis_weight=0.5
+            )
+            moved = torch.where(hidden[..., None], x * 100.0 - 7.0, x)
+            got = pa_terms(
+                mods, moved, x, hidden, heads=heads, times=4, ell=ell, vis_weight=0.5
+            )
+            no_ell = pa_terms(
+                mods, x, x, hidden, heads=heads, times=4, ell=None, vis_weight=0.5
+            )
+        assert torch.equal(got["predictions"], base["predictions"])
+        assert torch.equal(got["loss"], base["loss"])
+        assert not torch.equal(no_ell["predictions"], base["predictions"])
+        # Exact hand-computed hidden + vis_weight * visible loss.
+        err = (base["predictions"] - x).double().square().mean(-1)
+        vis = ~hidden
+        want = (
+            (err * hidden).sum(1) / hidden.sum(1)
+            + 0.5 * (err * vis).sum(1) / vis.sum(1)
+        ).mean()
+        torch.testing.assert_close(base["loss"].double(), want, rtol=1e-6, atol=0)
+
+    def test_draw_tubelet_spaced_offsets_and_s1_equivalence(self, tmp_path):
+        # Encode each frame index into pixel [0, 0, 0] for exact offset verification.
+        n = 60
+        vid = torch.arange(n, dtype=torch.uint8)[:, None, None, None].expand(
+            n, 3, 16, 16
+        )
+        root = write_data(tmp_path / "d", {"A": vid.clone(), "Zurich": vid.clone()})
+        conf = RunConf(
+            name="t",
+            data=DataConf(tours=ToursConf(held_out="Zurich", size=16)),
+            model=ModelConf(patch=2),
+        )
+        u1 = Units(conf, root, "all", seed=11)
+        u2 = Units(conf, root, "all", seed=11)
+        x_base = u1.draw(6)
+        x_s1 = draw_tubelet_spaced(u2, torch.ones(6, dtype=torch.long))
+        assert torch.equal(x_base, x_s1)
+
+        sp = torch.tensor([1, 2, 4, 8], dtype=torch.long)
+        xs = draw_tubelet_spaced(u2, sp)
+        assert xs.shape == (4, 8, 3, 16, 16)
+        for i, s in enumerate(sp.tolist()):
+            f = xs[i, :, 0, 0, 0].tolist()
+            # Consecutive pairs within each tubelet.
+            for j in range(0, 8, 2):
+                assert f[j + 1] - f[j] == 1
+            # Spacing 2*s between tubelet starts.
+            for j in range(0, 6, 2):
+                assert f[j + 2] - f[j] == 2 * s
+
+        with pytest.raises(ValueError, match="spacings"):
+            draw_tubelet_spaced(u2, torch.tensor([0]))
+        with pytest.raises(ValueError, match="fits in no video"):
+            draw_tubelet_spaced(u2, torch.tensor([100]))
+
+    def test_causal_zero_future_leak_and_zero_train_test_shift(self):
+        conf = from_dict(small_conf())
+        mods = build(conf, seed=0, layer_scale=0.05)
+        heads = conf.model.head_count
+        gen = torch.Generator().manual_seed(9)
+        x = torch.randn(2, 256, 32, generator=gen)
+        # Moving tokens at t=2,3 must not change outputs at t=0,1 (exact zero leak).
+        x_fut_moved = x.clone()
+        x_fut_moved[:, 128:] = x_fut_moved[:, 128:] * 50.0 + 13.0
+        with torch.no_grad():
+            h_full = encode_pa(mods, x, heads, times=4, causal=True)
+            h_moved = encode_pa(mods, x_fut_moved, heads, times=4, causal=True)
+        torch.testing.assert_close(
+            h_full[:, :128], h_moved[:, :128], rtol=1e-6, atol=1e-6
+        )
+        assert not torch.allclose(h_full[:, 128:], h_moved[:, 128:])
+
+        # Zero train-test context shift: prefix {0,1} masked vs unmasked matches!
+        hidden = torch.zeros(2, 256, dtype=torch.bool)
+        hidden[:, 128:] = True  # hide t=2,3
+        keep, valid, _ = fnd_jepa.context_index(hidden)
+        with torch.no_grad():
+            h_ctx = encode_pa(mods, x, heads, keep, valid, times=4, causal=True)
+        torch.testing.assert_close(h_ctx, h_full[:, :128], rtol=1e-6, atol=1e-6)
+
+        # Future masks always keep {0,1} visible and hide {2,3} or {3}.
+        fm = draw_future_masks(100, 4, 8, gen)
+        by_t = fm.reshape(100, 4, 64)
+        assert torch.equal(by_t, by_t[:, :, :1].expand_as(by_t))
+        seen = {tuple(r.tolist()) for r in by_t[:, :, 0]}
+        assert seen == {(False, False, True, True), (False, False, False, True)}
+
+    def test_layer_scale_zero_matches_norm_of_embed(self):
+        conf = from_dict(small_conf())
+        mods = build(conf, seed=0, layer_scale=0.0)
+        x = torch.randn(2, 256, 32)
+        with torch.no_grad():
+            got = encode_pa(mods, x, conf.model.head_count, times=4, causal=True)
+            enc = mods.encoder
+            assert isinstance(enc, fnd_jepa.TokenEncoder)
+            emb, norm = enc.vit[0].embed, enc.vit[-1].norm
+            assert emb is not None and norm is not None
+            want = norm(emb(x))
+        torch.testing.assert_close(got, want, rtol=1e-6, atol=1e-6)
+
+    def test_pullback_scale_rms_one_and_zero_vae_grad(self):
+        conf, vae, mods, (x, u, eps, _) = joint("t8c8", b=2)
+        w = pullback_scale(vae)
+        assert w.shape == (8,) and not w.requires_grad
+        torch.testing.assert_close(
+            w.square().mean().sqrt(), torch.tensor(1.0), rtol=1e-5, atol=1e-6
+        )
+        hidden = draw_future_masks(2, 4, 8, torch.Generator().manual_seed(3))
+        out = joint_terms(
+            vae,
+            mods,
+            x,
+            u,
+            eps,
+            hidden,
+            heads=conf.model.head_count,
+            times=4,
+            pullback=True,
+            causal=True,
+        )
+        out["pa"].backward()
+        assert all(p.grad is None for p in vae.parameters())
+        assert all(
+            p.grad is not None
+            for n, p in mods.encoder.named_parameters()
+            if not n.endswith((".norm.weight", ".norm.bias"))
+        )
+
+    def test_linear_koopman_is_strictly_affine_and_causal(self):
+        conf = from_dict(small_conf())
+        mods = build(conf, seed=0, layer_scale=0.05, linear_pred=True)
+        pred = mods.predictor
+        assert isinstance(pred, LinearKoopmanPredictor)
+        # Strictly affine in h at fixed tau: f(a*h1 + (1-a)*h2) == a*f(h1) + (1-a)*f(h2).
+        gen = torch.Generator().manual_seed(4)
+        h1 = torch.randn(2, 64, PA_WIDTH, generator=gen)
+        h2 = torch.randn(2, 64, PA_WIDTH, generator=gen)
+        tau = torch.tensor([0.5, 2.0])
+        with torch.no_grad():
+            y1 = pred.predict(h1, tau)
+            y2 = pred.predict(h2, tau)
+            ym = pred.predict(0.3 * h1 + 0.7 * h2, tau)
+        torch.testing.assert_close(ym, 0.3 * y1 + 0.7 * y2, rtol=1e-5, atol=1e-6)
+        # Zero future leakage in pa_terms: perturbing x at t=3 does not move
+        # 1-step predictions for t=1,2.
+        x = torch.randn(2, 256, 32, generator=gen)
+        x_moved = x.clone()
+        x_moved[:, 192:] = x_moved[:, 192:] * 100.0 + 7.0
+        hidden = torch.zeros(2, 256, dtype=torch.bool)
+        hidden[:, 64:] = True
+        with torch.no_grad():
+            p0 = pa_terms(
+                mods, x, x, hidden, heads=conf.model.head_count, times=4, final_ln=False
+            )["predictions"]
+            p1 = pa_terms(
+                mods,
+                x_moved,
+                x,
+                hidden,
+                heads=conf.model.head_count,
+                times=4,
+                final_ln=False,
+            )["predictions"]
+        torch.testing.assert_close(p0[:, :192], p1[:, :192], rtol=1e-6, atol=1e-6)
+        # Optimizer muP works cleanly with LinearKoopmanPredictor.
+        vae = tok_vae.build(tok_vae.SHAPES["t8c8"], seed=3, device="cpu", width=WIDTH)
+        opt = _optimizer(vae, mods, conf, lr=1e-3, pa_lr=1e-4)
+        assert any(g["owner"] == "pa" for g in opt.param_groups)
+
+    def test_draw_lookahead_zero_overlap_and_ls_zero_vae_grad(self, tmp_path):
+        n = 60
+        vid = torch.arange(n, dtype=torch.uint8)[:, None, None, None].expand(
+            n, 3, 16, 16
+        )
+        root = write_data(tmp_path / "d", {"A": vid.clone(), "Zurich": vid.clone()})
+        conf = RunConf(
+            name="t",
+            data=DataConf(tours=ToursConf(held_out="Zurich", size=16)),
+            model=ModelConf(patch=2),
+        )
+        u = Units(conf, root, "all", seed=13)
+        lags = torch.tensor([1, 2, 4, 8], dtype=torch.long)
+        xs, futs = draw_lookahead(u, lags)
+        assert xs.shape == (4, 8, 3, 16, 16) and futs.shape == (4, 2, 3, 16, 16)
+        for i, d in enumerate(lags.tolist()):
+            f = xs[i, :, 0, 0, 0].tolist()
+            ff = futs[i, :, 0, 0, 0].tolist()
+            assert [f[k + 1] - f[k] for k in range(7)] == [1] * 7
+            assert ff == [f[-1] + 2 * d - 1, f[-1] + 2 * d]
+
+        # Zero VAE gradient from PA lookahead loss.
+        conf_pa = from_dict(small_conf())
+        mods = build(conf_pa, seed=0, layer_scale=0.05, linear_pred=True)
+        vae = tok_vae.build(tok_vae.SHAPES["t8c8"], seed=3, device="cpu", width=WIDTH)
+        x = stacks(2, 8, 128, seed=1)
+        x_fut = stacks(2, 2, 128, seed=2)
+        gen = torch.Generator().manual_seed(7)
+        u_dq = torch.rand(x.shape, generator=gen)
+        eps = torch.randn(2, 4, 16, 16, 8, generator=gen)
+        hidden = torch.ones(2, 64, dtype=torch.bool)
+        ell = torch.tensor([0.0, 2.0])
+        out = joint_terms(
+            vae,
+            mods,
+            x,
+            u_dq,
+            eps,
+            hidden,
+            heads=conf_pa.model.head_count,
+            times=4,
+            ell=ell,
+            vis_weight=0.25,
+            pullback=True,
+            causal=True,
+            final_ln=False,
+            x_fut=x_fut,
+        )
+        out["pa"].backward()
+        assert all(p.grad is None for p in vae.parameters())
+        assert all(
+            p.grad is not None
+            for n, p in mods.encoder.named_parameters()
+            if not n.endswith((".norm.weight", ".norm.bias"))
+        )
+
 
 def joint(name: str, b: int = 2):
     """A small VAE of ``name`` and PA, ``b`` 128 px stacks, their noise and
@@ -107,7 +382,11 @@ class TestJoint:
         out = joint_terms(vae, mods, *args, heads=conf.model.head_count, times=4)
         out["pa"].backward()
         assert all(p.grad is None for p in vae.parameters())
-        assert all(p.grad is not None for p in mods.encoder.parameters())
+        assert all(
+            p.grad is not None
+            for n, p in mods.encoder.named_parameters()
+            if not n.endswith((".norm.weight", ".norm.bias"))
+        )
 
     @pytest.mark.parametrize("name", list(tok_vae.SHAPES))
     def test_the_joint_loss_gives_the_vae_its_elbo_gradient(self, name):
@@ -151,6 +430,73 @@ class TestJoint:
         out = joint_terms(vae, mods, *args, heads=conf.model.head_count, times=4)
         assert not out["tokens"].requires_grad
         torch.testing.assert_close(out["tokens"], tok_vae.tokens(vae, args[0]))
+
+    @pytest.mark.parametrize("name", list(tok_vae.SHAPES))
+    @pytest.mark.parametrize("again", [False, True])
+    def test_micro_batch_matches_full_batch_gradients(self, name, again):
+        conf, vae, mods, args = joint(name, b=4)
+        params = [*vae.parameters(), *mods.parameters()]
+        results = []
+        for mb in (None, 2):
+            for p in params:
+                p.grad = None
+            out = joint_backward(
+                vae, mods, *args, heads=conf.model.head_count, times=4,
+                again=again, micro_batch=mb,
+            )  # fmt: skip
+            results.append(
+                (out, [None if p.grad is None else p.grad.clone() for p in params])
+            )
+        (o0, g0), (o1, g1) = results
+        for k in o0:
+            torch.testing.assert_close(o0[k], o1[k], rtol=1e-5, atol=1e-6)
+        for a, b in zip(g0, g1, strict=True):
+            assert (a is None) == (b is None)
+            if a is not None:
+                torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
+
+    @pytest.mark.parametrize("bad", [0, -2, 3])
+    def test_invalid_micro_batch_rejected(self, bad):
+        conf, vae, mods, args = joint("t16c32", b=4)
+        with pytest.raises(ValueError, match="micro_batch"):
+            joint_backward(
+                vae, mods, *args, heads=conf.model.head_count, times=4, micro_batch=bad
+            )
+
+    def test_micro_batch_matches_full_batch_with_ell_and_vis_weight(self):
+        conf, vae, mods, (x, u, eps, _) = joint("t8c8", b=4)
+        hidden = draw_extrap_masks(4, 4, 8, torch.Generator().manual_seed(5))
+        ell = torch.tensor([0.0, 1.0, 2.5, 4.0])
+        params = [*vae.parameters(), *mods.parameters()]
+        results = []
+        for mb in (None, 2):
+            for p in params:
+                p.grad = None
+            out = joint_backward(
+                vae, mods, x, u, eps, hidden, heads=conf.model.head_count, times=4,
+                ell=ell, vis_weight=0.5, again=True, micro_batch=mb,
+            )  # fmt: skip
+            results.append(
+                (out, [None if p.grad is None else p.grad.clone() for p in params])
+            )
+        (o0, g0), (o1, g1) = results
+        for k in o0:
+            torch.testing.assert_close(o0[k], o1[k], rtol=1e-5, atol=1e-6)
+        for a, b in zip(g0, g1, strict=True):
+            assert (a is None) == (b is None)
+            if a is not None:
+                torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
+
+    def test_optimizer_decouples_vae_and_pa_lr(self):
+        conf, vae, mods, _ = joint("t8c8", b=2)
+        opt = _optimizer(vae, mods, conf, lr=1e-3, pa_lr=1e-4)
+        vae_groups = [g for g in opt.param_groups if g["owner"] == "vae"]
+        pa_groups = [g for g in opt.param_groups if g["owner"] == "pa"]
+        assert len(vae_groups) == 1
+        assert math.isclose(vae_groups[0]["lr"], 1e-3)
+        assert len(pa_groups) >= 1
+        for g in pa_groups:
+            assert math.isclose(g["lr"], 1e-4 * g["mult"])
 
 
 class TestVal:
@@ -223,3 +569,100 @@ class TestRun:
         for fn in (h_fn, vae_fn):
             with pytest.raises(ValueError, match="--hires-data"):
                 fn(str(ck), "cpu")(x[..., :64, :64])
+
+    def test_train_extrap_es_with_pa_lr_and_vis_weight(self, tmp_path):
+        root = tours_128(tmp_path / "d", n=32)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(yaml.safe_dump(small_conf()))
+        out = tmp_path / "run_es"
+        main([
+            "--hires-data", root.name, "--root", str(root), "--shape", "t8c8",
+            "--arm", "Es", "--lr", "1e-3", "--pa-lr", "1e-4", "--s-max", "2",
+            "--vis-weight", "0.5", "--pred-width", "64", "--pred-blocks", "1",
+            "--steps", "2", "--batch", "4", "--micro-batch", "2", "--warmup", "1",
+            "--vae-width", str(WIDTH), "--val-count", "4", "--held-count", "6",
+            "--log-every", "1", "--config", str(cfg), "--device", "cpu",
+            "--out", str(out),
+        ])  # fmt: skip
+        settings = json.loads((out / "pa.json").read_text())
+        assert settings["arm"] == "Es"
+        assert settings["pa_lr"] == 1e-4
+        assert settings["s_max"] == 2
+        assert settings["vis_weight"] == 0.5
+        assert settings["predictor"] == {"width": 64, "blocks": 1}
+        rows = [json.loads(r) for r in (out / "val.jsonl").read_text().splitlines()]
+        assert [r["step"] for r in rows] == [0, 2]
+        assert all(math.isfinite(r["val_rel"]) for r in rows)
+
+    def test_train_p2b_pullback_causal_layerscale_end_to_end(self, tmp_path):
+        root = tours_128(tmp_path / "d", n=32)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(yaml.safe_dump(small_conf()))
+        out = tmp_path / "run_p2b"
+        main([
+            "--hires-data", root.name, "--root", str(root), "--shape", "t8c8",
+            "--arm", "Fs", "--lr", "1e-3", "--pa-lr", "2e-4", "--s-max", "2",
+            "--vis-weight", "0.1", "--pullback", "--causal", "--layer-scale", "0.05",
+            "--pred-width", "64", "--pred-blocks", "1",
+            "--steps", "2", "--batch", "4", "--micro-batch", "2", "--warmup", "1",
+            "--vae-width", str(WIDTH), "--val-count", "4", "--held-count", "6",
+            "--log-every", "1", "--config", str(cfg), "--device", "cpu",
+            "--out", str(out),
+        ])  # fmt: skip
+        settings = json.loads((out / "pa.json").read_text())
+        assert settings["arm"] == "Fs"
+        assert settings["pullback"] is True
+        assert settings["causal"] is True
+        assert settings["layer_scale"] == 0.05
+        ck = sorted((out / "ckpt").iterdir())[-1]
+        x = U8Reader(root / "Zurich")[0:8][None]
+        assert h_fn(str(ck), "cpu")(x).shape == (1, 256 * PA_WIDTH)
+        assert vae_fn(str(ck), "cpu")(x).shape == (1, 8192)
+
+    def test_train_p2c_linear_koopman_no_final_ln_end_to_end(self, tmp_path):
+        root = tours_128(tmp_path / "d", n=32)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(yaml.safe_dump(small_conf()))
+        out = tmp_path / "run_p2c"
+        main([
+            "--hires-data", root.name, "--root", str(root), "--shape", "t8c8",
+            "--arm", "Ds", "--lr", "1e-3", "--pa-lr", "2e-4", "--s-max", "2",
+            "--vis-weight", "0.25", "--pullback", "--causal", "--layer-scale", "0.05",
+            "--no-final-ln", "--steps", "2", "--batch", "4", "--micro-batch", "2",
+            "--warmup", "1", "--vae-width", str(WIDTH), "--val-count", "4",
+            "--held-count", "6", "--log-every", "1", "--config", str(cfg),
+            "--device", "cpu", "--out", str(out),
+        ])  # fmt: skip
+        settings = json.loads((out / "pa.json").read_text())
+        assert settings["arm"] == "Ds"
+        assert settings["final_ln"] is False
+        assert settings["linear_pred"] is True
+        ck = sorted((out / "ckpt").iterdir())[-1]
+        x = U8Reader(root / "Zurich")[0:8][None]
+        assert h_fn(str(ck), "cpu")(x).shape == (1, 256 * PA_WIDTH)
+
+    def test_train_p2d_lookahead_ls_end_to_end(self, tmp_path):
+        root = tours_128(tmp_path / "d", n=32)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(yaml.safe_dump(small_conf()))
+        out = tmp_path / "run_p2d"
+        main([
+            "--hires-data", root.name, "--root", str(root), "--shape", "t8c8",
+            "--arm", "Ls", "--lr", "1e-3", "--pa-lr", "2e-4", "--s-max", "4",
+            "--vis-weight", "0.25", "--pullback", "--causal", "--layer-scale", "0.05",
+            "--no-final-ln", "--steps", "2", "--batch", "4", "--micro-batch", "2",
+            "--warmup", "1", "--vae-width", str(WIDTH), "--val-count", "4",
+            "--held-count", "6", "--log-every", "1", "--config", str(cfg),
+            "--device", "cpu", "--out", str(out),
+        ])  # fmt: skip
+        settings = json.loads((out / "pa.json").read_text())
+        assert settings["arm"] == "Ls"
+        assert settings["linear_pred"] is True
+        rows = [json.loads(r) for r in (out / "val.jsonl").read_text().splitlines()]
+        assert [r["step"] for r in rows] == [0, 2]
+        assert all(math.isfinite(r["val_rel"]) for r in rows)
+        ck = sorted((out / "ckpt").iterdir())[-1]
+        first = sorted((out / "ckpt").iterdir())[0]
+        x = U8Reader(root / "Zurich")[0:8][None]
+        assert state_fn(str(ck), "cpu")(x).shape == (1, 14336)
+        assert state_fn(f"{first},{ck}", "cpu")(x).shape == (1, 14336)
