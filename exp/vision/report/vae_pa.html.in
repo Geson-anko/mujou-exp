@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700;900&display=swap">
 <style>
-/* Layout: one reading column of about 46rem; figures widen to 60rem. */
+/* Layout: reading column 48rem; wide figures 60rem. */
 :root {
   --bg: #f3f5f8;
   --panel: #ffffff;
@@ -60,17 +60,17 @@
 * { box-sizing: border-box; }
 body {
   background: var(--bg); color: var(--ink);
-  font-family: var(--font-body); font-size: 16px; line-height: 1.85;
+  font-family: var(--font-body); font-size: 16px; line-height: 1.88;
   margin: 0;
   padding-left: max(16px, env(safe-area-inset-left, 0px));
   padding-right: max(16px, env(safe-area-inset-right, 0px));
-  padding-block: 0 72px;
+  padding-block: 0 76px;
   -webkit-font-smoothing: antialiased;
 }
-main { max-width: 60rem; margin: 0 auto; display: flex; flex-direction: column; gap: 60px; }
-h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; line-height: 1.35; margin: 0; }
-h1 { font-weight: 900; font-size: clamp(1.85rem, 4.6vw, 2.7rem); letter-spacing: 0.01em; }
-h2 { font-weight: 900; font-size: 1.5rem; }
+main { max-width: 60rem; margin: 0 auto; display: flex; flex-direction: column; gap: 64px; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; line-height: 1.38; margin: 0; }
+h1 { font-weight: 900; font-size: clamp(1.8rem, 4.5vw, 2.65rem); letter-spacing: 0.01em; }
+h2 { font-weight: 900; font-size: 1.48rem; }
 h3 { font-weight: 700; font-size: 1.08rem; }
 p { margin: 0; }
 code, .mono { font-family: var(--font-mono); font-size: 0.87em; }
@@ -79,13 +79,13 @@ code { background: var(--grid); padding: 0.05em 0.35em; border-radius: 3px; }
 section { display: flex; flex-direction: column; gap: 20px; }
 .eyebrow { font-family: var(--font-mono); font-size: 0.78rem; letter-spacing: 0.08em; color: var(--ink-3); text-transform: uppercase; }
 .sec-head { display: flex; flex-direction: column; gap: 6px; border-top: 2px solid var(--ink); padding-top: 14px; }
-.prose { display: flex; flex-direction: column; gap: 14px; max-width: 46rem; }
+.prose { display: flex; flex-direction: column; gap: 14px; max-width: 48rem; }
 .prose ul, .prose ol { margin: 0; padding-left: 1.35em; display: flex; flex-direction: column; gap: 8px; }
 .muted { color: var(--ink-2); }
 .small { font-size: 0.88rem; }
 
 header.hero { padding-top: 44px; display: flex; flex-direction: column; gap: 18px; }
-.hero .lead { font-size: 1.08rem; max-width: 46rem; color: var(--ink-2); }
+.hero .lead { font-size: 1.08rem; max-width: 48rem; color: var(--ink-2); }
 .meta { display: flex; flex-wrap: wrap; gap: 6px 22px; font-family: var(--font-mono); font-size: 0.8rem; color: var(--ink-3); }
 .meta span b { color: var(--ink-2); font-weight: 500; }
 .theme-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
@@ -98,10 +98,10 @@ nav.toc a:hover, nav.toc a:focus-visible { text-decoration: underline; }
 .finding { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .finding .k { font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink-3); letter-spacing: 0.06em; }
 
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(12.5rem, 1fr)); gap: 12px; }
-.tile { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; }
-.tile .big { font-family: var(--font-mono); font-size: 1.55rem; font-weight: 500; font-variant-numeric: tabular-nums; }
-.tile .sub { font-size: 0.82rem; color: var(--ink-2); }
+.cards3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 16px 18px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.card .tag { font-family: var(--font-mono); font-size: 0.74rem; color: var(--accent); letter-spacing: 0.05em; }
+.formula { background: var(--bg); border: 1px solid var(--rule); border-radius: 5px; padding: 10px 14px; font-family: var(--font-mono); font-size: 0.88rem; overflow-x: auto; max-width: 48rem; }
 
 figure { margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 figcaption { font-size: 0.86rem; color: var(--ink-2); line-height: 1.72; max-width: 48rem; }
@@ -122,7 +122,7 @@ figcaption { font-size: 0.86rem; color: var(--ink-2); line-height: 1.72; max-wid
 .diagram text.m { font-family: var(--font-mono); fill: var(--ink-3); }
 .diagram text.sub { font-family: var(--font-body); fill: var(--ink-2); }
 
-dl.terms { display: grid; grid-template-columns: minmax(8.5rem, 11.5rem) 1fr; gap: 10px 18px; margin: 0; max-width: 48rem; }
+dl.terms { display: grid; grid-template-columns: minmax(9rem, 12rem) 1fr; gap: 12px 18px; margin: 0; max-width: 48rem; }
 dl.terms dt { font-family: var(--font-mono); font-size: 0.85rem; font-weight: 500; padding-top: 2px; color: var(--ink); }
 dl.terms dd { margin: 0; min-width: 0; color: var(--ink-2); }
 
@@ -176,7 +176,8 @@ tr.hl td { background: rgba(42, 120, 214, 0.07); }
 .dots .axis span { position: absolute; bottom: 0; transform: translateX(-50%); white-space: nowrap; }
 .dots .axis .t { bottom: 16px; font-family: var(--font-body); font-size: 0.78rem; color: var(--ink-2); font-weight: 700; transform: none; left: 0; }
 
-.note-box { background: var(--panel); border-left: 3px solid var(--accent); border-top: 1px solid var(--rule); border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); border-radius: 0 6px 6px 0; padding: 14px 16px; max-width: 48rem; font-size: 0.92rem; }
+.note-box { background: var(--panel); border-left: 3px solid var(--accent); border-top: 1px solid var(--rule); border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); border-radius: 0 6px 6px 0; padding: 14px 16px; max-width: 48rem; font-size: 0.92rem; display: flex; flex-direction: column; gap: 8px; }
+.note-box.warn { border-left-color: var(--warn); }
 pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px; overflow-x: auto; font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.7; margin: 0; }
 #tip { position: fixed; pointer-events: none; z-index: 20; background: var(--panel); color: var(--ink); border: 1px solid var(--rule); border-radius: 4px; padding: 6px 9px; font-family: var(--font-mono); font-size: 0.74rem; line-height: 1.55; box-shadow: 0 4px 14px rgba(0,0,0,0.14); max-width: 20rem; }
 
@@ -198,7 +199,7 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
     <button type="button" class="theme-btn" id="theme-toggle">表示テーマ切替</button>
   </div>
   <h1>動画から VAE と予測器を同時に学び、PC-ALM で誤差逆伝播と並ぶ表現を作れるか</h1>
-  <p class="lead">街歩きの 128×128 動画から、画像の中身を保つ 1 段目（tubelet VAE）と、未来の動きを予測する 2 段目（Predictive Architecture: PA）を同時に学習しました。まず P1 で見つかった 4 つのボトルネックを 1 つずつ取り除いて BP で事前登録基準を満たしたうえで、厳密に局所・非同期な PC-ALM（<code>mujou.pc</code>）でも BP と同等の表現を学習できるかを検証しました。</p>
+  <p class="lead">本レポートは、街歩きの動画から「いま何が見えているか（内容）」と「これからどう動くか（未来の予測しやすさ）」の両方を備えた表現を学習できるか、さらにネットワーク全体をまたぐ誤差逆伝播（BP）を使わない局所学習則（PC-ALM）でも同じ表現を再現できるかを調べた記録です。背景や手法の数理、評価指標の意味、結果の読み方まで、この資料だけで全体を理解できるように順に整理しています。</p>
   <div class="meta">
     <span><b>学習則</b> BP（P1〜P2d）・PC-ALM（P3）</span>
     <span><b>mujou</b> 2590bc13b5e6</span>
@@ -206,95 +207,177 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
     <span><b>計算</b> RTX 4090 × 4、RTX 4060 × 4、RTX 5070 Ti × 1</span>
   </div>
   <nav class="toc" aria-label="目次">
-    <a href="#findings">分かったこと</a>
-    <a href="#setup">1. 実験の仕組み</a>
-    <a href="#recon">2. 入力と再構成</a>
-    <a href="#path">3. 進め方</a>
-    <a href="#p1">4. P1 素の同時学習</a>
-    <a href="#p2">5. P2〜P2d 4つの改善</a>
-    <a href="#p3-val">6. P3 PC-ALM 検証</a>
-    <a href="#zurich">7. 未知動画 Zurich</a>
-    <a href="#verdict">8. 仮説の判定</a>
-    <a href="#next">9. 次に持ち込むもの</a>
+    <a href="#findings">結論</a>
+    <a href="#bg">1. 背景と目的</a>
+    <a href="#method">2. 手法と 4 つの工夫</a>
+    <a href="#metrics">3. 指標と結果の見方</a>
+    <a href="#recon">4. 入力と再構成（t8c8 vs t16c32）</a>
+    <a href="#path">5. 進め方</a>
+    <a href="#p1">6. P1 の結果</a>
+    <a href="#p2">7. P2〜P2d の改善</a>
+    <a href="#p3-val">8. P3 PC-ALM 検証</a>
+    <a href="#zurich">9. 未知動画 Zurich</a>
+    <a href="#verdict">10. 仮説の判定と課題</a>
     <a href="#repro">付録: 再現</a>
   </nav>
 </header>
 
 <section id="findings" aria-labelledby="h-findings">
-  <div class="sec-head"><div class="eyebrow">結論</div><h2 id="h-findings">分かったこと</h2></div>
+  <div class="sec-head"><div class="eyebrow">結論</div><h2 id="h-findings">分かったこと（4 つの要点）</h2></div>
   <div class="findings">
     <article class="finding">
-      <div class="k">P1〜P2d · 4つの改善</div>
-      <h3>時間外挿・引き戻し計量・線型 Koopman・直交状態表現により基準を達成</h3>
-      <p>P1（8 本すべて不合格、<code>c/pca = 1.27〜1.44</code>）で不合格となった原因を 4 つに分け、1 つずつ解消しました。その結果、検証動画の 3 指標すべてにおいて、PA は <code>pca</code>（<code>-0.523 / -0.223 / 1.000</code>）・初期化時・同 step の VAE を上回りました。</p>
+      <div class="k">P1〜P2d · 手法の確立</div>
+      <h3>4 つの仕組みを順に見直し、すべての事前登録基準を達成</h3>
+      <p>最初の P1（8 本）は <code>c/pca = 1.27〜1.44</code> となり、すべて不合格でした。失敗の原因を 4 つに切り分け、時間外挿・デコーダ引き戻し計量・線型 Koopman 予測器・直交状態表現を順に導入した結果、検証動画で画素基準（<code>pca</code>）・初期化時・同 step の VAE を 3 指標すべてで上回りました。</p>
     </article>
     <article class="finding">
       <div class="k">P3 · PC-ALM（検証動画）</div>
-      <h3>局所・非同期の PC-ALM が BP と 0.000〜0.002 差で一致し基準に合格</h3>
-      <p>ノード間をまたぐ誤差逆伝播を使わない PC-ALM（<code>mujou.pc</code>）で 6,000 step 学習した <code>p3-pc-ds8-lin-hi-s0</code> では、3 指標すべてが単調に改善しました。最終値は <code>-0.543 / -0.263 / 0.940</code>（BP 版は <code>-0.543 / -0.264 / 0.940</code>）となり、事前登録基準に合格しました。</p>
+      <h3>局所学習則 PC-ALM が誤差逆伝播（BP）と一致し基準に合格</h3>
+      <p>ノードをまたぐ誤差逆伝播を使わない PC-ALM（<code>mujou.pc</code>）で 6,000 step 学習した <code>p3-pc-ds8-lin-hi-s0</code> は <code>-0.543 / -0.263 / 0.940</code>（BP 版は <code>-0.543 / -0.264 / 0.940</code>）となり、3 指標すべてが単調に改善して事前登録基準に合格（PASS）しました。</p>
     </article>
     <article class="finding">
-      <div class="k">P3 · 未知動画 Zurich（minGRU）</div>
-      <h3>未知の動画でも 95% 信頼区間で全基準・対照を有意に上回る</h3>
-      <p>モデルの学習にも条件の選択にも使っていない Zurich 動画の公式 <code>minGRU</code> 評価で、PC-ALM は <code>pca</code>・<code>VAE@6000</code>・<code>init-h@vae</code> のすべてに対して統計的に有意な改善（<code>a_better</code>）を示しました。また、同じ条件の BP とは統計的に同等でした。</p>
+      <div class="k">P3 · 未知動画 Zurich</div>
+      <h3>学習に使っていない動画でも統計的に有意な改善を確認</h3>
+      <p>学習にも条件選択にも使っていない Zurich の動画に対し、公式の <code>minGRU</code> 評価を行いました。PC-ALM は <code>pca</code>・<code>VAE@6000</code>・<code>init-h@vae</code> のすべてを 95% 信頼区間を含めて上回り（<code>a_better</code>）、対応する BP との間に統計的な差は認められませんでした。</p>
     </article>
     <article class="finding">
-      <div class="k">P3 · 局所性と再構成</div>
-      <h3>VAE へ勾配を流さない設計により、6,000 step 後も表現崩壊を防止</h3>
-      <p>1 段目の <code>VAENode</code> は ELBO だけで学習が完結し、2 段目から credit を受け取りません。6,000 step 後の再構成では 8 チャネルすべてが使われており（<code>val_mse = 0.0075</code>）、生成画像に PC-ALM と BP で視覚的な差はありません。</p>
+      <div class="k">P1〜P3 · 再構成と残る選択</div>
+      <h3>VAE の崩壊は完全に防げた一方、t16c32 の高画質は今後の検証課題</h3>
+      <p>2 段目から 1 段目（VAE）へ勾配を流さない設計により、6,000 step 後も表現崩壊は起きませんでした。なお、P1 の目視と MSE の比較では <code>t16c32</code>（<code>0.0066</code>）の方が <code>t8c8</code>（<code>0.0075</code>）より鮮明に再構成できていました。今回は短期ダイナミクスの有利さから <code>t8c8</code> を選びましたが、今回の新手法での <code>t16c32</code> の再検証は有望な課題です。</p>
     </article>
   </div>
 </section>
 
-<section id="setup" aria-labelledby="h-setup">
-  <div class="sec-head"><div class="eyebrow">1</div><h2 id="h-setup">実験の仕組み</h2></div>
+<section id="bg" aria-labelledby="h-bg">
+  <div class="sec-head"><div class="eyebrow">1 · 背景と目的</div><h2 id="h-bg">なぜこの実験に取り組んだのか</h2></div>
   <div class="prose">
-    <p>この実験では 128×128 ピクセルの街歩き動画を 0.1 秒ごとの 8 枚（0.8 秒）にまとめた <b>stack</b> を入力にします。モデルは次の 2 段に分かれており、1 回の更新で両方を同時に学習します。</p>
-    <ol>
-      <li><b>1 段目（tubelet VAE）</b>: 2 フレーム × 8×8 ピクセル（<code>t8c8</code>）または 2×16×16（<code>t16c32</code>）の小片ごとに、独立して画像の圧縮と再構成を学習します。圧縮率は 1/48 です。2 段目からの勾配は完全に遮断しており、VAE が時間予測のために画像の中身を失う表現崩壊を構造的に防ぎます。</li>
-      <li><b>2 段目（PA: Predictive Architecture）</b>: VAE が出力した潜在トークン（勾配遮断済み）を受け取り、マスクで隠した未来のトークンを予測します。P2b 以降はデコーダの引き戻し計量でスケールをそろえており、P2c 以降は厳密にアフィンな線型予測器（<code>LinearKoopmanPredictor</code>）で未来トークンを直接予測する構成です。</li>
-    </ol>
-    <p>P3 ではこの 2 段構成を 3 つの独立したノード（<code>VAENode</code>・<code>PAEncoderNode</code>・<code>PAPredictorNode</code>）に分け、ノード間の誤差逆伝播を一切使わない <b>PC-ALM</b>（<code>mujou.pc</code>）で学習します。</p>
+    <p>私たちが開発している深層学習ライブラリ <code>mujou</code> の最終目標は、カメラ映像のように途切れなく流れ続けるデータから、<b>局所的な計算だけで推論と学習を同時に動かし続けるシステム</b>を作ることです。現在の一般的な深層学習（誤差逆伝播: BP）では、ネットワーク全体の順伝播が終わるのを待ち、出力から入力まで計算グラフ全体を逆にたどって勾配を計算します。この構造では、部品ごとに独立して非同期に動く継続学習が難しくなります。</p>
+    <p>そこで <code>mujou</code> では、各モジュール（ノード）が隣り合うノードとの間で「活動値」と「局所的な予測誤差」だけをやり取りして重みを更新する <b>PC-ALM</b>（Predictive Coding with Augmented Lagrangian Method）を採用しています。</p>
+    <p>一方、動画から自己教師あり学習で良い表現を学ぶとき、よく使われる「未来の特徴ベクトルを直接予測する方式（JEPA 型）」には注意すべき課題があります。入力が何であっても定数ベクトル（たとえばすべて 0）を出力すれば予測誤差は 0 になるため、<b>表現崩壊</b>が起きやすいのです。これを防ぐために従来は EMA（移動平均ターゲット）や SIGReg のような複雑な正則化を加えますが、局所・非同期の学習則と組み合わせると動作が不安定になりやすい問題がありました。</p>
+    <p>そこで本実験では次の <b>2 段構成（VAE → PA）</b> を検証します。</p>
+    <ul>
+      <li><b>1 段目（tubelet VAE）</b>: 入力画像を小さな時空間ブロックごとに圧縮し、元の画像を描き戻す（再構成する）役割だけを担います。画像を再構成する課題があるため、出力が定数へ崩壊しません。さらに 2 段目からの勾配を完全に遮断するため、2 段目の予測の都合で 1 段目の再構成画質が損なわれることもありません。</li>
+      <li><b>2 段目（PA: Predictive Architecture）</b>: 1 段目が出力した安定したトークンを受け取り、未来のトークンを予測することで「動きの法則」を学びます。EMA も SIGReg も使いません。</li>
+    </ul>
+    <p>本実験の目的は次の 2 点です。(1) この 2 段構成を同時に学習させ、「内容保存」と「未来の予測しやすさ」の両方で画素基準（PCA）や 1 段目単体（VAE）を超える方法を確立すること、(2) 確立した手法を PC-ALM（<code>mujou.pc</code>）に置き換えても BP と同等の表現が得られるかを検証することです。</p>
+  </div>
+</section>
+
+<section id="method" aria-labelledby="h-method">
+  <div class="sec-head"><div class="eyebrow">2 · 手法のしくみ</div><h2 id="h-method">4 つの工夫とノード構成</h2></div>
+  <div class="prose">
+    <p>最初に基本的な 2 段構成（P1）をそのまま学習させたところ、1 段目の VAE は鮮明な再構成を学べた一方で、2 段目の PA は 8 本すべてが不合格となりました。失敗の原因を数理的に切り分けた結果、次の <b>4 つの工夫</b> が必要であることが分かりました。以下で 1 つずつ説明します。</p>
+  </div>
+
+  <div class="cards3">
+    <article class="card">
+      <div class="tag">工夫 ① · 課題の設計（P2）</div>
+      <h3>穴埋め（補完）から未来予測（時間外挿）への変更</h3>
+      <p>P1 では動画の途中をランダムに隠して埋める「補完」を課題にしました。しかし補完では前後のフレームの平均をとるだけで誤差をある程度小さくできるため、モデルが「動き（速度）」を学ばず画像をぼかす（ローパス化する）だけで済んでしまう問題がありました。そこで、過去だけを見せて未来のフレーム全体を予測する「時間外挿」へ課題を変えたところ、モデルは初めて動きの速度を学ぶようになりました。</p>
+    </article>
+    <article class="card">
+      <div class="tag">工夫 ② · 距離の補正（P2b）</div>
+      <h3>デコーダ引き戻し計量（<code>--pullback</code>）</h3>
+      <p>VAE は KL 正則化によって、すべての潜在軸のばらつき（分散）を 1 に揃えようとします。その結果、「画像の明るさや輪郭に大きく影響する軸」も「画像をほとんど変えないノイズ軸」も同じ大きさ 1 として扱われ、2 段目から見た距離が歪んでしまいます（実測で <b>7.6 倍</b>、二乗誤差では <b>58 倍</b> の歪み）。そこで、各潜在軸をわずかに動かしたときに出力画像がどれだけ変化するか（デコーダのヤコビアンノルム）を重みとして掛け、画素空間の自然な距離に補正しました。</p>
+    </article>
+    <article class="card">
+      <div class="tag">工夫 ③ · 幾何の保護（P2b〜P2c）</div>
+      <h3>LayerScale と末尾 <code>LayerNorm</code> の除去</h3>
+      <p>Transformer の各層の出力に小さな係数（0.05〜0.1）を掛ける <b>LayerScale</b> を導入すると、学習後半に表現が不安定になり劣化する現象が止まりました。さらに、エンコーダの末尾に置かれていた <code>LayerNorm</code>（トークンごとに平均 0・分散 1 へ強制的に正規化する操作）が距離構造を損ねていたため（<code>c/pca</code> を +0.132 悪化）、この層を取り除きました。</p>
+    </article>
+  </div>
+
+  <div class="prose">
+    <h3>工夫 ④: 厳密にアフィンな線型予測器（<code>LinearKoopmanPredictor</code>）と直交状態表現（<code>state_fn</code>）</h3>
+    <p>今回の成功で最も重要だったのは、2 段目の予測器の構造と出力の扱い方です。大学 1 年次程度の線形代数の考え方に沿って説明します。</p>
+    <p>まず、<b>なぜ一般的な深い予測器（多層 Transformer や MLP）では不十分なのか</b>を考えます。私たちが求めているのは、予測器を外してエンコーダの出力 <i>h</i> だけを取り出したとき、簡単な線型モデルでも未来を予測できる表現です。ところが予測器が複雑な非線型関数（ReLU や自己注意層を何段も重ねた構造）であると、エンコーダが時間変化を整理した表現を学ばなくても、予測器側が非線型計算によって未来を当ててしまいます。これをここでは「予測器の肩代わり」と呼びます。</p>
+    <p>そこで、力学系の <b>Koopman（クープマン）作用素</b> の考え方をそのままモデルの設計に取り入れました。元の映像空間での動きは複雑で非線型ですが、エンコーダで適切な座標変換 <i>h<sub>t</sub></i> = <i>E</i>(<i>y</i><sub>0:<i>t</i></sub>) を行えば、<b>Δ 秒後の未来の状態が「行列の掛け算と足し算（アフィン変換）」だけで表せる</b>はずです。</p>
+  </div>
+
+  <div class="formula">ŷ(t + Δ) = W(Δ) · h_t + b(Δ)   ※ W(Δ), b(Δ) は時間幅 Δ だけに依存し、入力画像 h_t には依存しない</div>
+
+  <div class="prose">
+    <p>ここで<b>「厳密にアフィン（strictly affine）」</b>とは、状態 <i>h<sub>t</sub></i> に対して ReLU や GELU や Attention のような非線型処理を<b>一切使わず</b>、行列 <i>W</i>(Δ) を掛けて定数ベクトル <i>b</i>(Δ) を足す一次式だけに予測器を制限することを意味します。予測器が一次式しか計算できないため、非線型変換による「予測器の肩代わり」が数学的に起こり得なくなります。その結果、未来予測誤差を下げる過程で、<b>エンコーダ <i>h<sub>t</sub></i> の側が「一次式で未来を予測できる座標系」を学習するようになります</b>。</p>
+    <p>さらに P2c の終わりにもう 1 つの課題が見つかりました。通常の残差ネットワークのように「元の入力 <i>E</i> に変換出力 Δ<i>H</i> を加算（<i>H</i> = <i>E</i> + Δ<i>H</i>）」すると、未来予測の L2 誤差を最小化する過程で予測しにくい細かな高周波成分が打ち消されることが分かりました。実際に、<i>E</i> と Δ<i>H</i> の余弦類似度は <code>−0.55</code>（逆向き）になっていました。そこで加算をやめ、<b>現在のトークン <i>y</i> と、線型予測器が予測した 3 つの未来（+0.2 秒、+0.8 秒、+3.2 秒）を横に並べて連結する直交状態表現 <code>state_fn</code></b> を導入しました。</p>
   </div>
 
   <figure>
-    <div class="fig-title">図 1: 2 段構成（VAE → PA）のノード分割と Koopman 状態読み出し（P3 PC-ALM）</div>
+    <div class="fig-title">図 1: なぜ「厳密アフィン予測器」と「直交連結 state_fn」が効くのか（概念図）</div>
     <div class="diagram">
-      <svg id="d-arch" viewBox="0 0 820 275" role="img" aria-label="VAENode から PAEncoderNode と PAPredictorNode への信号と PC-ALM の credit、および評価用 state_fn の構成図"></svg>
+      <svg id="d-koopman" viewBox="0 0 820 230" role="img" aria-label="残差加算での相殺と、厳密アフィン予測器および直交連結 state_fn の比較図"></svg>
     </div>
-    <figcaption>上段は学習に使う 3 ノードの構成です。<code>VAENode</code> は ELBO のみで局所更新し、勾配を切ったトークン <code>detach(μ)</code> と引き戻しスケールだけを前方へ送ります（上流への credit は 0）。<code>PAEncoderNode</code> と <code>PAPredictorNode</code> の間だけを PC-ALM の状態 <code>(r, λ)</code> で双方向に結びます。下段の評価用読み出し <code>state_fn</code> は評価時のみ使用し、学習済みの現在トークン <code>y</code> と未来予測 <code>ŷ(+0.2s, +0.8s, +3.2s)</code> を直交連結した 14,336 次元ベクトルを出力します。</figcaption>
+    <figcaption>左: 通常の残差加算（<code>H = E + ΔH</code>）では、未来予測の誤差を下げるために高周波成分を打ち消すベクトル Δ<i>H</i> が足され（cos = −0.55）、内容保存 <code>c/pca</code> が 1.05〜1.08 で改善が止まります。右: <code>LinearKoopmanPredictor</code> は時間幅 Δ に応じた一次式（<i>W</i>(Δ)<i>h</i> + <i>b</i>(Δ)）だけで未来を予測し、<code>state_fn</code> は現在トークン <i>y</i> と未来予測 ŷ を別々の軸（直交）に並べて連結するため、内容の情報を損なわずに未来の情報を線型読み出しへ渡せます。</figcaption>
   </figure>
 
-  <h3>指標と用語の読み方</h3>
+  <div class="prose">
+    <h3>3 ノード分割と PC-ALM（P3）</h3>
+    <p>P3 では、この 2 段構成を 3 つの独立したノードに分割し、<code>mujou.pc</code> の PC-ALM で学習しました。ノード間をまたぐ <code>.backward()</code> は一切ありません。なお、1 バッチ内で平衡状態へ収束させる反復計算を行うことで、理論上は BP と同じ勾配が得られることを float64 の単体テスト（誤差 10<sup>−10</sup> 未満）で事前に確認したうえで、実動画 6,000 step の検証に進みました。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 2: 2 段構成（VAE → PA）の 3 ノード PC-ALM アーキテクチャと評価読み出し</div>
+    <div class="diagram">
+      <svg id="d-arch" viewBox="0 0 820 275" role="img" aria-label="VAENode、PAEncoderNode、PAPredictorNode の信号と PC-ALM credit、および評価用 state_fn の構成図"></svg>
+    </div>
+    <figcaption>上段は学習時に用いる 3 ノード構成です。<code>VAENode</code> は ELBO のみで局所更新し、勾配を遮断したトークン <code>detach(μ)</code> と引き戻しスケールを前方へ送ります（上流への credit は 0）。<code>PAEncoderNode</code> と <code>PAPredictorNode</code> のあいだだけを PC-ALM の状態 <code>(r, λ)</code> で双方向に結びます。下段の <code>state_fn</code>（14,336 次元）は評価時の読み出しにのみ使用します。</figcaption>
+  </figure>
+</section>
+
+<section id="metrics" aria-labelledby="h-metrics">
+  <div class="sec-head"><div class="eyebrow">3 · 指標と結果の見方</div><h2 id="h-metrics">グラフを読むための 3 つの評価指標と用語集</h2></div>
+  <div class="prose">
+    <p>このレポートでは、学習した表現の良さを <b>3 つの数値</b> で測ります。いずれも<b>値が小さいほど良い</b>指標であり、特に <code>fut copy</code> と <code>fut clim</code> は負の方向に値が小さいほど（例: −0.50 より −0.54 の方が）優れています。1 つの指標だけでは表現の良さを測りきれないため、3 つそれぞれの意味を下の 3 枚にまとめました。</p>
+  </div>
+
+  <div class="cards3">
+    <article class="card">
+      <div class="tag">指標 ① · 短期の動き</div>
+      <h3><code>fut copy</code>（対コピー比）</h3>
+      <p>表現を使って未来を予測したときの誤差を、「今の表現をそのまま未来として出力する単純な予測（コピー）」の誤差で割った比の対数平均です（0.8〜25.6 秒）。<b>動きの速さや方向を捉えているほど負の方向に小さく（数値が小さく）なります</b>。動きを捉えずに画像をぼかしたような表現では、コピー予測の誤差と差がつきにくくなるため、この値が悪化します。</p>
+    </article>
+    <article class="card">
+      <div class="tag">指標 ② · 長期の動き</div>
+      <h3><code>fut clim</code>（対平均比）</h3>
+      <p>予測誤差を「動画全体の平均値を常に出力し続ける単純な予測（気候平均）」の誤差で割った比の対数平均です。<b>画面の大きな流れや場面変化を予測できるほど負の方向に小さくなります</b>。ランダムノイズに近い表現は、コピー予測より誤差を小さくできても平均予測は上回れないため、① と ② を両方同時に下げることが重要です。</p>
+    </article>
+    <article class="card">
+      <div class="tag">指標 ③ · 内容の保存</div>
+      <h3><code>c/pca</code>（内容誤差比）</h3>
+      <p>学習した表現から、元の 64×64 画像を線型モデルで再構成したときの誤差を、同じ次元数の画素 PCA（<code>pca</code> = 1.000）で割った比です。<b>1.000 未満なら画素 PCA より元の映像情報をよく保っています</b>。動きだけを抜き出して映像の見た目の情報を失うと、1.000 より大きく悪化します。</p>
+    </article>
+  </div>
+
+  <div class="prose">
+    <h3>比較対象と事前登録の合格基準（4 つの比較相手）</h3>
+    <p>数値が改善したように見えても、単なる画素圧縮や 1 段目の VAE だけの効果にとどまっている可能性があります。その点を厳密に切り分けるため、結果を見る前に次の比較対象と合格基準（<code>plans/vae-pa.md</code> §9.3）を定めました。</p>
+  </div>
+
   <dl class="terms">
-    <dt>fut copy / past copy</dt>
-    <dd>時間予測の誤差を「今の値をそのままコピーする予測」の誤差で割った比の対数平均（ラグ 0.8〜25.6 秒）。<b>小さい（負に大きい）ほど良い</b>指標です。</dd>
-    <dt>fut clim / past clim</dt>
-    <dd>時間予測の誤差を「データ全体の平均値で予測する場合」の誤差で割った比の対数平均。ゆっくり動くだけの表現では下がりにくく、<b>小さい（負に大きい）ほど良い</b>指標です。</dd>
-    <dt>c/pca（内容保存）</dt>
-    <dd>表現から元の 64 px 画像を再構成する線型読み出しの誤差を、画素 PCA 基準（<code>pca</code> = 1.000）で割った比。<b>小さいほど良く、1.000 未満なら画素 PCA より内容を保っています</b>。</dd>
-    <dt>事前登録の合格基準</dt>
-    <dd>値を見る前に定めた基準です（<code>plans/vae-pa.md</code> §9.3）。step 6000 の PA が <code>fut copy</code>・<code>fut clim</code>・<code>c/pca</code> の 3 つすべてで <code>pca</code>・同一モデルの step 0（<code>init-h</code>）・同一モデルの step 6000 の VAE（<code>VAE@6000</code>）より良く、かつ step 2000 → 6000 でどの指標も 0.01 を超えて悪化しないときに <b>PASS</b> とします。</dd>
-    <dt>init-h@vae</dt>
-    <dd>step 6000 まで学習した VAE の出力を、学習前（step 0）の PA に通した記述的対照です。PA の学習自体がどれだけ性能を上乗せしたかを切り分けるために確認します。</dd>
-    <dt>pullback 計量</dt>
-    <dd>各潜在チャネルに対して、VAE のデコーダが画素へ写す際のヤコビアンノルムで重みづけする補正です（RMS = 1 正規化・勾配遮断）。これにより、KL 正則化による等方化の歪みを画素空間の距離へ戻します。</dd>
-    <dt>state_fn（Koopman 状態）</dt>
-    <dd>現在トークン <code>y</code> に、<code>LinearKoopmanPredictor</code> の 3 つの未来予測 <code>ŷ(+0.2s, +0.8s, +3.2s)</code> を直交連結した 14,336 次元の状態表現です。残差加算による高周波の相殺を構造的に防ぎます。</dd>
-    <dt>minGRU / judge_fnd.pair</dt>
-    <dd>未知の街歩き動画（Zurich）上で、履歴を読む <code>minGRU</code>（3 seed）で未来と過去を予測し、直交回転の揺らぎ <code>σ_rot</code> を含む 95% 信頼区間（<i>z</i> = 2）で 2 つの表現を比較する公式検定です。<code>copy</code> と <code>clim</code> の両区間が 0 より左にあるときだけ <code>a_better</code>（有意に良い）と判定します。</dd>
+    <dt>pca（画素基準）</dt>
+    <dd>学習を一切行わず、入力画素に主成分分析（PCA）を適用しただけの基準値です（検証動画では <code>-0.523 / -0.223 / 1.000</code>）。深層モデルを学習する意義を示すには、この基準を上回る必要があります。</dd>
+    <dt>init-h（step 0）</dt>
+    <dd>同じモデルを初期化した直後（学習 0 step）の表現です。学習によって初期のランダムな重みから改善したかを確認するための基準です。</dd>
+    <dt>VAE@6000（1 段目）</dt>
+    <dd>同じ run の step 6000 における 1 段目 VAE 単体の表現です。2 段目の PA を加えたことで、1 段目単体よりも性能が向上したかを確認します。</dd>
+    <dt>init-h@vae（記述的対照）</dt>
+    <dd>step 6000 まで学習した 1 段目 VAE の出力を、<b>学習前（step 0）の 2 段目 PA</b> に通した対照です。PA の構造を通すこと自体の効果と、PA の重みを学習することによる効果を切り分けます。</dd>
+    <dt>事前登録の PASS 基準</dt>
+    <dd>step 6000 の PA が <code>fut copy</code>・<code>fut clim</code>・<code>c/pca</code> の 3 つすべてで <code>pca</code>・<code>init-h</code>・<code>VAE@6000</code> を上回り、かつ step 2000 から step 6000 にかけてどの指標も 0.01 を超えて悪化しない場合を <b>PASS</b> とします。</dd>
+    <dt>Zurich / minGRU 検定</dt>
+    <dd>検証動画での調整による過適合を防ぐため、学習にも条件選択にも一切使っていない別都市の動画（Zurich）で最終評価を行います。履歴を読む非線型予測器 <code>minGRU</code>（3 seed）で未来と過去を予測し、直交回転の揺らぎ <code>σ_rot</code> を含む 95% 信頼区間（<i>z</i> = 2）で <code>copy</code> と <code>clim</code> の両方が 0 未満なら <code>a_better</code>（統計的に有意に良い）と判定します。</dd>
     <dt>val_rel / rank / used</dt>
-    <dd><code>val_rel</code> は PA のマスク予測の相対 L2 誤差（小さいほど予測精度が高い）、<code>rank</code> はトークンの実効ランク、<code>used</code> は KL &gt; 0.01 nat を満たす活性チャネル数（<code>t8c8</code> なら最大 8）です。</dd>
+    <dd><code>val_rel</code> は PA のマスク予測の相対 L2 誤差（小さいほど予測精度が高い）、<code>rank</code> はトークンの実効ランク（表現の多様さの目安）、<code>used</code> は実際に使われている VAE チャネル数（KL &gt; 0.01 nat、<code>t8c8</code> なら最大 8）です。</dd>
   </dl>
 </section>
 
 <section id="recon" aria-labelledby="h-recon">
-  <div class="sec-head"><div class="eyebrow">2</div><h2 id="h-recon">入力データと step 6000 の視覚的な再構成</h2></div>
+  <div class="sec-head"><div class="eyebrow">4 · 入力と再構成</div><h2 id="h-recon">step 6000 の再構成画像と t8c8 / t16c32 の比較</h2></div>
   <div class="prose">
-    <p>評価の前提条件として、1 段目の tubelet VAE が場面の色・形・フレーム間の動きを損なわずに再構成できていることを目視で確認します。下のビューアでは検証用の 4 つの 0.8 秒クリップ（各 8 フレーム、奇数段が入力画像、偶数段が VAE の再構成）を条件ごとに切り替えられます。</p>
+    <p>入力は街中を歩きながら撮影した 128×128 ピクセルの動画（10 fps）を 8 枚（0.8 秒）束ねた stack です。まず 1 段目の VAE が場面の色・輪郭・フレーム間の動きを損なわずに再構成できているかを、下のビューアで確認してください（奇数段が入力画像、偶数段が VAE の再構成です）。</p>
   </div>
+
   <figure>
-    <div class="fig-title">図 2: 検証 4 シーンの step 6000 再構成画像（P1 形状比較・BP・PC-ALM）</div>
+    <div class="fig-title">図 3: 検証 4 シーンの step 6000 再構成画像（P1 形状比較・BP・PC-ALM）</div>
     <div class="recon-card">
       <div class="seg" id="recon-seg" role="group" aria-label="再構成画像の切替">
         <button type="button" data-key="p1_t8c8_1e4" aria-pressed="false">P1 t8c8 lr=1e-4</button>
@@ -316,53 +399,62 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
     </div>
     <figcaption id="recon-cap"></figcaption>
   </figure>
+
+  <div class="note-box warn">
+    <b><code>t16c32</code> の方が高画質である一方、P2〜P3 で <code>t8c8</code> を採用した理由</b>
+    <p>ボタンで <code>P1 t8c8 lr=1e-3</code> と <code>P1 t16c32 lr=1e-3</code> を見比べると分かるとおり、<b>視覚的な再構成画質は <code>t16c32</code> の方が明確に優れています</b>。実際、検証用の画素 MSE でも <code>t16c32</code> は <code>0.0066</code> であり、<code>t8c8</code> の <code>0.0075</code> より約 12% 低い誤差を記録しています（背番号「23」や街路の細部のブロックノイズも少なくなっています）。</p>
+    <p>それでも P2 以降で <code>t8c8</code> を優先した理由は、画質ではなく <b>1 段目出力の短期ダイナミクス（<code>VAE@6000</code> の <code>fut copy</code>）の大きな差</b> にあります。P1 終了時点で <code>t8c8</code> の <code>VAE@6000</code> は <code>fut copy = -0.531</code>（<code>pca</code> の <code>-0.523</code> を上回る値）だったのに対し、<code>t16c32</code> は <code>-0.480</code> にとどまりました。<code>t16c32</code> は 16×16 の粗い区画内に 32 チャネルで細部を畳み込むため、フレーム間の 1〜4 ピクセルの移動が区画内部で非線型に処理され、線型予測では動きを捉えにくくなるためと考えられます。また、1 tubelet あたりの潜在次元が 8 と小さく、引き戻し計量や学習の計算効率でも有利でした。</p>
+    <p>ただし、これはあくまで「P1 の未補正状態での判断」です。<b>引き戻し計量・<code>LinearKoopmanPredictor</code>・<code>state_fn</code> を揃えた現在の手法を <code>t16c32</code> に適用すれば、より高い再構成画質（<code>0.0066</code>）と高い予測性能を両立できる可能性が十分にあります</b>。これは今後優先して試すべき有望な検証項目です。</p>
+  </div>
+
   <div class="prose">
     <ul>
-      <li><b>結果 1（学習率と形の選択）</b>: <code>lr = 1e-4</code> では出力がややぼやけますが、<code>lr = 1e-3</code> では <code>t8c8</code>・<code>t16c32</code> とも舗装の影、店の青い縞オーニング、背番号「23」、青空の雲まで明瞭に再構成されました。活性チャネル数は <code>8/8</code>・<code>32/32</code> で、崩壊は生じていません。そのため、P2 以降は <code>t8c8</code>・VAE <code>lr = 1e-3</code> に設定を固定しました。</li>
-      <li><b>結果 2（BP と PC-ALM の一致）</b>: <code>P2d BP Ls (s0)</code>、<code>P3 PC-ALM Ls (s0)</code>、<code>P3 PC-ALM Ds (high-lr)</code> を切り替えても、再構成画質に視覚的な差はありません（いずれも <code>val_mse = 0.0075</code>、<code>used = 8/8</code>）。これは、<code>VAENode</code> が PA からの勾配を受けない局所構造が正しく機能していることを示しています。</li>
+      <li><b>学習率の差</b>: <code>lr = 1e-4</code>（<code>val_mse = 0.0096</code>）では歩行者や文字の輪郭がぼやけますが、<code>lr = 1e-3</code> では 4 シーンとも色・形・8 フレームの連続性が明瞭に再現されます。</li>
+      <li><b>BP と PC-ALM の視覚的一致</b>: <code>P2d BP Ls (s0)</code>、<code>P3 PC-ALM Ls (s0)</code>、<code>P3 PC-ALM Ds (high-lr)</code> を切り替えても、再構成画質に視覚的な違いはありません（いずれも <code>val_mse = 0.0075</code>、<code>used = 8/8</code>）。<code>VAENode</code> に 2 段目の勾配が漏れない局所設計が正しく働いています。</li>
     </ul>
   </div>
 </section>
 
 <section id="path" aria-labelledby="h-path">
-  <div class="sec-head"><div class="eyebrow">3</div><h2 id="h-path">進め方（P0〜P3 の体系的な手順）</h2></div>
+  <div class="sec-head"><div class="eyebrow">5 · 進め方</div><h2 id="h-path">P0〜P3 の段階的な検証の流れ</h2></div>
   <div class="prose">
-    <p>無作為に条件を増やさず、各段で失敗の直接原因を 1 つ特定してから、次の段で行う最小限の変更を設計しました。全 33 本の run（各 6,000 step、batch 128）において、評価手順（<code>fnd_dyn</code>・<code>fnd_guard</code>）は一切変更していません。</p>
+    <p>全 33 本の実験（各 6,000 step、batch 128）は、一度に複数の条件を変えるのではなく、前の段で判明した失敗原因を 1 つ特定してから、次の段で最小限の変更を試す順序で進めました。評価手順（<code>fnd_dyn</code>・<code>fnd_guard</code>）は最初から最後まで一切変更していません。</p>
   </div>
   <ol class="timeline">
-    <li><div class="when">P0 · データ</div><div class="what"><b>128 px 動画データの整合確認</b>: 既存 64 px データと同一動画・同一フレーム番号であることをテスト（<code>test_hi128.py</code>）で検証しました。</div></li>
-    <li><div class="when">P1 · 8 本</div><div class="what"><b>素の同時学習（BP）</b>: 形（<code>t8c8</code> / <code>t16c32</code>）× マスク（<code>T0</code> / <code>S1</code>）× 学習率（<code>1e-4</code> / <code>1e-3</code>）を検証しました。VAE は鮮明に学習できましたが、PA は 0/8 で不合格でした（<code>c/pca = 1.27〜1.44</code>）。</div></li>
-    <li><div class="when">P2 · 5 本</div><div class="what"><b>時間外挿と PA 学習率分離</b>: 補完（<code>S1</code>）をフレーム全体の時間外挿（<code>E1</code> / <code>Es</code>）へ変更しました。これにより速度構造が学習され、AR(1) <code>gap</code> が <code>-0.0506 → -0.0945</code> へ改善しました。</div></li>
-    <li><div class="when">P2b · 5 本</div><div class="what"><b>引き戻し計量・因果注意・LayerScale</b>: KL による 7.6 倍のチャネル歪みを <code>--pullback</code> で補正し、<code>VAE@6000</code> の <code>c/pca</code> が <code>1.241 → 1.012</code> へ大きく改善しました。また、LayerScale の導入により 2k→6k の劣化も解消しました。</div></li>
-    <li><div class="when">P2c · 5 本</div><div class="what"><b>最終 LayerNorm 除去と線型 Koopman 予測器</b>: <code>--no-final-ln</code> により <code>init-h@vae</code> での構造の破壊（<code>+0.132</code>）を解消し、<code>LinearKoopmanPredictor</code>（<code>D1</code>/<code>Ds</code>）を導入しました。<code>p2c-ds8-lin-hi</code> は raw <code>h_fn</code> でも <code>fut copy = -0.538</code> を達成しています。</div></li>
-    <li><div class="when">P2d · 5 本</div><div class="what"><b>Lookahead <code>Ls</code> と直交状態表現 <code>state_fn</code></b>: 学習と評価の入力幅（0.8 秒密 stack）を一致させ、残差加算による相殺（cos = −0.55）を直交連結 <code>state_fn</code> で解消しました。<b>これにより、BP で事前登録基準と Zurich <code>minGRU</code> を全面的に満たしました</b>。</div></li>
-    <li><div class="when">P3 · 5 本</div><div class="what"><b>PC-ALM（<code>mujou.pc</code>）検証と Seed 2 再現</b>: 4 本の PC-ALM（<code>Ls</code> s0/s2、<code>Ds</code> vis、<code>Ds</code> high-lr）と 1 本の BP（Seed 2）を 6,000 step 学習しました。<b>PC-ALM でも完全合格（2/2 PASS）と BP との同等性を実証しています</b>。</div></li>
+    <li><div class="when">P0 · データ</div><div class="what"><b>128 px データの整合確認</b>: 既存の 64 px データと同一動画・同一フレーム番号であることをテスト（<code>test_hi128.py</code>）で検証しました。</div></li>
+    <li><div class="when">P1 · 8 本</div><div class="what"><b>基本的な同時学習（BP）</b>: 圧縮形状（<code>t8c8</code> / <code>t16c32</code>）× マスク（<code>T0</code> / <code>S1</code>）× 学習率（<code>1e-4</code> / <code>1e-3</code>）の 8 本を実行しました。VAE は表現崩壊を起こさずに学習できましたが、PA は 0/8 不合格でした（<code>c/pca = 1.27〜1.44</code>）。</div></li>
+    <li><div class="when">P2 · 5 本</div><div class="what"><b>時間外挿と PA 学習率分離</b>: 時間補完（<code>S1</code>）を未来予測（<code>E1</code> / <code>Es</code>）へ変更し、PA の学習率を VAE と分離しました。AR(1) <code>gap</code> が <code>-0.0506 → -0.0945</code> へ改善しました。</div></li>
+    <li><div class="when">P2b · 5 本</div><div class="what"><b>引き戻し計量・因果注意・LayerScale</b>: <code>--pullback</code> で VAE の 7.6 倍の計量歪みを補正し、<code>VAE@6000</code> の <code>c/pca</code> が <code>1.241 → 1.012</code> へ改善しました。LayerScale で学習後半の劣化も止まりました。</div></li>
+    <li><div class="when">P2c · 5 本</div><div class="what"><b>末尾 LN 除去と線型 Koopman 予測器</b>: <code>--no-final-ln</code> で <code>init-h@vae</code> の幾何構造の劣化（<code>+0.132</code>）を解消し、<code>LinearKoopmanPredictor</code>（<code>D1</code>/<code>Ds</code>）を導入しました。<code>p2c-ds8-lin-hi</code> は raw <code>h_fn</code> のままでも <code>fut copy = -0.538</code> に到達しました。</div></li>
+    <li><div class="when">P2d · 5 本</div><div class="what"><b>Lookahead <code>Ls</code> と直交状態表現 <code>state_fn</code></b>: 学習と評価の入力幅を 0.8 秒の密 stack で一致させ、残差相殺（cos = −0.55）を直交連結 <code>state_fn</code> で解消しました。BP により、事前登録基準と未知動画 Zurich の <code>minGRU</code> 評価を通過しました。</div></li>
+    <li><div class="when">P3 · 5 本</div><div class="what"><b>PC-ALM（<code>mujou.pc</code>）検証と Seed 2 再現</b>: PC-ALM 4 本（<code>Ls</code> s0/s2、<code>Ds</code> vis、<code>Ds</code> high-lr）と BP 1 本（Seed 2）を 6,000 step 学習しました。PC-ALM で 2 本が事前登録基準に合格（PASS）し、BP との同等性も確認しました。</div></li>
   </ol>
 </section>
 
 <section id="p1" aria-labelledby="h-p1">
-  <div class="sec-head"><div class="eyebrow">4 · P1</div><h2 id="h-p1">素の同時学習では何が起きるか</h2></div>
+  <div class="sec-head"><div class="eyebrow">6 · 結果①（P1）</div><h2 id="h-p1">基本的な同時学習では何が起きたか</h2></div>
   <div class="prose">
-    <p><b>問い</b>: 128 px の tubelet VAE と ViT ベースの PA（幅 256・4 ブロック予測器）をそのまま同時学習したとき、PA は <code>pca</code>・<code>init-h</code>・<code>VAE@6000</code> を 3 指標すべてで上回れるでしょうか。</p>
+    <p><b>問い</b>: 128 px の tubelet VAE と標準的な ViT ベースの PA（幅 256・4 ブロック予測器）をそのまま同時学習したとき、PA は <code>pca</code>・<code>init-h</code>・<code>VAE@6000</code> を 3 指標すべてで上回れるでしょうか。</p>
   </div>
   <figure>
-    <div class="fig-title">図 3: P1 全 8 本の step 6000 評価（検証動画、左ほど良い）</div>
+    <div class="fig-title">図 4: P1 全 8 本の step 6000 評価（検証動画、左ほど良い）</div>
     <div class="dots" id="c-p1-dots"></div>
-    <figcaption>条件: seed 0、6,000 step、batch 128、raw <code>h_fn</code>（256 トークン）。破線は画素基準 <code>pca</code>（<code>-0.523 / -0.223 / 1.000</code>）です。丸は <code>PA@6000</code>、緑の四角は同じ run の <code>VAE@6000</code> を示します。すべての条件で <code>c/pca</code> が 1.24〜1.44 に悪化しており、合格は 0/8 本です。</figcaption>
+    <figcaption>条件: seed 0、6,000 step、batch 128、評価表現は raw <code>h_fn</code>（256 トークン）。破線は画素基準 <code>pca</code>（<code>-0.523 / -0.223 / 1.000</code>）です。橙の丸が <code>PA@6000</code>、緑の四角が同じ run の <code>VAE@6000</code> を示します。すべての条件で <code>c/pca</code> が 1.24〜1.44 と 1.000 を大きく上回り、合格は 0/8 でした。</figcaption>
   </figure>
   <div class="prose">
+    <p><b>図 4 から読めること</b>:</p>
     <ul>
-      <li><b>結果 1（VAE 側の歪み）</b>: <code>t8c8 lr=1e-3</code> の <code>VAE@6000</code> は <code>fut copy = -0.531</code> となり <code>pca</code>（<code>-0.523</code>）を超えましたが、<code>c/pca</code> は <code>1.241</code> にとどまりました。KL 正則化が潜在チャネルを等方化する影響で、画素への寄与が大きいチャネルと小さいチャネルの比率が 7.6 倍（二乗誤差で 58 倍）に歪んでいたことが後の分析で分かりました。</li>
-      <li><b>結果 2（PA 側のローパス化）</b>: <code>lr = 1e-3</code> の PA は <code>fut clim</code> が <code>-0.378〜-0.417</code> まで下がる一方、<code>fut copy</code> が <code>-0.373〜-0.400</code> へ大きく悪化し、<code>c/pca</code> も <code>1.377〜1.442</code> に劣化しました。時間補完（<code>T0</code>/<code>S1</code>）では前後フレームの平均化が報酬化され、速い変化や細かい構造が失われていたためです。</li>
-      <li><b>結果 3（<code>init-h@vae</code> での劣化）</b>: 未学習の PA に <code>VAE@6000</code> を通しただけの <code>init-h@vae</code> でも、<code>fut copy</code> が <code>-0.531 → -0.478</code> へ大きく悪化しました。この結果は、入力空間の歪みとエンコーダ末尾の <code>LayerNorm</code> が幾何構造を壊していたことを示しています。</li>
+      <li><b>結果 1（1 段目 VAE の歪み）</b>: <code>t8c8 lr=1e-3</code> の <code>VAE@6000</code> は <code>fut copy = -0.531</code> と <code>pca</code>（<code>-0.523</code>）を上回りましたが、内容誤差 <code>c/pca</code> は <code>1.241</code> でした。再構成は鮮明であるにもかかわらず、線型読み出しで内容誤差が悪い原因を調べたところ、KL 正則化によるチャネル間のスケール歪み（最大 7.6 倍）が見つかりました。</li>
+      <li><b>結果 2（補完課題によるローパス化）</b>: <code>lr = 1e-3</code> の PA は <code>fut clim</code> こそ <code>-0.378〜-0.417</code> まで下がりましたが、<code>fut copy</code> は <code>-0.373〜-0.400</code> へ大幅に悪化し、<code>c/pca</code> も <code>1.377〜1.442</code> まで悪化しました。時間補完（<code>T0</code>/<code>S1</code>）が前後の平均化を促し、速い動きや細部が失われていたためです。</li>
+      <li><b>結果 3（<code>init-h@vae</code> の異常な劣化）</b>: 未学習の PA に <code>VAE@6000</code> の出力を通しただけの <code>init-h@vae</code> でも、<code>fut copy</code> が <code>-0.531 → -0.478</code> へ悪化しました。エンコーダ側の構造（末尾の <code>LayerNorm</code>）自体が入力空間の幾何構造を損ねていることを示していました。</li>
     </ul>
   </div>
 </section>
 
 <section id="p2" aria-labelledby="h-p2">
-  <div class="sec-head"><div class="eyebrow">5 · P2 → P2d</div><h2 id="h-p2">4 つのボトルネックを 1 つずつ外すとどう変わるか</h2></div>
+  <div class="sec-head"><div class="eyebrow">7 · 結果②（P2 → P2d）</div><h2 id="h-p2">4 つの工夫を 1 つずつ入れたときの改善推移</h2></div>
   <div class="prose">
-    <p><b>問い</b>: P1 で見つかった 4 つの構造的ボトルネックを 1 段ずつ取り除いたとき、各変更はどの指標をどれだけ改善し、最終的に事前登録基準を通過できるでしょうか。</p>
+    <p><b>問い</b>: P1 で特定した 4 つのボトルネックを 1 段ずつ取り除いたとき、各変更はどの指標をどれだけ改善し、最終的に事前登録基準を達成できるでしょうか。</p>
   </div>
 
   <div class="tablewrap">
@@ -370,8 +462,8 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
       <thead>
         <tr>
           <th>段</th>
-          <th>前段からの主な変更点</th>
-          <th>狙ったボトルネック</th>
+          <th>前段からの変更点</th>
+          <th>対象ボトルネック</th>
           <th class="num">代表 run の PA@6000（copy / clim / c/pca）</th>
           <th class="num">VAE@6000 c/pca</th>
           <th class="num">val_rel</th>
@@ -389,7 +481,7 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
         <tr>
           <td class="mono">P2</td>
           <td>時間外挿（<code>E1</code>/<code>Es</code>）、PA lr 分離（<code>1e-4</code>）</td>
-          <td>補完によるローパス平均化</td>
+          <td>補完による平均化</td>
           <td class="num">-0.486 / -0.258 / 1.320</td>
           <td class="num">1.241</td>
           <td class="num">0.495</td>
@@ -397,7 +489,7 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
         <tr>
           <td class="mono">P2b</td>
           <td><code>--pullback</code>、<code>--causal</code>、<code>--layer-scale 0.05</code></td>
-          <td>KL による 7.6 倍の計量歪みとドリフト</td>
+          <td>KL の 7.6 倍の歪みと学習後半の劣化</td>
           <td class="num">-0.507 / -0.233 / 1.048</td>
           <td class="num"><b>1.012</b></td>
           <td class="num"><b>0.207</b></td>
@@ -405,7 +497,7 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
         <tr>
           <td class="mono">P2c</td>
           <td><code>--no-final-ln</code>、<code>LinearKoopmanPredictor</code>（<code>Ds</code>）</td>
-          <td>末尾 LN 破壊と非線型予測器の肩代わり</td>
+          <td>末尾 LN による劣化と予測器の肩代わり</td>
           <td class="num">-0.538 / -0.243 / 1.077</td>
           <td class="num">1.011</td>
           <td class="num"><b>0.151</b></td>
@@ -413,7 +505,7 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
         <tr class="hl">
           <td class="mono">P2d + state_fn</td>
           <td>Lookahead <code>Ls</code> + 直交状態表現 <code>state_fn</code></td>
-          <td>残差加算 <code>E + ΔH</code> の相殺（cos = -0.55）</td>
+          <td>残差加算 <code>E + ΔH</code> の相殺（cos = −0.55）</td>
           <td class="num"><b>-0.546 / -0.262 / 0.949</b><br><span class="small muted">Ds: -0.543 / -0.264 / 0.940</span></td>
           <td class="num">1.010</td>
           <td class="num">0.409 / 0.151</td>
@@ -423,32 +515,34 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
   </div>
 
   <figure>
-    <div class="fig-title">図 4: 段階ごとの 3 指標の改善推移（P1 → P2 → P2b → P2c → P2d <code>state_fn</code>、検証動画、左ほど良い）</div>
+    <div class="fig-title">図 5: 段階ごとの 3 指標の改善（P1 → P2 → P2b → P2c → P2d <code>state_fn</code>、検証動画、左ほど良い）</div>
     <div class="dots" id="c-p2-dots"></div>
-    <figcaption>条件: すべて <code>t8c8</code>、VAE <code>lr = 1e-3</code>、seed 0、6,000 step。上段が raw <code>h_fn</code>、下段が直交 Koopman 状態表現 <code>state_fn</code> です。破線は <code>pca</code> 基準を示します。<code>P2b</code> で <code>c/pca</code> が <code>1.32 → 1.05</code> へ改善し、<code>state_fn</code> ではさらに <code>0.940〜0.949</code> へと 1.000 を下回りました。同時に、<code>fut copy</code>・<code>fut clim</code> も <code>pca</code> を大きく上回っています。</figcaption>
+    <figcaption>条件: すべて <code>t8c8</code>、VAE <code>lr = 1e-3</code>、seed 0、6,000 step。上段が raw <code>h_fn</code>（残差加算のまま）、下段が直交状態表現 <code>state_fn</code> です。破線は画素基準 <code>pca</code> を示します。<code>P2b</code> で <code>c/pca</code> が <code>1.32 → 1.05</code> へ、<code>state_fn</code> で <code>0.940〜0.949</code> へと 1.000 を下回り、同時に <code>fut copy</code>・<code>fut clim</code> も <code>pca</code> を大きく上回りました。</figcaption>
   </figure>
 
   <div class="prose">
+    <p><b>図 5 と表から読めること</b>:</p>
     <ul>
-      <li><b>結果 1（<code>--pullback</code> の効果）</b>: P2b で引き戻し計量を導入したところ、VAE の重み自体を一切変えずに <code>VAE@6000</code> の <code>c/pca</code> が <code>1.241 → 1.012</code> へ下がり、PA の予測相対誤差 <code>val_rel</code> も <code>0.495 → 0.207</code> へ半減しました。</li>
-      <li><b>結果 2（<code>--no-final-ln</code> と線型 Koopman）</b>: P2c で末尾 <code>LayerNorm</code> を外したことで、<code>init-h@vae</code> の <code>c/pca</code> が <code>1.144 → 1.016</code>（<code>VAE@6000</code> と同等）へ改善しました。さらに、<code>LinearKoopmanPredictor</code> を導入した <code>p2c-ds8-lin-hi</code> は、raw <code>h_fn</code> のままでも <code>fut copy = -0.538</code>（<code>pca</code> を -0.015 上回る）と <code>val_rel = 0.151</code> に達しています。</li>
-      <li><b>結果 3（残差相殺の診断と <code>state_fn</code> による基準達成）</b>: raw <code>h_fn</code> で <code>c/pca</code> が 1.05〜1.08 で頭打ちになる原因を調べたところ、エンコーダの埋め込み <i>E</i> とブロック出力 Δ<i>H</i> の余弦類似度が −0.55 になっており、L2 未来予測が現在の高周波成分を相殺していることが分かりました。そこで切り替えたのが、現在トークン <i>y</i> と多ホライズン予測 ŷ を直交連結する <code>state_fn</code> です。その結果、<code>st-ds16-vis</code>（<code>-0.536 / -0.255 / 0.943</code>）が <b>事前登録の全条件（2k→6k 悪化 +0.009 ≤ 0.01）を初めて通過（PASS）</b>し、<code>st-ds8-lin-hi</code>（<code>-0.543 / -0.264 / 0.940</code>）や <code>st-ls8-pa2e-4</code>（<code>-0.546 / -0.262 / 0.949</code>）ではダイナミクスがさらに改善しました。</li>
+      <li><b>結果 1（<code>--pullback</code> の効果）</b>: P2b で引き戻し計量を導入しただけで、VAE の学習自体を変えずに <code>VAE@6000</code> の <code>c/pca</code> が <code>1.241 → 1.012</code> へ改善し、PA の予測相対誤差 <code>val_rel</code> も <code>0.495 → 0.207</code> へ半減しました。</li>
+      <li><b>結果 2（<code>--no-final-ln</code> と厳密アフィン予測器）</b>: P2c で末尾 <code>LayerNorm</code> を外したことで、<code>init-h@vae</code> の <code>c/pca</code> が <code>1.144 → 1.016</code>（<code>VAE@6000</code> とほぼ一致）へ回復しました。さらに <code>LinearKoopmanPredictor</code> を使った <code>p2c-ds8-lin-hi</code> は、raw <code>h_fn</code> のままでも <code>fut copy = -0.538</code>（<code>pca</code> を −0.015 上回る）と <code>val_rel = 0.151</code> に到達しました。</li>
+      <li><b>結果 3（直交状態表現 <code>state_fn</code> による基準達成）</b>: raw <code>h_fn</code> で <code>c/pca</code> が 1.05〜1.08 で止まる原因だった残差相殺（cos = −0.55）を直交連結 <code>state_fn</code> で解消した結果、BP 版の <code>st-ds16-vis</code>（<code>-0.536 / -0.255 / 0.943</code>）が初めて事前登録の全条件（2k→6k 悪化 +0.009 ≤ 0.01）を満たし PASS しました。さらに <code>st-ds8-lin-hi</code>（<code>-0.543 / -0.264 / 0.940</code>）と <code>st-ls8-pa2e-4</code>（<code>-0.546 / -0.262 / 0.949</code>）は動的な予測性能をさらに高めました。</li>
     </ul>
   </div>
 
   <div class="note-box">
-    <b>記述的対照 <code>init-h@vae</code> の読み取り上の注意点</b>: <code>state_fn</code> では、未学習 PA に <code>VAE@6000</code> を通した <code>init-h@vae</code> の <code>c/pca</code> が <code>0.889〜0.891</code> になります。これは未学習の予測器出力が最終時刻 <i>t</i> = 3 の情報を重複して重みづけするためであり、時間予測性能（<code>fut clim = -0.214</code>）は <code>VAE@6000</code>（<code>-0.217</code>）より悪化しています。学習済み PA が <code>init-h@vae</code> と比べて <code>fut clim</code> を <code>-0.041〜-0.050</code>、<code>fut copy</code> を <code>-0.008〜-0.018</code> 改善している点（次節および Zurich 検定で有意）が、PA の学習によって得られた実際の効果です。
+    <b>読み取り上の注意点（<code>init-h@vae</code> の <code>c/pca</code> が 0.89 になる理由）</b>
+    <p><code>state_fn</code> では、未学習 PA に <code>VAE@6000</code> の出力を通した <code>init-h@vae</code> の <code>c/pca</code> が <code>0.889〜0.891</code> と低い値になります。これは未学習の予測器出力が最終時刻 <i>t</i> = 3 の情報を重複して重みづけするためであり、時間予測性能（<code>fut clim = -0.214</code>）は <code>VAE@6000</code>（<code>-0.217</code>）よりむしろ悪化します。学習済み PA が <code>init-h@vae</code> に対して <code>fut clim</code> を <code>-0.041〜-0.050</code>、<code>fut copy</code> を <code>-0.008〜-0.018</code> 改善している点（および次節の Zurich 統計検定での有意差）が、PA の学習による実質的な効果です。</p>
   </div>
 </section>
 
 <section id="p3-val" aria-labelledby="h-p3-val">
-  <div class="sec-head"><div class="eyebrow">6 · P3（検証動画）</div><h2 id="h-p3-val">局所・非同期の PC-ALM は BP と同じ学習を再現できるか</h2></div>
+  <div class="sec-head"><div class="eyebrow">8 · 結果③（P3 検証動画）</div><h2 id="h-p3-val">PC-ALM は 6,000 step の実動画学習で BP と並ぶか</h2></div>
   <div class="prose">
-    <p><b>問い</b>: 2 段構成を 3 つの独立ノード（<code>VAENode → PAEncoderNode ⇄ PAPredictorNode</code>）に分け、ノード間の誤差逆伝播を使わない PC-ALM（<code>mujou.pc</code>）で 6,000 step 学習したとき、BP と同等の損失推移・表現品質・事前登録基準の合格を達成できるでしょうか。また、別の乱数 seed（seed 2）でも同様の結果が再現するでしょうか。</p>
+    <p><b>問い</b>: ノード間の誤差逆伝播を一切使わない PC-ALM（<code>VAENode → PAEncoderNode ⇄ PAPredictorNode</code>）で 6,000 step 学習したとき、学習曲線・表現品質・事前登録基準の合否は BP と一致するでしょうか。また別の乱数 seed（seed 2）でも同様に再現するでしょうか。</p>
   </div>
 
   <figure>
-    <div class="fig-title">図 5: 6,000 step の学習曲線（PC-ALM 実線 vs BP 破線、100 step ごと）</div>
+    <div class="fig-title">図 6: 6,000 step の学習曲線（PC-ALM 実線 vs BP 破線、100 step ごと）</div>
     <div class="seg" id="curve-seg" role="group" aria-label="学習曲線ペアの選択">
       <button type="button" data-key="ds8hi_s0" aria-pressed="true">Ds high-lr (s0) [PASS]</button>
       <button type="button" data-key="ls8_s0" aria-pressed="false">Ls s_max=8 (s0)</button>
@@ -459,17 +553,17 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
       <div class="chart" id="c-curve-elbo"></div>
       <div class="chart" id="c-curve-pa"></div>
     </div>
-    <figcaption>条件: 128 px 動画、batch 128、6,000 step、100 step ごとの平均。青の実線が PC-ALM（RTX 4090）、橙の破線が同一設定・同一シードの BP です。4 ペアすべてで、1 段目の ELBO も 2 段目の PA 予測損失も 6,000 step の全区間でほぼ重なっています。</figcaption>
+    <figcaption>条件: 128 px 動画、batch 128、6,000 step、100 step ごとの平均。青の実線が PC-ALM（RTX 4090）、橙の破線が同一設定・同一シードの BP です。4 ペアのいずれに切り替えても、1 段目の ELBO と 2 段目の PA 予測損失の両方が 6,000 step 全域でほぼ完全に重なります。</figcaption>
   </figure>
 
   <figure>
-    <div class="fig-title">図 6: P3（PC-ALM）の step 0 → 2000 → 6000 の 3 指標推移（検証動画、低いほど良い）</div>
+    <div class="fig-title">図 7: P3 全 5 本の step 0 → 2000 → 6000 の 3 指標推移（検証動画、低いほど良い）</div>
     <div class="duo">
       <div class="chart" id="c-p3-copy"></div>
       <div class="chart" id="c-p3-clim"></div>
       <div class="chart" id="c-p3-cpca"></div>
     </div>
-    <figcaption>条件: 評価表現は <code>state_fn</code>、破線は画素基準 <code>pca</code> です。特に <code>p3-pc-ds8-lin-hi-s0</code> は step 0 → 2000 → 6000 で <code>fut copy</code>（-0.505 → -0.535 → -0.543）・<code>fut clim</code>（-0.225 → -0.256 → -0.263）・<code>c/pca</code>（0.985 → 0.953 → 0.940）の 3 指標すべてが単調に改善して PASS しました。</figcaption>
+    <figcaption>条件: 評価表現は <code>state_fn</code>。破線は画素基準 <code>pca</code> です。<code>p3-pc-ds8-lin-hi-s0</code> は step 0 → 2000 → 6000 にかけて <code>fut copy</code>（-0.505 → -0.535 → -0.543）・<code>fut clim</code>（-0.225 → -0.256 → -0.263）・<code>c/pca</code>（0.985 → 0.953 → 0.940）の 3 指標すべてが単調に改善して PASS しました。</figcaption>
   </figure>
 
   <div class="tablewrap">
@@ -477,22 +571,23 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
   </div>
 
   <div class="prose">
+    <p><b>図 6・図 7・表から読めること</b>:</p>
     <ul>
-      <li><b>結果 1（PC-ALM の事前登録基準合格 2 本）</b>: <code>p3-pc-ds8-lin-hi-s0</code>（<code>-0.543 / -0.263 / 0.940</code>）と <code>p3-pc-ds16-vis-s0</code>（<code>-0.537 / -0.255 / 0.941</code>）の 2 本が、事前登録基準のすべての項目（3 指標で <code>pca</code>・<code>init-h</code>・<code>VAE@6000</code> を上回り、かつ step 2000→6000 悪化 ≤ 0.01）を満たし <b>PASS</b> しました。</li>
-      <li><b>結果 2（BP との高い一致）</b>: 同一シードの BP と比べると、<code>ls8 (s0)</code> は <code>-0.546 / -0.262 / 0.949</code> 対 <code>-0.546 / -0.262 / 0.949</code>（3 指標すべて差 0.000）、<code>ds8-lin-hi (s0)</code> は <code>-0.543 / -0.263 / 0.940</code> 対 <code>-0.543 / -0.264 / 0.940</code>（最大差 0.001）となり、6,000 step 後もほぼ一致しています。</li>
-      <li><b>結果 3（Seed 2 の再現性と計算コスト）</b>: 乱数 seed を 2 に変えた <code>p3-pc-ls8-s2</code> と <code>p3-bp-ls8-s2</code> でも同様のダイナミクス改善が再現されました（<code>-0.546 / -0.259 / 0.951</code> 対 <code>-0.542 / -0.261 / 0.949</code>）。RTX 4090（batch 128）での学習時間は、PC-ALM が約 162〜165 分（VRAM 20.2 GiB）、BP が約 99 分（RTX 5070 Ti micro-batch 64 で 152 分）でした。</li>
+      <li><b>結果 1（PC-ALM の 2 本が事前登録基準に合格）</b>: <code>p3-pc-ds8-lin-hi-s0</code>（<code>-0.543 / -0.263 / 0.940</code>）と <code>p3-pc-ds16-vis-s0</code>（<code>-0.537 / -0.255 / 0.941</code>）の 2 本が、事前登録の全条件（3 指標すべてで <code>pca</code>・<code>init-h</code>・<code>VAE@6000</code> を上回り、かつ 2k→6k の悪化が ≤ 0.01）を満たし <b>PASS</b> しました。</li>
+      <li><b>結果 2（6,000 step 後の BP との一致）</b>: 同一シードの BP と比べると、<code>ls8 (s0)</code> は <code>-0.546 / -0.262 / 0.949</code> 対 <code>-0.546 / -0.262 / 0.949</code>（3 指標とも 0.000 差）、<code>ds8-lin-hi (s0)</code> は <code>-0.543 / -0.263 / 0.940</code> 対 <code>-0.543 / -0.264 / 0.940</code>（最大 0.001 差）と極めて高い精度で一致しました。</li>
+      <li><b>結果 3（Seed 2 再現性と計算コスト）</b>: 乱数を変えた seed 2（<code>p3-pc-ls8-s2</code> と <code>p3-bp-ls8-s2</code>）でも同等のダイナミクス改善が再現されました。なお、RTX 4090（batch 128）での所要時間は PC-ALM が約 162〜165 分（VRAM 20.2 GiB）、BP が約 99 分（RTX 5070 Ti micro-batch 64 で 152 分）であり、現状の PC-ALM は BP の約 1.6 倍の計算時間を要します。</li>
     </ul>
   </div>
 </section>
 
 <section id="zurich" aria-labelledby="h-zurich">
-  <div class="sec-head"><div class="eyebrow">7 · 未知動画 Zurich</div><h2 id="h-zurich">学習に使っていない動画でも本当に予測しやすいか</h2></div>
+  <div class="sec-head"><div class="eyebrow">9 · 結果④（未知動画 Zurich）</div><h2 id="h-zurich">学習に使っていない動画でも本当に予測しやすいか</h2></div>
   <div class="prose">
-    <p><b>問い</b>: モデルの学習にも条件選択にも一切使っていない held-out 動画（Zurich）上で、履歴を読む公式評価器 <code>minGRU</code>（3 seed、L1/L2 主層）と 95% 信頼区間検定（<code>judge_fnd.pair</code>、<i>z</i> = 2）を適用したとき、PC-ALM は <code>pca</code>・<code>VAE@6000</code>・<code>init-h@vae</code> を統計的に有意に上回り、かつ BP と同等と言えるでしょうか。</p>
+    <p><b>問い</b>: 学習にもハイパーパラメータ選択にも一切使っていない別都市の動画（Zurich）上で、履歴を読む公式評価器 <code>minGRU</code>（3 seed、L1/L2 主層）と 95% 信頼区間検定（<code>judge_fnd.pair</code>、<i>z</i> = 2）を行ったとき、PC-ALM は <code>pca</code>・<code>VAE@6000</code>・<code>init-h@vae</code> を統計的に有意に上回り、かつ BP と同等でしょうか。</p>
   </div>
 
   <figure>
-    <div class="fig-title">図 7: 未知動画 Zurich のラグ別予測誤差比（公式 <code>minGRU</code> L1、3 seed 平均、低いほど良い）</div>
+    <div class="fig-title">図 8: 未知動画 Zurich のラグ別予測誤差比（公式 <code>minGRU</code> L1、3 seed 平均、低いほど良い）</div>
     <div class="seg" id="zur-dir-seg" role="group" aria-label="方向の切替">
       <button type="button" data-key="fut" aria-pressed="true">未来予測（future）</button>
       <button type="button" data-key="past" aria-pressed="false">過去予測（past）</button>
@@ -501,13 +596,13 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
       <div class="chart" id="c-zur-copy"></div>
       <div class="chart" id="c-zur-clim"></div>
     </div>
-    <figcaption>条件: held-out Zurich、<code>minGRU</code> L1（seeds 6001〜6003 平均）、ラグ Δ = 0.8〜25.6 秒（対数軸）。青の実線（PC-ALM）と橙の破線（BP）はほぼ重なった状態で推移し、すべての時間幅で灰色の <code>pca</code>・緑の <code>VAE@6000</code>・紫の <code>init-h@vae</code> を下回っています。</figcaption>
+    <figcaption>条件: 未知動画 Zurich、<code>minGRU</code> L1（seeds 6001〜6003 平均）、予測ラグ Δ = 0.8〜25.6 秒（対数軸）。青の実線（PC-ALM）と橙の破線（BP）はほぼ完全に重なりながら、0.8 秒の短期から 25.6 秒の長期まですべての時間幅で <code>pca</code>・<code>VAE@6000</code>・<code>init-h@vae</code> を下回っています。</figcaption>
   </figure>
 
   <figure>
-    <div class="fig-title">図 8: 公式 <code>judge_fnd.pair</code> による 95% 信頼区間（Zurich <code>minGRU</code> L1 future、左ほど 1 つ目が良い）</div>
+    <div class="fig-title">図 9: 公式 <code>judge_fnd.pair</code> の 95% 信頼区間（Zurich <code>minGRU</code> L1 future、0 より左が 1 つ目の優位）</div>
     <div class="dots" id="c-zur-ci"></div>
-    <figcaption>条件: <i>z</i> = 2、標準偏差は <code>σ = max(σ_rot, s_ab)</code>（直交回転の揺らぎを含む厳格な区間）。縦の破線が差 0 です。上段（vs 基準・対照）の区間はほぼすべて 0 より左にあり、<code>a_better</code>（統計的に有意に良い）と判定されました。下段（PC-ALM vs BP 直接検定）は 4 ペアすべてが 0 付近のごく狭い範囲（±0.0005〜±0.003）に収まり、両者が同等であることを示しています。</figcaption>
+    <figcaption>条件: <i>z</i> = 2、標準偏差は <code>σ = max(σ_rot, s_ab)</code>（直交回転の揺らぎを含む厳格な区間）。縦の破線が差 0 です。上段（vs 基準・対照）は区間全体が 0 より左にあり <code>a_better</code>（統計的に有意）と判定されました。下段（PC-ALM vs BP 直接検定）は 4 ペアすべてが 0 付近の狭い幅（±0.0005〜±0.003）に収まり、同等であることを示しています。</figcaption>
   </figure>
 
   <div class="tablewrap">
@@ -515,18 +610,19 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
   </div>
 
   <div class="prose">
+    <p><b>図 8・図 9・表から読めること</b>:</p>
     <ul>
-      <li><b>結果 1（全基準・対照に対する統計的有意改善）</b>: PC-ALM の <code>ds8-lin-hi (s0)</code>・<code>ls8 (s0)</code>・<code>ls8 (s2)</code> の 3 本すべてが、Zurich の公式 <code>minGRU</code> で <code>pca</code>・<code>VAE@6000</code>・<code>init-h@vae</code> の 3 者すべてに対して <code>a_better</code>（両信頼区間が 0 未満）と判定されました。同時に、内容誤差も <code>c/pca = 0.951〜0.956</code>（1.000 未満）を保っています。</li>
-      <li><b>結果 2（未来だけでなく過去も一貫して改善）</b>: 学習課題は未来方向のみですが、Zurich の過去予測（<code>past</code>）でも <code>PC-ALM ds8-lin-hi</code> は <code>-0.5289 / -0.3128</code>（<code>pca</code>: <code>-0.5137 / -0.2721</code>）と大きく改善しており、時間可逆な運動構造を捉えています。</li>
-      <li><b>結果 3（PC-ALM vs BP の直接同等性）</b>: 4 組の直接比較すべてで <code>judge_fnd.pair</code> は <code>none</code>（差なし）となりました。特に <code>ds8-lin-hi</code> では <code>copy</code> 差が <code>[-0.0000, +0.0005]</code>、<code>clim</code> 差が <code>[-0.0003, +0.0005]</code> であり、6,000 step の学習後も誤差逆伝播と区別がつかない精度で一致しました。</li>
+      <li><b>結果 1（全基準・全対照に対する統計的有意差）</b>: PC-ALM の <code>ds8-lin-hi (s0)</code>・<code>ls8 (s0)</code>・<code>ls8 (s2)</code> の 3 本すべてが Zurich の <code>minGRU</code> 評価において <code>pca</code>・<code>VAE@6000</code>・<code>init-h@vae</code> の 3 者すべてに対して <code>a_better</code>（両区間が 0 未満）と判定され、内容誤差も <code>c/pca = 0.951〜0.956</code>（1.000 未満）を保ちました。</li>
+      <li><b>結果 2（過去方向への汎化）</b>: 学習は未来方向の外挿だけで行いましたが、Zurich の過去予測（<code>past</code>）でも <code>PC-ALM ds8-lin-hi</code> は <code>-0.5289 / -0.3128</code>（<code>pca</code>: <code>-0.5137 / -0.2721</code>）と大きく改善しています。未来予測を通じて時間可逆な物理的・視覚的運動構造が学習されたと言えます。</li>
+      <li><b>結果 3（PC-ALM と BP の統計的同等性）</b>: 4 組の直接検定はすべて「同等（<code>none</code>）」でした。特に <code>ds8-lin-hi</code> では <code>copy</code> 差 <code>[-0.0000, +0.0005]</code>、<code>clim</code> 差 <code>[-0.0003, +0.0005]</code> であり、6,000 step の実動画学習後でも PC-ALM は BP と区別がつかない水準に達しています。</li>
     </ul>
   </div>
 </section>
 
 <section id="verdict" aria-labelledby="h-verdict">
-  <div class="sec-head"><div class="eyebrow">8</div><h2 id="h-verdict">仮説の判定</h2></div>
+  <div class="sec-head"><div class="eyebrow">10 · 判定と今後の課題</div><h2 id="h-verdict">仮説の判定と総合評価</h2></div>
   <div class="prose">
-    <p>P1 の判定基準（3 指標すべてで <code>pca</code>・<code>init-h</code>・<code>VAE@6000</code> を上回り、かつ step 2000→6000 の悪化 ≤ 0.01）および Zurich の統計検定規則（<code>judge_fnd.pair</code>）は、値を見る前に定めた規則です。</p>
+    <p>P1 の合否閾値（3 指標すべてで <code>pca</code>・<code>init-h</code>・<code>VAE@6000</code> を上回り、かつ step 2000→6000 の悪化が ≤ 0.01）および Zurich の検定規則（<code>judge_fnd.pair</code>）は、結果を見る前に定めた基準です。</p>
   </div>
   <div class="tablewrap">
     <table>
@@ -534,77 +630,71 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
       <tbody>
         <tr>
           <td class="mono">P1</td>
-          <td>VAE の勾配を切れば、PA と同時学習しても VAE は崩壊しない</td>
+          <td>VAE の勾配を遮断すれば、PA と同時学習しても VAE は崩壊しない</td>
           <td><span class="chip ok">支持</span></td>
-          <td class="small">全 8 本で <code>used = 8/8</code>（<code>t8c8</code>）・<code>32/32</code>（<code>t16c32</code>）、<code>lr=1e-3</code> で <code>val_mse = 0.0066〜0.0075</code>、目視でも鮮明</td>
+          <td class="small">全 8 本で <code>used = 8/8</code>・<code>32/32</code>、<code>lr=1e-3</code> で <code>val_mse = 0.0066〜0.0075</code>、目視でも鮮明</td>
         </tr>
         <tr>
           <td class="mono">P1</td>
-          <td>素の時空間補完（<code>T0</code>/<code>S1</code>）の同時学習だけで 3 指標を通過できる</td>
+          <td>基本的な時空間補完（<code>T0</code>/<code>S1</code>）の同時学習だけで 3 指標を通過できる</td>
           <td><span class="chip ng">棄却</span></td>
-          <td class="small">0/8 合格。<code>PA@6000</code> の <code>c/pca = 1.267〜1.442</code>、補完によるローパス化と VAE の計量歪みが影響</td>
+          <td class="small">0/8 合格。<code>PA@6000</code> の <code>c/pca = 1.267〜1.442</code>。補完の平均化と VAE の計量歪みが要因</td>
         </tr>
         <tr>
           <td class="mono">P2</td>
-          <td>補完から時間外挿（<code>E1</code>/<code>Es</code>）に変えると速度構造を学習できる</td>
+          <td>補完から時間外挿（<code>E1</code>/<code>Es</code>）に変えると速度構造が学習される</td>
           <td><span class="chip ok">支持</span></td>
-          <td class="small">AR(1) <code>gap</code> が <code>-0.0506</code>（P1）→ <code>-0.0945</code>（<code>p2-extrap-es</code>、<code>pca</code> の <code>-0.0863</code> 超え）へ改善</td>
+          <td class="small">AR(1) <code>gap</code> が <code>-0.0506</code>（P1）→ <code>-0.0945</code>（<code>p2-extrap-es</code>、<code>pca</code> の <code>-0.0863</code> を上回る）</td>
         </tr>
         <tr>
           <td class="mono">P2b</td>
           <td>デコーダ引き戻し計量（<code>--pullback</code>）が <code>VAE@6000</code> の <code>c/pca</code> 歪みを解消する</td>
           <td><span class="chip ok">支持</span></td>
-          <td class="small"><code>VAE@6000</code> の <code>c/pca</code> が <code>1.241 → 1.011</code> へ大きく改善、PA の <code>val_rel</code> も <code>0.495 → 0.194〜0.207</code> へ半減</td>
+          <td class="small"><code>VAE@6000</code> の <code>c/pca</code> が <code>1.241 → 1.011</code>、PA の <code>val_rel</code> が <code>0.495 → 0.194〜0.207</code> へ半減</td>
         </tr>
         <tr>
           <td class="mono">P2c〜d</td>
-          <td>末尾 LN 除去・線型 Koopman・直交状態表現 <code>state_fn</code> により事前登録基準を満たせる</td>
+          <td>末尾 LN 除去・厳密アフィン Koopman・直交状態表現 <code>state_fn</code> で基準を通過できる</td>
           <td><span class="chip ok">支持</span></td>
           <td class="small"><code>st-ds16-vis</code> が BP 初 PASS（<code>-0.536/-0.255/0.943</code>）、<code>st-ds8-lin-hi</code> が <code>-0.543/-0.264/0.940</code></td>
         </tr>
         <tr>
           <td class="mono">P3</td>
-          <td>厳密に局所・非同期な PC-ALM（<code>mujou.pc</code>）は 6,000 step で BP と同等の表現を学習できる</td>
+          <td>局所・非同期の PC-ALM（<code>mujou.pc</code>）が 6,000 step で BP と同等の表現を学べる</td>
           <td><span class="chip ok">支持</span></td>
-          <td class="small"><code>p3-pc-ds8-lin-hi-s0</code>（<code>-0.543/-0.263/0.940</code>）と <code>p3-pc-ds16-vis-s0</code> が PASS。Zurich 直接検定 4 ペアすべて同等（差 ±0.0005〜0.003）</td>
+          <td class="small"><code>p3-pc-ds8-lin-hi-s0</code>（<code>-0.543/-0.263/0.940</code>）と <code>p3-pc-ds16-vis-s0</code> が PASS。Zurich 直接検定 4 ペアすべて同等</td>
         </tr>
         <tr>
           <td class="mono">P3</td>
           <td>Lookahead <code>Ls</code> は step 2000→6000 でも <code>c/pca</code> が悪化しない</td>
           <td><span class="chip mid">一部</span></td>
-          <td class="small"><code>Ls</code> は Zurich ダイナミクス最高（<code>copy=-0.5248</code>）だが val の 2k→6k で <code>c/pca</code> が <code>0.915 → 0.949</code>（+0.034）へわずかに悪化。一方 <code>Ds (high-lr)</code> は <code>0.953 → 0.940</code> と単調改善して PASS</td>
+          <td class="small"><code>Ls</code> は Zurich ダイナミクス最良（<code>copy=-0.5248</code>）だが val の 2k→6k で <code>c/pca</code> が <code>0.915 → 0.949</code>（+0.034）と微増。一方 <code>Ds (high-lr)</code> は <code>0.953 → 0.940</code> と単調改善して PASS</td>
         </tr>
       </tbody>
     </table>
   </div>
-</section>
 
-<section id="next" aria-labelledby="h-next">
-  <div class="sec-head"><div class="eyebrow">9</div><h2 id="h-next">次に持ち込むものと残る課題</h2></div>
   <div class="prose">
-    <h3>P4（単一ストリーム・非同期継続学習）へ持ち込む確定設定</h3>
+    <h3>次段階へ引き継ぐ確定設定と、残る 4 つの課題</h3>
     <ul>
-      <li><b>モデルと目的</b>: <code>t8c8</code> tubelet VAE（<code>lr = 1e-3</code>、ELBO のみ、勾配遮断）+ <code>--pullback</code> + <code>--causal</code> + <code>--no-final-ln</code> + <code>LinearKoopmanPredictor</code>（主軸は全 3 指標単調改善の <code>Ds</code> <code>s_max=8, layer_scale=0.1, pa_lr=3e-4</code>、比較に <code>Ls</code> <code>s_max=8, layer_scale=0.05, pa_lr=2e-4</code>）+ 読み出し <code>state_fn</code>。</li>
-      <li><b>PC-ALM ノード構成</b>: <code>VAENode → PAEncoderNode ⇄ PAPredictorNode</code>（<code>exp/vision/pa_pc.py</code>）。<code>mujou</code> 本体への変更は P3 時点で不要でした。</li>
-    </ul>
-    <h3>残る課題（不都合な点も含めて記録）</h3>
-    <ul>
-      <li><b>単一ストリームでの学習（P4）</b>: P1〜P3 は i.i.d. ミニバッチ（batch 128）での検証です。同じ 2 段 PC-ALM を単一ストリーム（FIFO バッファまたは chunk）へ移したときの忘却耐性と安定性は未検証です。</li>
-      <li><b>非 deadbeat な非同期実行</b>: P3 では 1 バッチ内で <code>STEPS_PER_BATCH</code> 回ステップを進めて勾配一致を検証しました。単体テストでは非 deadbeat なランダム順序での収束も確認済みですが、実際の動画ストリームで更新を完全にパイプライン化したときの挙動を今後測定する必要があります。</li>
-      <li><b><code>init-h@vae</code> の <code>c/pca</code> 構造差</b>: <code>state_fn</code> の <code>init-h@vae</code> は最終時刻の重み偏りにより <code>c/pca = 0.89</code> と低い値になります。今後、時間重みを均等化した対照と併記し、比較の透明性を保ちます。</li>
+      <li><b>P4 へ持ち込む設定</b>: <code>--pullback</code> + <code>--causal</code> + <code>--no-final-ln</code> + <code>LinearKoopmanPredictor</code>（主軸は全 3 指標単調改善の <code>Ds</code> <code>s_max=8, layer_scale=0.1, pa_lr=3e-4</code>）+ <code>state_fn</code> + 3 ノード PC-ALM（<code>exp/vision/pa_pc.py</code>）。<code>mujou</code> 本体への変更は P3 時点で不要でした。</li>
+      <li><b>課題 ① <code>t16c32</code> の再検証</b>: 第 4 章で述べたとおり、再構成画質（<code>val_mse = 0.0066</code>）は <code>t16c32</code> の方が優れています。<code>--pullback</code> + <code>LinearKoopmanPredictor</code> + <code>state_fn</code> の新構成で <code>t16c32</code> を再評価し、画質とダイナミクスの両立を検証する価値があります。</li>
+      <li><b>課題 ② 単一ストリーム継続学習（P4）</b>: P1〜P3 は i.i.d. ミニバッチ（batch 128）での検証です。同じ 2 段 PC-ALM を 1 本の連続ストリームへ移したときの忘却耐性と安定性は次の P4 で検証します。</li>
+      <li><b>課題 ③ 非 deadbeat な完全パイプライン化</b>: P3 では 1 バッチ内で平衡への収束ステップを実行して BP との一致を確かめました（非 deadbeat ランダム順序の収束は単体テストで確認済み）。実動画ストリーム上で各ノードを完全非同期に動かしたときの速度と精度のトレードオフを測る必要があります。</li>
+      <li><b>課題 ④ <code>init-h@vae</code> の時間重みの均等化</b>: <code>state_fn</code> の <code>init-h@vae</code> で <code>c/pca</code> が低くなる重み偏りを切り分けるため、時間重みを均等化した対照指標を併記するとさらに透明性が高まります。</li>
     </ul>
   </div>
 </section>
 
 <section id="repro" aria-labelledby="h-repro">
-  <div class="sec-head"><div class="eyebrow">付録</div><h2 id="h-repro">再現</h2></div>
+  <div class="sec-head"><div class="eyebrow">付録</div><h2 id="h-repro">再現手順とデータ所在</h2></div>
   <div class="prose">
-    <p>すべての数値と詳細表は <a href="results/vae_pa/README.md">results/vae_pa/README.md</a>、事前登録計画は <a href="plans/vae-pa.md">plans/vae-pa.md</a> に記録しています。</p>
+    <p>すべての数値表は <a href="results/vae_pa/README.md">results/vae_pa/README.md</a>、事前登録計画は <a href="plans/vae-pa.md">plans/vae-pa.md</a> に記録しています。</p>
     <ul>
       <li><b>mujou submodule SHA</b>: <code>2590bc13b5e6be91edb2d99b4abff037562a4ad3</code></li>
       <li><b>128 px データ版</b>: <code>5e80d07769f5</code>（<code>v18c-tlin</code> と同一動画・同一フレーム番号）</li>
       <li><b>P3 実行スナップショット</b>: <code>e3f1d71fb216</code>（NAS 出力: <code>/nas/geson/mujou-exp/runs/vae-pa-p3</code>）</li>
-      <li><b>テスト（理論オラクル）</b>: <code>uv run pytest tests/vision/test_tok_vae.py tests/vision/test_pa.py tests/vision/test_hi128.py tests/vision/test_pa_pc.py -v</code>（65 件全通過）</li>
+      <li><b>単体テスト（理論オラクル）</b>: <code>uv run pytest tests/vision/test_tok_vae.py tests/vision/test_pa.py tests/vision/test_hi128.py tests/vision/test_pa_pc.py -v</code>（65 件全通過）</li>
     </ul>
   </div>
   <pre class="cmd"># P3 主モデル（PC-ALM Ds high-lr、PASS）の学習
@@ -745,7 +835,6 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
       }
     }
 
-    // Crosshair tooltip
     const cross = el('line', {x1: 0, x2: 0, y1: m.t, y2: m.t + ih, stroke: 'var(--ink-3)', 'stroke-dasharray': '3 3', visibility: 'hidden'}, svg);
     const hit = el('rect', {x: m.l, y: m.t, width: iw, height: ih, fill: 'transparent'}, svg);
     const refXs = opts.series[0]?.xs || [];
@@ -772,7 +861,73 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
     hit.addEventListener('pointerleave', () => { cross.setAttribute('visibility', 'hidden'); hideTip(); });
   }
 
-  // ---- Fig 1: Architecture diagram (inline SVG) ----
+  // ---- Fig 1: Koopman & orthogonal state_fn diagram ----
+  {
+    const svg = document.getElementById('d-koopman');
+    const defs = el('defs', {}, svg);
+    const mk = (id, color) => {
+      const m = el('marker', {id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto'}, defs);
+      el('path', {d: 'M0,0 L10,5 L0,10 z', fill: color}, m);
+    };
+    mk('ka-bad', 'var(--bad)');
+    mk('ka-ok', 'var(--s1)');
+    mk('ka-vae', 'var(--s3)');
+
+    // Left panel: Residual cancellation
+    el('rect', {x: 8, y: 10, width: 356, height: 210, rx: 8, fill: 'var(--bg)', stroke: 'var(--rule)'}, svg);
+    const lt = el('text', {x: 24, y: 34, 'font-weight': 700, 'font-size': 13}, svg);
+    lt.textContent = '従来（raw h_fn）: 同じ空間への加算で相殺';
+    el('rect', {x: 26, y: 54, width: 112, height: 48, rx: 6, fill: 'var(--n-vae)', stroke: 'var(--s3)'}, svg);
+    let t = el('text', {x: 82, y: 76, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 12}, svg); t.textContent = '現在の情報 E';
+    t = el('text', {x: 82, y: 93, 'text-anchor': 'middle', 'font-size': 10.5, class: 'sub'}, svg); t.textContent = '細かい輪郭・色';
+    el('rect', {x: 26, y: 122, width: 112, height: 48, rx: 6, fill: 'var(--n-pred)', stroke: 'var(--bad)'}, svg);
+    t = el('text', {x: 82, y: 144, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 12}, svg); t.textContent = '予測向け ΔH';
+    t = el('text', {x: 82, y: 161, 'text-anchor': 'middle', 'font-size': 10.5, fill: 'var(--bad)'}, svg); t.textContent = 'cos(E, ΔH) = −0.55';
+    el('circle', {cx: 184, cy: 112, r: 16, fill: 'var(--panel)', stroke: 'var(--bad)', 'stroke-width': 1.5}, svg);
+    t = el('text', {x: 184, y: 117, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 15}, svg); t.textContent = '+';
+    el('line', {x1: 138, x2: 168, y1: 78, y2: 104, stroke: 'var(--s3)', 'stroke-width': 1.5, 'marker-end': 'url(#ka-vae)'}, svg);
+    el('line', {x1: 138, x2: 168, y1: 146, y2: 120, stroke: 'var(--bad)', 'stroke-width': 1.5, 'marker-end': 'url(#ka-bad)'}, svg);
+    el('line', {x1: 200, x2: 226, y1: 112, y2: 112, stroke: 'var(--bad)', 'stroke-width': 1.5, 'marker-end': 'url(#ka-bad)'}, svg);
+    el('rect', {x: 229, y: 74, width: 120, height: 76, rx: 6, fill: 'var(--panel)', stroke: 'var(--bad)', 'stroke-dasharray': '4 3'}, svg);
+    t = el('text', {x: 289, y: 98, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 12}, svg); t.textContent = 'H = E + ΔH';
+    t = el('text', {x: 289, y: 118, 'text-anchor': 'middle', 'font-size': 10.5, class: 'sub'}, svg); t.textContent = '細部が打ち消される';
+    t = el('text', {x: 289, y: 136, 'text-anchor': 'middle', 'font-size': 10.5, fill: 'var(--bad)'}, svg); t.textContent = 'c/pca = 1.06〜1.08';
+    t = el('text', {x: 186, y: 204, 'text-anchor': 'middle', 'font-size': 10.5, class: 'sub'}, svg); t.textContent = '内容保持と未来予測の最適化が互いに干渉';
+
+    // Right panel: LinearKoopman + orthogonal state_fn
+    el('rect', {x: 382, y: 10, width: 430, height: 210, rx: 8, fill: 'var(--bg)', stroke: 'var(--s1)', 'stroke-width': 1.3}, svg);
+    const rt = el('text', {x: 398, y: 34, 'font-weight': 700, 'font-size': 13, fill: 'var(--s1)'}, svg);
+    rt.textContent = '提案（LinearKoopman + state_fn）: 一次式予測と直交連結';
+    el('rect', {x: 398, y: 54, width: 108, height: 46, rx: 6, fill: 'var(--n-vae)', stroke: 'var(--s3)'}, svg);
+    t = el('text', {x: 452, y: 74, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 12}, svg); t.textContent = '現在 y(x)';
+    t = el('text', {x: 452, y: 91, 'text-anchor': 'middle', 'font-size': 10.5, class: 'sub'}, svg); t.textContent = 'そのまま保存';
+    el('rect', {x: 398, y: 120, width: 108, height: 52, rx: 6, fill: 'var(--n-enc)', stroke: 'var(--s1)'}, svg);
+    t = el('text', {x: 452, y: 141, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 12}, svg); t.textContent = '状態 h_t';
+    t = el('text', {x: 452, y: 158, 'text-anchor': 'middle', 'font-size': 10, class: 'm'}, svg); t.textContent = 'W(Δ)h_t + b(Δ)';
+    el('line', {x1: 506, x2: 552, y1: 77, y2: 77, stroke: 'var(--s3)', 'stroke-width': 1.7, 'marker-end': 'url(#ka-vae)'}, svg);
+    el('line', {x1: 506, x2: 552, y1: 146, y2: 146, stroke: 'var(--s1)', 'stroke-width': 1.7, 'marker-end': 'url(#ka-ok)'}, svg);
+    t = el('text', {x: 529, y: 138, 'text-anchor': 'middle', 'font-size': 9.5, fill: 'var(--s1)'}, svg); t.textContent = '一次式のみ';
+
+    // Concatenated state_fn bar
+    el('rect', {x: 556, y: 54, width: 242, height: 122, rx: 6, fill: 'var(--panel)', stroke: 'var(--s1)', 'stroke-width': 1.5}, svg);
+    t = el('text', {x: 677, y: 74, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 12}, svg); t.textContent = '直交連結 Φ(x)（14,336 次元）';
+    const segs = [
+      [568, 86, 54, 'y(今)', 'var(--n-vae)', 'var(--s3)'],
+      [624, 86, 54, 'ŷ(+0.2s)', 'var(--n-enc)', 'var(--s1)'],
+      [680, 86, 54, 'ŷ(+0.8s)', 'var(--n-enc)', 'var(--s1)'],
+      [736, 86, 54, 'ŷ(+3.2s)', 'var(--n-enc)', 'var(--s1)'],
+    ];
+    for (const [sx, sy, sw, sl, sf, ss] of segs) {
+      el('rect', {x: sx, y: sy, width: sw, height: 40, rx: 4, fill: sf, stroke: ss}, svg);
+      const st = el('text', {x: sx + sw / 2, y: sy + 24, 'text-anchor': 'middle', 'font-size': 10, class: 'm'}, svg);
+      st.textContent = sl;
+    }
+    t = el('text', {x: 677, y: 148, 'text-anchor': 'middle', 'font-size': 10.5, fill: 'var(--good)', 'font-weight': 700}, svg); t.textContent = 'c/pca = 0.940（1.000 未満）';
+    t = el('text', {x: 677, y: 166, 'text-anchor': 'middle', 'font-size': 10.5, class: 'sub'}, svg); t.textContent = 'fut copy = −0.543 / clim = −0.263';
+    t = el('text', {x: 597, y: 204, 'text-anchor': 'middle', 'font-size': 10.5, class: 'sub'}, svg); t.textContent = '別々の軸に並べるため、内容保持と未来予測が互いに干渉しない';
+  }
+
+  // ---- Fig 2: Architecture diagram (inline SVG) ----
   {
     const svg = document.getElementById('d-arch');
     const defs = el('defs', {}, svg);
@@ -797,47 +952,41 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
         v.textContent = sub2;
       }
     };
-    // Input -> VAENode -> PAEncoderNode <-> PAPredictorNode
     box(10, 34, 112, 78, 'var(--n-in)', 'var(--ink-3)', '入力 stack', '128×128 × 8 枚', '0.8 秒（10 fps）');
     box(154, 24, 178, 98, 'var(--n-vae)', 'var(--s3)', 'VAENode（1 段目）', 'tubelet 独立圧縮（1/48）', 'ELBO のみ・局所更新');
     box(396, 24, 178, 98, 'var(--n-enc)', 'var(--s1)', 'PAEncoderNode', '因果 ViT・LayerScale', '末尾 LN なし');
     box(634, 24, 176, 98, 'var(--n-pred)', 'var(--s2)', 'PAPredictorNode', 'LinearKoopmanPredictor', '未来トークン予測 (L2)');
 
-    // Arrows
     el('line', {x1: 122, x2: 151, y1: 73, y2: 73, stroke: 'var(--ink-3)', 'stroke-width': 1.6, 'marker-end': 'url(#arr-g)'}, svg);
-    // VAENode -> PAEncoderNode (unidirectional, detached)
     el('line', {x1: 332, x2: 393, y1: 64, y2: 64, stroke: 'var(--s3)', 'stroke-width': 1.8, 'marker-end': 'url(#arr-g)'}, svg);
     const l1 = el('text', {x: 363, y: 54, 'text-anchor': 'middle', 'font-size': 10.5, class: 'm'}, svg); l1.textContent = 'detach(μ)';
     const l2 = el('text', {x: 363, y: 80, 'text-anchor': 'middle', 'font-size': 10, class: 'sub'}, svg); l2.textContent = 'pullback 計量';
     const l3 = el('text', {x: 363, y: 96, 'text-anchor': 'middle', 'font-size': 10, fill: 'var(--bad)'}, svg); l3.textContent = 'credit なし';
 
-    // PAEncoderNode <-> PAPredictorNode (PC-ALM bidirectional)
     el('line', {x1: 574, x2: 631, y1: 60, y2: 60, stroke: 'var(--s1)', 'stroke-width': 2, 'marker-end': 'url(#arr-pc)'}, svg);
     el('line', {x1: 634, x2: 577, y1: 84, y2: 84, stroke: 'var(--s1)', 'stroke-width': 2, 'stroke-dasharray': '5 3', 'marker-end': 'url(#arr-pc)'}, svg);
     const l4 = el('text', {x: 604, y: 50, 'text-anchor': 'middle', 'font-size': 10.5, class: 'm'}, svg); l4.textContent = 'r（活動）';
     const l5 = el('text', {x: 604, y: 102, 'text-anchor': 'middle', 'font-size': 10.5, fill: 'var(--s1)'}, svg); l5.textContent = 'PC-ALM credit';
 
-    // Target arrow from VAENode to PAPredictorNode (top bypass)
     el('path', {d: 'M243,24 L243,10 L722,10 L722,22', fill: 'none', stroke: 'var(--ink-3)', 'stroke-width': 1.2, 'stroke-dasharray': '4 3', 'marker-end': 'url(#arr-g)'}, svg);
     const lt = el('text', {x: 482, y: 8, 'text-anchor': 'middle', 'font-size': 10, class: 'm'}, svg); lt.textContent = '未来ターゲット y（勾配遮断済み）';
 
-    // Readout (state_fn) at bottom
     el('line', {x1: 243, x2: 243, y1: 122, y2: 186, stroke: 'var(--s4)', 'stroke-width': 1.3, 'stroke-dasharray': '4 3'}, svg);
     el('line', {x1: 243, x2: 315, y1: 186, y2: 186, stroke: 'var(--s4)', 'stroke-width': 1.3, 'stroke-dasharray': '4 3', 'marker-end': 'url(#arr-out)'}, svg);
     el('line', {x1: 722, x2: 722, y1: 122, y2: 186, stroke: 'var(--s4)', 'stroke-width': 1.3, 'stroke-dasharray': '4 3'}, svg);
     el('line', {x1: 722, x2: 655, y1: 186, y2: 186, stroke: 'var(--s4)', 'stroke-width': 1.3, 'stroke-dasharray': '4 3', 'marker-end': 'url(#arr-out)'}, svg);
     box(318, 152, 334, 72, 'var(--n-out)', 'var(--s4)', '評価用 Koopman 状態表現 state_fn（14,336 次元）', 'Φ(x) = [ y(x),  ŷ(+0.2s),  ŷ(+0.8s),  ŷ(+3.2s) ]', '評価時のみ：線型 (lin)・minGRU・内容 (c/pca) で測定');
     const fn = el('text', {x: 410, y: 256, 'text-anchor': 'middle', 'font-size': 11.5, class: 'sub'}, svg);
-    fn.textContent = '各ノードはローカルな計算だけで更新し、ノードをまたぐ .backward() とグローバル同期は使いません';
+    fn.textContent = '各ノードは局所的な計算だけで更新し、ノードをまたぐ .backward() とグローバル同期は使いません';
   }
 
-  // ---- Fig 2: Recon viewer ----
+  // ---- Fig 3: Recon viewer ----
   {
     const CAPS = {
-      p1_t8c8_1e4: 'P1 <code>t8c8-S1-lr1e-4</code>（step 6000、<code>val_mse = 0.0096</code>、<code>used = 8/8</code>）。全体の色合いは保たれていますが、歩行者や背番号の輪郭はぼやけています。',
-      p1_t8c8_1e3: 'P1 <code>t8c8-S1-lr1e-3</code>（step 6000、<code>val_mse = 0.0075</code>、<code>used = 8/8</code>）。青い縞オーニングや背番号「23」、斜めの影まで鮮明に再構成されます。',
-      p1_t16c32_1e3: 'P1 <code>t16c32-S1-lr1e-3</code>（step 6000、<code>val_mse = 0.0066</code>、<code>used = 32/32</code>）。細かい文字やテクスチャも保たれますが、圧縮率は <code>t8c8</code> と同じ 1/48 です。',
-      bp_ls8_s0: 'P2d BP <code>p2d-ls8-pa2e-4</code>（step 6000、<code>val_mse = 0.0075</code>、<code>used = 8/8</code>）。PA の設定を変えても、VAE は独立して安定して学習します。',
+      p1_t8c8_1e4: 'P1 <code>t8c8-S1-lr1e-4</code>（step 6000、<code>val_mse = 0.0096</code>、<code>used = 8/8</code>）。全体の色合いは再現されていますが、歩行者や背番号の輪郭はぼやけます。',
+      p1_t8c8_1e3: 'P1 <code>t8c8-S1-lr1e-3</code>（step 6000、<code>val_mse = 0.0075</code>、<code>used = 8/8</code>）。青い縞オーニングや背番号「23」、斜めの影まで再構成されます。ただし <code>t16c32</code> と比べると 8×8 ブロックの境界がわずかに目立ちます。',
+      p1_t16c32_1e3: 'P1 <code>t16c32-S1-lr1e-3</code>（step 6000、<code>val_mse = 0.0066</code>、<code>used = 32/32</code>）。文字や街路の細部まで <code>t8c8</code> より鮮明で、再構成 MSE は最も良好です。',
+      bp_ls8_s0: 'P2d BP <code>p2d-ls8-pa2e-4</code>（step 6000、<code>val_mse = 0.0075</code>、<code>used = 8/8</code>）。PA の設定を変えても 1 段目 VAE は独立して安定に学習します。',
       pc_ls8_s0: 'P3 PC-ALM <code>p3-pc-ls8-s0</code>（step 6000、<code>val_mse = 0.0075</code>、<code>used = 8/8</code>）。ノード分割と PC-ALM を導入しても、BP 版と視覚的な差はありません。',
       pc_ds8hi_s0: 'P3 PC-ALM <code>p3-pc-ds8-lin-hi-s0</code>（step 6000、<code>val_mse = 0.0075</code>、<code>used = 8/8</code>、事前登録 PASS）。4 シーンとも鮮明で時間的一貫性も保たれています。',
     };
@@ -899,7 +1048,7 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
     }
   }
 
-  // ---- Fig 3: P1 all 8 runs ----
+  // ---- Fig 4: P1 all 8 runs ----
   {
     const pca = D.ref.pca;
     const rows = D.stages.p1.runs.map(r => {
@@ -913,15 +1062,14 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
         ],
       };
     });
-    const host = document.getElementById('c-p1-dots');
-    renderDots3(host, [['P1 全 8 本（○ PA@6000、■ VAE@6000、破線 pca）', rows]], [
+    renderDots3(document.getElementById('c-p1-dots'), [['P1 全 8 本（○ PA@6000、■ VAE@6000、破線 pca）', rows]], [
       {title: 'fut copy（左が良い）', min: -0.56, max: -0.35, ticks: [-0.55, -0.50, -0.45, -0.40, -0.35], ref: pca.fut_copy},
       {title: 'fut clim（左が良い）', min: -0.44, max: -0.17, ticks: [-0.40, -0.30, -0.22, -0.18], ref: pca.fut_clim},
       {title: 'c/pca（1.00 未満が良い）', min: 0.95, max: 1.48, ticks: [1.0, 1.15, 1.30, 1.45], ref: 1.0},
     ]);
   }
 
-  // ---- Fig 4: P1 -> P2 -> P2b -> P2c -> P2d -> state_fn ----
+  // ---- Fig 5: P1 -> P2 -> P2b -> P2c -> P2d -> state_fn ----
   {
     const pca = D.ref.pca;
     const findRun = (st, nm) => D.stages[st].runs.find(r => r.name === nm);
@@ -951,8 +1099,8 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
       ],
     }));
     renderDots3(document.getElementById('c-p2-dots'), [
-      ['raw h_fn（残差加算のまま：c/pca が 1.05〜1.38 で頭打ち）', mk(rawRows)],
-      ['Koopman 状態表現 state_fn（直交連結により 3 指標すべてで pca 突破）', mk(stRows)],
+      ['raw h_fn（残差加算のまま: c/pca が 1.05〜1.38 で改善停止）', mk(rawRows)],
+      ['Koopman 状態表現 state_fn（直交連結により 3 指標すべてで pca を上回る）', mk(stRows)],
     ], [
       {title: 'fut copy（左が良い）', min: -0.555, max: -0.38, ticks: [-0.55, -0.50, -0.45, -0.40], ref: pca.fut_copy},
       {title: 'fut clim（左が良い）', min: -0.39, max: -0.20, ticks: [-0.38, -0.32, -0.26, -0.22], ref: pca.fut_clim},
@@ -960,7 +1108,7 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
     ]);
   }
 
-  // ---- Fig 5: P3 vs BP 6,000-step learning curves ----
+  // ---- Fig 6: P3 vs BP 6,000-step learning curves ----
   {
     const PAIRS = {
       ds8hi_s0: ['pc_ds8hi_s0', 'bp_ds8hi_s0', 'Ds high-lr (s0)'],
@@ -977,8 +1125,8 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
       ];
       lineChart(document.getElementById('c-curve-elbo'), {
         series: [
-          {label: `PC-ALM ELBO`, color: 'var(--s1)', xs: pc.step, ys: pc.elbo, width: 2.5},
-          {label: `BP ELBO`, color: 'var(--s2)', dash: '6 4', xs: bp.step, ys: bp.elbo, width: 2.2},
+          {label: 'PC-ALM ELBO', color: 'var(--s1)', xs: pc.step, ys: pc.elbo, width: 2.5},
+          {label: 'BP ELBO', color: 'var(--s2)', dash: '6 4', xs: bp.step, ys: bp.elbo, width: 2.2},
         ],
         xmin: 0, xmax: 6000, ymin: -1.1, ymax: 1.0,
         xticks: [0, 1000, 2000, 3000, 4000, 5000, 6000], yticks: [-1.0, -0.5, 0, 0.5, 1.0],
@@ -988,8 +1136,8 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
       const ymax = maxPa > 1.3 ? 1.6 : 1.2;
       lineChart(document.getElementById('c-curve-pa'), {
         series: [
-          {label: `PC-ALM PA loss`, color: 'var(--s1)', xs: pc.step, ys: pc.pa, width: 2.5},
-          {label: `BP PA loss`, color: 'var(--s2)', dash: '6 4', xs: bp.step, ys: bp.pa, width: 2.2},
+          {label: 'PC-ALM PA loss', color: 'var(--s1)', xs: pc.step, ys: pc.pa, width: 2.5},
+          {label: 'BP PA loss', color: 'var(--s2)', dash: '6 4', xs: bp.step, ys: bp.pa, width: 2.2},
         ],
         xmin: 0, xmax: 6000, ymin: 0.2, ymax,
         xticks: [0, 1000, 2000, 3000, 4000, 5000, 6000], yticks: ymax > 1.3 ? [0.2, 0.6, 1.0, 1.4] : [0.2, 0.5, 0.8, 1.1],
@@ -1000,7 +1148,7 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
     draw('ds8hi_s0');
   }
 
-  // ---- Fig 6: P3 step 0 -> 6000 3-metric trajectories + Table ----
+  // ---- Fig 7: P3 step 0 -> 6000 3-metric trajectories + Table ----
   {
     const runs = D.stages.p3.runs;
     const steps = [0, 1000, 2000, 4000, 6000];
@@ -1042,7 +1190,7 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
       }).join('') + '</tbody>';
   }
 
-  // ---- Fig 7 & Fig 8 & Zurich Table ----
+  // ---- Fig 8 & Fig 9 & Zurich Table ----
   {
     const Z = D.zurich;
     const byK = Object.fromEntries(Z.rows.map(r => [r.key, r]));
@@ -1072,7 +1220,6 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
     segment(document.getElementById('zur-dir-seg'), drawZur);
     drawZur('fut');
 
-    // Fig 8: Forest plot of 95% CIs
     const host = document.getElementById('c-zur-ci');
     const axes = [
       {title: 'copy 差 95% CI（0 より左が有意）', min: -0.024, max: 0.008, ticks: [-0.02, -0.01, 0, 0.005]},
@@ -1130,7 +1277,6 @@ uv run python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs
       host.appendChild(row);
     }
 
-    // Complete Zurich summary table
     const t = document.getElementById('t-zurich');
     t.innerHTML = `<thead><tr><th>モデル</th><th class="num">lin fut (copy / clim)</th><th class="num">minGRU fut (copy / clim)</th><th class="num">minGRU past (copy / clim)</th><th class="num">Zurich c/pca</th></tr></thead><tbody>` +
       Z.rows.map(r => `<tr class="${r.kind === 'pc' ? 'hl' : ''}"><td>${r.kind === 'pc' ? '<b>' + r.label + '</b>' : r.label}</td><td class="num">${r.lin_copy == null ? '—' : `${fmt(r.lin_copy, 4)} / ${fmt(r.lin_clim, 4)}`}</td><td class="num">${fmt(r.gru_fut_copy, 4)} / ${fmt(r.gru_fut_clim, 4)}</td><td class="num">${fmt(r.gru_past_copy, 4)} / ${fmt(r.gru_past_clim, 4)}</td><td class="num">${fmt(r.c_pca, 3)}</td></tr>`).join('') + '</tbody>';
