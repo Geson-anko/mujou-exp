@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from exp.vision.results.vae_pa import judge_v2, worker
+from exp.vision.results.vae_pa import eval_v2_pillars, judge_v2, worker
 
 LAGS = [1, 2, 4, 8, 16, 32]
 
@@ -601,3 +601,392 @@ class TestJudgeV2:
         assert saved["runs"][0]["passed_screen"] is True
         assert saved["runs"][0]["passed_3pillar"] is False
         assert saved["runs"][0]["pillar_reasons"] == ["incomplete"]
+
+
+def _make_run_ckpts(root: Path, name: str, steps: int = 6000, batch: int = 128) -> None:
+    ckpt_dir = root / "runs" / name / "ckpt"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / worker._ckpt_name(0, batch)).write_bytes(b"ck0")
+    (ckpt_dir / worker._ckpt_name(steps, batch)).write_bytes(b"ckf")
+
+
+class TestEvalV2Pillars:
+    def test_build_tasks_filters_ready_runs_and_expands_all_pillars(self, tmp_path):
+        root = tmp_path / "exp"
+        specs = [
+            {
+                "name": "run-done",
+                "shape": "t8c8",
+                "arm": "Gs",
+                "lr": "1e-3",
+                "steps": 6000,
+                "batch": 128,
+                "seed": 0,
+                "extra_args": ["--norm", "peri"],
+                "program": "exp.vision.pa",
+                "eval_fn": "exp.vision.pa:h_fn",
+            },
+            {
+                "name": "run-ckpt",
+                "shape": "t8c8",
+                "arm": "Gs",
+                "lr": "1e-3",
+                "steps": 6000,
+                "batch": 128,
+                "seed": 0,
+                "extra_args": ["--norm", "hybrid"],
+                "program": "exp.vision.pa",
+                "eval_fn": "exp.vision.pa:h_fn",
+            },
+            {
+                "name": "run-pending",
+                "shape": "t8c8",
+                "arm": "Gs",
+                "lr": "1e-3",
+                "steps": 6000,
+                "batch": 128,
+                "seed": 0,
+                "extra_args": ["--norm", "pre"],
+                "program": "exp.vision.pa",
+                "eval_fn": "exp.vision.pa:h_fn",
+            },
+        ]
+        _write_json(root / "spec.json", specs)
+        _make_run_ckpts(root, "run-done")
+        _write_json(root / "state" / "train-done" / "run-done.json", {"rc": 0})
+        _make_run_ckpts(root, "run-ckpt")
+        # run-pending only has step 0 checkpoint (neither train-done nor 76800.0.pt).
+        pending_ckpt = root / "runs" / "run-pending" / "ckpt" / "00000.0.pt"
+        pending_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        pending_ckpt.write_bytes(b"ck0")
+
+        tasks = eval_v2_pillars.build_tasks(root, layers=(2, 3), seed=0)
+        assert all("run-pending" not in t.code for t in tasks)
+
+        gru_tasks = [t for t in tasks if t.kind == "gru"]
+        now_tasks = [t for t in tasks if t.kind == "now"]
+        # 2 ready runs * 4 codes * 2 layers * 2 dirs = 32 gru tasks; 2 * 4 = 8 now tasks.
+        assert len(gru_tasks) == 32
+        assert len(now_tasks) == 8
+
+        by_now_code = {t.code: t for t in now_tasks}
+        ck0_done = str(root / "runs" / "run-done" / "ckpt" / "00000.0.pt")
+        ckf_done = str(root / "runs" / "run-done" / "ckpt" / "76800.0.pt")
+        assert by_now_code["pa-run-done-6000"].fn == "exp.vision.pa:h_halves"
+        assert by_now_code["pa-run-done-6000"].ckpt_arg == ckf_done
+        assert by_now_code["pa-run-done-0"].fn == "exp.vision.pa:h_halves"
+        assert by_now_code["pa-run-done-0"].ckpt_arg == ck0_done
+        assert by_now_code["vae-run-done-6000"].fn == "exp.vision.pa:vae_halves"
+        assert by_now_code["vae-run-done-6000"].ckpt_arg == ckf_done
+        assert by_now_code["inith-at-vae-run-done"].fn == "exp.vision.pa:h_halves"
+        assert by_now_code["inith-at-vae-run-done"].ckpt_arg == f"{ck0_done},{ckf_done}"
+
+    def test_step0_dedup_and_skip_behavior(self, tmp_path):
+        root = tmp_path / "exp"
+        specs = [
+            {
+                "name": "run-a",
+                "shape": "t8c8",
+                "arm": "Gs",
+                "lr": "1e-3",
+                "extra_args": ["--norm", "peri", "--pa-lr", "3e-4"],
+            },
+            {
+                "name": "run-b",
+                "shape": "t8c8",
+                "arm": "Gs",
+                "lr": "1e-3",
+                "extra_args": ["--norm", "peri", "--pa-lr", "1e-4"],
+            },
+        ]
+        _write_json(root / "spec.json", specs)
+        _make_run_ckpts(root, "run-a")
+        _make_run_ckpts(root, "run-b")
+
+        tasks = eval_v2_pillars.build_tasks(root, layers=(2,), seed=0)
+        gru_step0 = [t for t in tasks if t.kind == "gru" and t.code.endswith("-0")]
+        now_step0 = [t for t in tasks if t.kind == "now" and t.code.endswith("-0")]
+        # Deduped: 1 future + 1 past for L2, and 1 now task.
+        assert len(gru_step0) == 2
+        assert len(now_step0) == 1
+        assert gru_step0[0].mirrors == ("pa-run-a-0", "pa-run-b-0")
+        assert now_step0[0].mirrors == ("pa-run-a-0", "pa-run-b-0")
+
+        # Partial existence (only run-a) does NOT skip the deduped task.
+        eval_dir = root / "eval"
+        _write_json(
+            eval_v2_pillars.gru_output_path(eval_dir, "pa-run-a-0", 2, "future", 0),
+            [],
+        )
+        _write_json(eval_v2_pillars.now_output_path(eval_dir, "pa-run-a-0"), [])
+        tasks_partial = eval_v2_pillars.build_tasks(root, layers=(2,), seed=0)
+        assert any(
+            t.kind == "gru" and t.code == "pa-run-a-0" and t.direction == "future"
+            for t in tasks_partial
+        )
+        assert any(t.kind == "now" and t.code == "pa-run-a-0" for t in tasks_partial)
+
+        # Once both mirrors exist (and another non-step0 code exists), they are skipped.
+        _write_json(
+            eval_v2_pillars.gru_output_path(eval_dir, "pa-run-b-0", 2, "future", 0),
+            [],
+        )
+        _write_json(eval_v2_pillars.now_output_path(eval_dir, "pa-run-b-0"), [])
+        _write_json(
+            eval_v2_pillars.gru_output_path(eval_dir, "pa-run-a-6000", 2, "past", 0),
+            [],
+        )
+        _write_json(eval_v2_pillars.now_output_path(eval_dir, "vae-run-a-6000"), [])
+
+        tasks_after = eval_v2_pillars.build_tasks(root, layers=(2,), seed=0)
+        ids_after = {t.task_id for t in tasks_after}
+        assert "gru__pa-run-a-0__L2-future-s0" not in ids_after
+        assert "now__pa-run-a-0" not in ids_after
+        assert "gru__pa-run-a-6000__L2-past-s0" not in ids_after
+        assert "now__vae-run-a-6000" not in ids_after
+        assert "gru__pa-run-a-0__L2-past-s0" in ids_after
+
+    def test_cli_command_builders_and_clean_env(self, tmp_path):
+        eval_dir = tmp_path / "eval"
+        gru_task = eval_v2_pillars.PillarTask(
+            task_id="gru__pa-r1-6000__L2-future-s0",
+            kind="gru",
+            code="pa-r1-6000",
+            fn="exp.vision.pa:h_fn",
+            ckpt_arg="/tmp/ckf.pt",
+            layers=2,
+            direction="future",
+            seed=0,
+        )
+        enc_cmd = eval_v2_pillars.build_encode_cmd(
+            gru_task,
+            eval_dir,
+            conf="/c",
+            sets="/s",
+            data_version="5e80d07769f5",
+            python_exe="python",
+        )
+        assert enc_cmd == [
+            "python",
+            "-m",
+            "exp.vision.fnd_dyn",
+            "encode",
+            "--config",
+            "/c",
+            "--sets",
+            "/s",
+            "--out",
+            str(eval_dir),
+            "--device",
+            "cuda",
+            "--places",
+            "pa-r1-6000",
+            "exp.vision.pa:h_fn",
+            "/tmp/ckf.pt",
+            "--pca",
+            "--hires-data",
+            "5e80d07769f5",
+        ]
+
+        gru_cmd = eval_v2_pillars.build_gru_cmd(gru_task, eval_dir, python_exe="python")
+        assert gru_cmd == [
+            "python",
+            "-m",
+            "exp.vision.fnd_dyn",
+            "gru",
+            "--out",
+            str(eval_dir),
+            "--code",
+            "pa-r1-6000",
+            "--layers",
+            "2",
+            "--dir",
+            "future",
+            "--seed",
+            "0",
+            "--device",
+            "cuda",
+        ]
+
+        now_task = eval_v2_pillars.PillarTask(
+            task_id="now__inith-at-vae-r1",
+            kind="now",
+            code="inith-at-vae-r1",
+            fn="exp.vision.pa:h_halves",
+            ckpt_arg="/tmp/ck0.pt,/tmp/ckf.pt",
+        )
+        now_cmd = eval_v2_pillars.build_now_cmd(
+            now_task,
+            eval_dir,
+            conf="/c",
+            sets="/s",
+            data_version="5e80d07769f5",
+            python_exe="python",
+        )
+        assert now_cmd == [
+            "python",
+            "-m",
+            "exp.vision.fnd_guard",
+            "now",
+            "--config",
+            "/c",
+            "--sets",
+            "/s",
+            "--out",
+            str(eval_dir),
+            "--device",
+            "cuda",
+            "--places",
+            "inith-at-vae-r1",
+            "exp.vision.pa:h_halves",
+            "/tmp/ck0.pt,/tmp/ckf.pt",
+            "--pca",
+            "--hires-data",
+            "5e80d07769f5",
+        ]
+        assert (
+            eval_v2_pillars.now_output_path(eval_dir, now_task.code)
+            == eval_dir / "now" / "inith-at-vae-r1.json"
+        )
+
+        env = worker._clean_env("0", "pil-test", "/data/test")
+        assert env["CUDA_VISIBLE_DEVICES"] == "0"
+        assert env["MUJOU_EXP_DATA"] == "/data/test"
+        assert env["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+        assert env["OMP_NUM_THREADS"] == "1"
+        assert env["MKL_NUM_THREADS"] == "1"
+        assert env["OPENBLAS_NUM_THREADS"] == "1"
+
+    def test_worker_encodes_missing_codes_mirrors_step0_and_exits(
+        self, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "exp"
+        specs = [
+            {
+                "name": "run-a",
+                "shape": "t8c8",
+                "arm": "Gs",
+                "lr": "1e-3",
+                "extra_args": ["--norm", "peri", "--pa-lr", "3e-4"],
+            },
+            {
+                "name": "run-b",
+                "shape": "t8c8",
+                "arm": "Gs",
+                "lr": "1e-3",
+                "extra_args": ["--norm", "peri", "--pa-lr", "1e-4"],
+            },
+        ]
+        _write_json(root / "spec.json", specs)
+        _make_run_ckpts(root, "run-a")
+        _make_run_ckpts(root, "run-b")
+
+        eval_dir = root / "eval"
+        # Pre-populate codes for pa-run-a-6000 only so encode is skipped for it.
+        (eval_dir / "codes").mkdir(parents=True, exist_ok=True)
+        (eval_dir / "codes" / "pa-run-a-6000.pt").write_bytes(b"preencoded")
+
+        recorded: list[tuple[list[str], dict[str, str]]] = []
+
+        class _Proc:
+            returncode = 0
+
+        def fake_run(cmd, *, env, stdout, stderr, check=False):
+            recorded.append((list(cmd), dict(env)))
+            mod = cmd[2]
+            subcmd = cmd[3]
+            if mod == "exp.vision.fnd_dyn" and subcmd == "encode":
+                code = cmd[cmd.index("--places") + 1]
+                out_p = Path(cmd[cmd.index("--out") + 1])
+                _p = out_p / "codes" / f"{code}.pt"
+                _p.parent.mkdir(parents=True, exist_ok=True)
+                _p.write_bytes(b"encoded")
+            elif mod == "exp.vision.fnd_dyn" and subcmd == "gru":
+                out_p = Path(cmd[cmd.index("--out") + 1])
+                code = cmd[cmd.index("--code") + 1]
+                layers = int(cmd[cmd.index("--layers") + 1])
+                direction = cmd[cmd.index("--dir") + 1]
+                seed = int(cmd[cmd.index("--seed") + 1])
+                _write_json(
+                    eval_v2_pillars.gru_output_path(
+                        out_p, code, layers, direction, seed
+                    ),
+                    [{"part": "gru"}],
+                )
+            elif mod == "exp.vision.fnd_guard" and subcmd == "now":
+                out_p = Path(cmd[cmd.index("--out") + 1])
+                code = cmd[cmd.index("--places") + 1]
+                _write_json(
+                    eval_v2_pillars.now_output_path(out_p, code),
+                    [{"part": "half"}],
+                )
+            return _Proc()
+
+        monkeypatch.setattr(eval_v2_pillars.subprocess, "run", fake_run)
+
+        eval_v2_pillars.main(
+            [
+                "--root",
+                str(root),
+                "--host",
+                "std-00",
+                "--gpu",
+                "0",
+                "--layers",
+                "2",
+                "--seed",
+                "0",
+                "--conf",
+                "/c",
+                "--sets",
+                "/s",
+                "--data-version",
+                "5e80d07769f5",
+                "--data-root",
+                "/data/local",
+            ]
+        )
+
+        # pa-run-a-6000 already had codes/*.pt so encode must NOT run for it.
+        encode_codes = [
+            cmd[cmd.index("--places") + 1]
+            for cmd, _ in recorded
+            if cmd[2] == "exp.vision.fnd_dyn" and cmd[3] == "encode"
+        ]
+        assert "pa-run-a-6000" not in encode_codes
+        # Other codes were encoded once each (step-0 deduped).
+        assert len(encode_codes) == len(set(encode_codes)) == 6
+
+        # Step-0 mirror run-b received copies of both gru and now JSONs.
+        assert eval_v2_pillars.gru_output_path(
+            eval_dir, "pa-run-b-0", 2, "future", 0
+        ).exists()
+        assert eval_v2_pillars.gru_output_path(
+            eval_dir, "pa-run-b-0", 2, "past", 0
+        ).exists()
+        assert eval_v2_pillars.now_output_path(eval_dir, "pa-run-b-0").exists()
+
+        # Verify env propagation.
+        assert all(
+            env["CUDA_VISIBLE_DEVICES"] == "0"
+            and env["MUJOU_EXP_DATA"] == "/data/local"
+            and env["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+            for _, env in recorded
+        )
+
+        # Second worker invocation finds zero tasks and exits without running commands.
+        recorded.clear()
+        eval_v2_pillars.main(
+            [
+                "--root",
+                str(root),
+                "--host",
+                "std-01",
+                "--gpu",
+                "0",
+                "--layers",
+                "2",
+            ]
+        )
+        assert recorded == []
+        assert (root / "state" / "workers" / "std-01-gpu0-pillars.json").exists()
