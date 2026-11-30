@@ -383,6 +383,71 @@ class TestStep0Key:
             p1["t8c8-S1-lr1e-3"], "pa"
         )
 
+    def test_separates_pred_blocks_for_pa_and_defaults_to_four(self):
+        base = worker.TrainSpec("a", "t8c8", "G2", "1e-3")
+        pb4 = worker.TrainSpec(
+            "a", "t8c8", "G2", "1e-3", extra_args=("--pred-blocks", "4")
+        )
+        pb1 = worker.TrainSpec(
+            "a", "t8c8", "G2", "1e-3", extra_args=("--pred-blocks", "1")
+        )
+        pb2 = worker.TrainSpec(
+            "a", "t8c8", "G2", "1e-3", extra_args=("--pred-blocks", "2")
+        )
+        assert worker._step0_key(base, "pa") == worker._step0_key(pb4, "pa")
+        assert len({worker._step0_key(s, "pa") for s in (base, pb1, pb2)}) == 3
+        assert worker._step0_key(pb1, "vae") == worker._step0_key(pb2, "vae")
+
+
+class TestV2S2Specs:
+    def test_five_arms_match_stage2_g2_plan_and_lpt_order(self):
+        specs = worker.v2s2_specs()
+        assert len(specs) == 5
+        assert [s.name for s in specs] == [
+            "v2g2-pc-hyb-pb1",
+            "v2g2-hyb-pb1-s512",
+            "v2g2-hyb-pb1",
+            "v2g2-hyb-pb2",
+            "v2g2-hyb-pb1-b2",
+        ]
+        by_name = {s.name: s for s in specs}
+
+        assert sum(s.program == "exp.vision.pa_pc" for s in specs) == 1
+        assert sum(s.program == "exp.vision.pa" for s in specs) == 4
+
+        expected = {
+            "v2g2-pc-hyb-pb1": ("exp.vision.pa_pc", "1", None, None, None),
+            "v2g2-hyb-pb1-s512": ("exp.vision.pa", "1", "512", "8", None),
+            "v2g2-hyb-pb1": ("exp.vision.pa", "1", None, None, None),
+            "v2g2-hyb-pb2": ("exp.vision.pa", "2", None, None, None),
+            "v2g2-hyb-pb1-b2": ("exp.vision.pa", "1", None, None, "2.0"),
+        }
+        for name, (prog, pb, enc_w, enc_b, beta) in expected.items():
+            s = by_name[name]
+            assert s.shape == "t8c8"
+            assert s.arm == "G2"
+            assert s.lr == "1e-3"
+            assert s.program == prog
+            assert s.eval_fn == "exp.vision.pa:h_fn"
+            assert "--layer-scale" not in s.extra_args
+            assert "--no-final-ln" not in s.extra_args
+            assert "--pullback" not in s.extra_args
+            assert "--causal" not in s.extra_args
+            assert worker._opt_arg(s.extra_args, "--norm") == "hybrid"
+            assert worker._opt_arg(s.extra_args, "--s-max") == "8"
+            assert worker._opt_arg(s.extra_args, "--pa-lr") == "3e-4"
+            assert worker._opt_arg(s.extra_args, "--pred-blocks") == pb
+            assert worker._opt_arg(s.extra_args, "--enc-width") == enc_w
+            assert worker._opt_arg(s.extra_args, "--enc-blocks") == enc_b
+            assert worker._opt_arg(s.extra_args, "--beta") == beta
+
+        # All 5 runs have distinct PA step-0 keys (including pb1 vs pb2 separation).
+        assert len({worker._step0_key(s, "pa") for s in specs}) == 5
+
+    def test_init_preset_v2s2_writes_and_reloads_spec_json(self, tmp_path):
+        worker.main(["init", "--root", str(tmp_path), "--preset", "v2s2"])
+        assert worker._load_specs(tmp_path) == worker.v2s2_specs()
+
 
 class TestV2S1aSpecs:
     def test_five_arms_match_stage1a_plan(self):

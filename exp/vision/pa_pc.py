@@ -159,11 +159,36 @@ class PAInputSample(TypedDict):
     reset: Tensor
 
 
+class PAInputSampleG2(TypedDict):
+    x: Tensor
+    x_target: Tensor
+    u: Tensor
+    eps: Tensor
+    hidden: Tensor
+    pred_mask: Tensor
+    ell: Tensor
+    mask: Tensor
+    reset: Tensor
+
+
 class PAInputActivity(TypedDict):
     x: Tensor
     u: Tensor
     eps: Tensor
     hidden: Tensor
+    ell: Tensor
+    mask: Tensor
+    reset: Tensor
+    time: Timestamp
+
+
+class PAInputActivityG2(TypedDict):
+    x: Tensor
+    x_target: Tensor
+    u: Tensor
+    eps: Tensor
+    hidden: Tensor
+    pred_mask: Tensor
     ell: Tensor
     mask: Tensor
     reset: Tensor
@@ -179,10 +204,32 @@ class VAETokens(TypedDict):
     time: Timestamp
 
 
+class VAETokensG2(TypedDict):
+    tokens: Tensor
+    tokens_target: Tensor
+    hidden: Tensor
+    pred_mask: Tensor
+    ell: Tensor
+    mask: Tensor
+    reset: Tensor
+    time: Timestamp
+
+
 class PAActivity(TypedDict):
     h: Tensor
     y: Tensor
     hidden: Tensor
+    ell: Tensor
+    mask: Tensor
+    reset: Tensor
+    time: Timestamp
+
+
+class PAActivityG2(TypedDict):
+    h: Tensor
+    y: Tensor
+    hidden: Tensor
+    pred_mask: Tensor
     ell: Tensor
     mask: Tensor
     reset: Tensor
@@ -316,64 +363,100 @@ class PAInput(Node):
         hidden: TensorSpec,
         batch: int,
         period: float,
+        two_stack: bool = False,
         device: Device = "cpu",
     ) -> None:
         super().__init__(device=device, period=period)
+        self._two_stack = two_stack
         mask = TensorSpec((batch,), torch.bool)
         ell = TensorSpec((batch,), torch.float64)
-        self.sample_spec = DictSpec(
-            PAInputSample,
-            x=x,
-            u=u,
-            eps=eps,
-            hidden=hidden,
-            ell=ell,
-            mask=mask,
-            reset=mask,
-        )
-        self.act_spec = DictSpec(
-            PAInputActivity,
-            x=x,
-            u=u,
-            eps=eps,
-            hidden=hidden,
-            ell=ell,
-            mask=mask,
-            reset=mask,
-            time=TimestampSpec(),
-        )
-        self.prev = Port(recv=self.sample_spec)
-        self.next = Port(send=self.act_spec)
+        # Any: covers both single-stack and two-stack (G2) DictSpec variants.
+        self.sample_spec: DictSpec[Any]
+        self.act_spec: DictSpec[Any]
+        if two_stack:
+            self.sample_spec = DictSpec(
+                PAInputSampleG2,
+                x=x,
+                x_target=x,
+                u=u,
+                eps=eps,
+                hidden=hidden,
+                pred_mask=hidden,
+                ell=ell,
+                mask=mask,
+                reset=mask,
+            )
+            self.act_spec = DictSpec(
+                PAInputActivityG2,
+                x=x,
+                x_target=x,
+                u=u,
+                eps=eps,
+                hidden=hidden,
+                pred_mask=hidden,
+                ell=ell,
+                mask=mask,
+                reset=mask,
+                time=TimestampSpec(),
+            )
+        else:
+            self.sample_spec = DictSpec(
+                PAInputSample,
+                x=x,
+                u=u,
+                eps=eps,
+                hidden=hidden,
+                ell=ell,
+                mask=mask,
+                reset=mask,
+            )
+            self.act_spec = DictSpec(
+                PAInputActivity,
+                x=x,
+                u=u,
+                eps=eps,
+                hidden=hidden,
+                ell=ell,
+                mask=mask,
+                reset=mask,
+                time=TimestampSpec(),
+            )
+        self.prev: Port[Any, Any] = Port(recv=self.sample_spec)
+        self.next: Port[Any, Any] = Port(send=self.act_spec)
 
     @override
     def on_update(self, dt: float) -> None:
         super().on_update(dt)
         sample, written_at = self.prev.recv_with_time()
-        self.next.send(
-            {
-                "x": sample["x"],
-                "u": sample["u"],
-                "eps": sample["eps"],
-                "hidden": sample["hidden"],
-                "ell": sample["ell"],
-                "mask": sample["mask"],
-                "reset": sample["reset"],
-                "time": Timestamp(ns=0) if written_at is None else written_at,
-            }
-        )
+        msg: dict[str, Any] = {
+            "x": sample["x"],
+            "u": sample["u"],
+            "eps": sample["eps"],
+            "hidden": sample["hidden"],
+            "ell": sample["ell"],
+            "mask": sample["mask"],
+            "reset": sample["reset"],
+            "time": Timestamp(ns=0) if written_at is None else written_at,
+        }
+        if self._two_stack:
+            msg["x_target"] = sample["x_target"]
+            msg["pred_mask"] = sample["pred_mask"]
+        self.next.send(msg)
 
 
 class VAENode(Node):
     """Level-1 VAE node: learns its own tubelet ELBO locally and sends
     detached merged tokens $\\mu$ (optionally pullback-scaled) ``(B, 256, 32)``
-    forward without receiving any credit from PA. Emits ``stats`` on learning
-    updates only."""
+    forward without receiving any credit from PA. When ``in_spec`` includes
+    ``x_target`` (arm ``G2``), also computes detached ``tokens_target`` under
+    ``torch.no_grad()`` without altering the VAE's local ELBO gradient.
+    Emits ``stats`` on learning updates only."""
 
     def __init__(
         self,
         vae: TubeletVAE,
         *,
-        in_spec: DictSpec[PAInputActivity],
+        in_spec: DictSpec[Any],
         tau: pc.TimeConstants,
         optimizer: Optimizer,
         learn_interval: float | None,
@@ -385,6 +468,9 @@ class VAENode(Node):
         super().__init__(device=device, period=tau.period)
         if not (0.0 <= beta < math.inf):
             raise ValueError(f"beta must be finite and >= 0, got {beta!r}")
+        self._two_stack = "x_target" in in_spec.specs
+        if lookahead and self._two_stack:
+            raise ValueError("lookahead and two_stack are mutually exclusive")
         self.vae = vae
         self._pullback = pullback
         self._lookahead = lookahead
@@ -404,22 +490,39 @@ class VAENode(Node):
         dtype = vae.log_sigma.dtype
         n_tok = (x_spec.shape[1] // TUBELET) * tok_vae.PA_GRID * tok_vae.PA_GRID
         tok_spec = TensorSpec((self._b, n_tok, pa.TOKEN_DIM), dtype)
-        self.tok_spec = DictSpec(
-            VAETokens,
-            tokens=tok_spec,
-            hidden=hidden_spec,
-            ell=ell_spec,
-            mask=mask_spec,
-            reset=mask_spec,
-            time=TimestampSpec(),
-        )
-        self.prev = Port(recv=in_spec)
+        # Any: covers single-stack VAETokens and two-stack VAETokensG2.
+        self.tok_spec: DictSpec[Any]
+        if self._two_stack:
+            pred_mask_spec = in_spec.field("pred_mask", TensorSpec)
+            self.tok_spec = DictSpec(
+                VAETokensG2,
+                tokens=tok_spec,
+                tokens_target=tok_spec,
+                hidden=hidden_spec,
+                pred_mask=pred_mask_spec,
+                ell=ell_spec,
+                mask=mask_spec,
+                reset=mask_spec,
+                time=TimestampSpec(),
+            )
+        else:
+            self.tok_spec = DictSpec(
+                VAETokens,
+                tokens=tok_spec,
+                hidden=hidden_spec,
+                ell=ell_spec,
+                mask=mask_spec,
+                reset=mask_spec,
+                time=TimestampSpec(),
+            )
+        self.prev: Port[Any, Any] = Port(recv=in_spec)
         # Unidirectional: PA cannot return credit to the VAE.
-        self.next = Port(send=self.tok_spec)
+        self.next: Port[Any, Any] = Port(send=self.tok_spec)
         self.stats = Port(send=VAE_STATS)
 
-    def _encode_detached(self, mu: Tensor, x_fut: Tensor | None) -> Tensor:
-        w = pa.pullback_scale(self.vae) if self._pullback else None
+    def _encode_detached(
+        self, mu: Tensor, x_fut: Tensor | None, w: Tensor | None
+    ) -> Tensor:
         toks = tok_vae.merge(mu * w if w is not None else mu)
         if x_fut is None:
             return toks
@@ -427,6 +530,11 @@ class VAENode(Node):
             mu_fut = self.vae.posterior(x_fut)[0].detach()
             fut_toks = tok_vae.merge(mu_fut * w if w is not None else mu_fut)
         return torch.cat([toks, fut_toks], dim=1)
+
+    @torch.no_grad()
+    def _encode_target(self, x_target: Tensor, w: Tensor | None) -> Tensor:
+        mu_t = self.vae.posterior(x_target)[0].detach()
+        return tok_vae.merge(mu_t * w if w is not None else mu_t)
 
     @override
     def on_update(self, dt: float) -> None:
@@ -441,23 +549,12 @@ class VAENode(Node):
         if not learn:
             with torch.no_grad():
                 mu, _ = self.vae.posterior(x_in)
-                tokens = self._encode_detached(mu, x_fut)
-            self.next.send(
-                {
-                    "tokens": tokens,
-                    "hidden": act["hidden"],
-                    "ell": act["ell"],
-                    "mask": valid,
-                    "reset": act["reset"],
-                    "time": act["time"],
-                }
-            )
-            return
-        tokens, elbo, nll, kl, sq, g_theta = self._elbo_grad(
-            x_in, x_fut, act["u"], act["eps"], valid
-        )
-        self.next.send(
-            {
+                w = pa.pullback_scale(self.vae) if self._pullback else None
+                tokens = self._encode_detached(mu, x_fut, w)
+                tokens_target = (
+                    self._encode_target(act["x_target"], w) if self._two_stack else None
+                )
+            msg: dict[str, Any] = {
                 "tokens": tokens,
                 "hidden": act["hidden"],
                 "ell": act["ell"],
@@ -465,7 +562,32 @@ class VAENode(Node):
                 "reset": act["reset"],
                 "time": act["time"],
             }
+            if self._two_stack:
+                assert tokens_target is not None
+                msg["tokens_target"] = tokens_target
+                msg["pred_mask"] = act["pred_mask"]
+            self.next.send(msg)
+            return
+        w = pa.pullback_scale(self.vae) if self._pullback else None
+        tokens, elbo, nll, kl, sq, g_theta = self._elbo_grad(
+            x_in, x_fut, act["u"], act["eps"], valid, w
         )
+        tokens_target = (
+            self._encode_target(act["x_target"], w) if self._two_stack else None
+        )
+        out_msg: dict[str, Any] = {
+            "tokens": tokens,
+            "hidden": act["hidden"],
+            "ell": act["ell"],
+            "mask": valid,
+            "reset": act["reset"],
+            "time": act["time"],
+        }
+        if self._two_stack:
+            assert tokens_target is not None
+            out_msg["tokens_target"] = tokens_target
+            out_msg["pred_mask"] = act["pred_mask"]
+        self.next.send(out_msg)
         self.stats.send(
             {
                 "elbo": elbo.float(),
@@ -479,7 +601,13 @@ class VAENode(Node):
         self.optimizer.step_([g / self._b for g in g_theta], tick.elapsed)
 
     def _elbo_grad(
-        self, x: Tensor, x_fut: Tensor | None, u: Tensor, eps: Tensor, valid: Tensor
+        self,
+        x: Tensor,
+        x_fut: Tensor | None,
+        u: Tensor,
+        eps: Tensor,
+        valid: Tensor,
+        w: Tensor | None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, list[Tensor]]:
         dt = self.vae.log_sigma.dtype
         # Mask out invalid rows BEFORE loss computation so NaNs in masked rows
@@ -508,7 +636,7 @@ class VAENode(Node):
             )
         sq_b = torch.where(valid, (y - y_hat.detach()).square().flatten(1).sum(1), 0.0)
         return (
-            self._encode_detached(mu.detach(), x_fut),
+            self._encode_detached(mu.detach(), x_fut, w),
             elbo_b.detach().sum() / per_n,
             nll_b.detach().sum() / per_n,
             kl_b.detach().sum() / per_n,
@@ -529,7 +657,7 @@ class PAEncoderNode(Node):
         *,
         heads: int,
         times: int = 4,
-        tok_spec: DictSpec[VAETokens],
+        tok_spec: DictSpec[Any],
         tau: pc.TimeConstants,
         optimizer: Optimizer,
         learn_interval: float | None,
@@ -542,6 +670,7 @@ class PAEncoderNode(Node):
     ) -> None:
         super().__init__(device=device, period=tau.period)
         self.encoder = encoder  # nn.Module attribute: automatically in state_dict()
+        self._two_stack = "tokens_target" in tok_spec.specs
         self._heads = heads
         self._times = times
         self._causal = causal or (linear_pred and not lookahead)
@@ -573,19 +702,36 @@ class PAEncoderNode(Node):
         h_spec = TensorSpec((self._b, self._in_toks, width), y_spec.dtype)
         self.r = h_spec.zeros(device=self.device)
         self.lam = h_spec.zeros(device=self.device)
-        self.act_spec = DictSpec(
-            PAActivity,
-            h=h_spec,
-            y=y_spec,
-            hidden=hidden_spec,
-            ell=ell_spec,
-            mask=mask_spec,
-            reset=mask_spec,
-            time=TimestampSpec(),
-        )
+        # Any: covers single-stack PAActivity and two-stack PAActivityG2.
+        self.act_spec: DictSpec[Any]
+        if self._two_stack:
+            y_target_spec = tok_spec.field("tokens_target", TensorSpec)
+            pred_mask_spec = tok_spec.field("pred_mask", TensorSpec)
+            self.act_spec = DictSpec(
+                PAActivityG2,
+                h=h_spec,
+                y=y_target_spec,
+                hidden=hidden_spec,
+                pred_mask=pred_mask_spec,
+                ell=ell_spec,
+                mask=mask_spec,
+                reset=mask_spec,
+                time=TimestampSpec(),
+            )
+        else:
+            self.act_spec = DictSpec(
+                PAActivity,
+                h=h_spec,
+                y=y_spec,
+                hidden=hidden_spec,
+                ell=ell_spec,
+                mask=mask_spec,
+                reset=mask_spec,
+                time=TimestampSpec(),
+            )
         # Unidirectional receive from VAENode (no credit sent upstream).
-        self.prev = Port(recv=tok_spec)
-        self.next = MultiPort(send=self.act_spec, recv=h_spec)
+        self.prev: Port[Any, Any] = Port(recv=tok_spec)
+        self.next: MultiPort[Any, Tensor] = MultiPort(send=self.act_spec, recv=h_spec)
 
     def _encode_visible(self, tokens: Tensor, hidden: Tensor) -> Tensor:
         tok_in = tokens[:, : self._in_toks] if self._lookahead else tokens
@@ -641,17 +787,18 @@ class PAEncoderNode(Node):
                     torch.autograd.grad(energy, self._params, materialize_grads=True)
                 )
             h_ctx = h_ctx.detach()
-        self.next.send(
-            {
-                "h": h_ctx,
-                "y": act["tokens"],
-                "hidden": act["hidden"],
-                "ell": act["ell"],
-                "mask": valid,
-                "reset": act["reset"],
-                "time": act["time"],
-            }
-        )
+        out_msg: dict[str, Any] = {
+            "h": h_ctx,
+            "y": act["tokens_target"] if self._two_stack else act["tokens"],
+            "hidden": act["hidden"],
+            "ell": act["ell"],
+            "mask": valid,
+            "reset": act["reset"],
+            "time": act["time"],
+        }
+        if self._two_stack:
+            out_msg["pred_mask"] = act["pred_mask"]
+        self.next.send(out_msg)
         if learn:
             self.optimizer.step_([g / self._b for g in g_theta], tick.elapsed)
 
@@ -667,7 +814,7 @@ class PAPredictorNode(Node):
         predictor: Predictor | LinearKoopmanPredictor,
         *,
         times: int,
-        act_spec: DictSpec[PAActivity],
+        act_spec: DictSpec[Any],
         tau: pc.TimeConstants,
         optimizer: Optimizer,
         learn_interval: float | None,
@@ -678,6 +825,11 @@ class PAPredictorNode(Node):
     ) -> None:
         super().__init__(device=device, period=tau.period)
         self.predictor = predictor  # nn.Module attribute: automatically in state_dict()
+        self._two_stack = "pred_mask" in act_spec.specs
+        if isinstance(predictor, LinearKoopmanPredictor) and self._two_stack:
+            raise ValueError(
+                "LinearKoopmanPredictor and two_stack are mutually exclusive"
+            )
         self._times = times
         self._scaled = scaled
         self._vis_weight = vis_weight
@@ -689,7 +841,7 @@ class PAPredictorNode(Node):
         self.optimizer = optimizer.bind(self._params)
         h_spec = act_spec.field("h", TensorSpec)
         self._b = h_spec.shape[0]
-        self.prev = Port(send=h_spec, recv=act_spec)
+        self.prev: Port[Tensor, Any] = Port(send=h_spec, recv=act_spec)
         self.stats = Port(send=PA_STATS)
 
     def _predict_transformer(
@@ -767,37 +919,42 @@ class PAPredictorNode(Node):
                         per_total = per
                 per_total = torch.where(valid, per_total, 0.0)
                 energy = weight * per_total.sum()
+                loss_stat = per_total.detach().sum() / n.clamp(min=1)
             else:
-                # Pre-mask target on invalid rows (and visible slots when vis_weight==0)
+                score_mask = act["pred_mask"] if self._two_stack else hidden
+                # Pre-mask target on invalid rows (and un-scored slots when vis_weight==0)
                 # so NaNs there cannot poison gradients via 0 * NaN.
                 scored = rows(valid, act["y"])
                 if self._vis_weight <= 0.0:
-                    scored = scored & hidden[..., None]
+                    scored = scored & score_mask[..., None]
                 target = torch.where(scored, act["y"].detach(), 0.0)
                 y_hat = self._predict_transformer(pred, leaf, hidden, ell)
                 sq = (y_hat - target).square().mean(-1)
-                err = torch.where(hidden, sq, 0.0)
-                per = err.sum(1) / hidden.sum(1).clamp(min=1)
+                err = torch.where(score_mask, sq, 0.0)
+                per = err.sum(1) / score_mask.sum(1).clamp(min=1)
+                per_valid = torch.where(valid, per, 0.0)
+                energy = weight * per_valid.sum()
+                loss_stat = per_valid.detach().sum() / n.clamp(min=1)
                 if self._vis_weight > 0.0:
-                    vis = ~hidden
-                    vis_err = torch.where(vis, sq, 0.0)
-                    vis_per = vis_err.sum(1) / vis.sum(1).clamp(min=1)
-                    per_total = per + self._vis_weight * vis_per
-                else:
-                    per_total = per
-                per_total = torch.where(valid, per_total, 0.0)
-                energy = weight * per_total.sum()
+                    vis = ~score_mask
+                    vis_row = valid & vis.any(1)
+                    if bool(vis_row.any()):
+                        n_vis, weight_vis = _count(vis_row, act["h"])
+                        vis_err = torch.where(vis, sq, 0.0)
+                        vis_per = vis_err.sum(1) / vis.sum(1).clamp(min=1)
+                        vis_valid = torch.where(vis_row, vis_per, 0.0)
+                        energy = (
+                            energy + self._vis_weight * weight_vis * vis_valid.sum()
+                        )
+                        loss_stat = loss_stat + self._vis_weight * (
+                            vis_valid.detach().sum() / n_vis.clamp(min=1)
+                        )
             # Local autograd inside PAPredictorNode from detached leaf h_ctx.
             g_in, *g_theta = torch.autograd.grad(
                 energy, [leaf, *params], materialize_grads=True
             )
         self.prev.send(g_in)
-        self.stats.send(
-            {
-                "loss": (per_total.detach().sum() / n.clamp(min=1)).float(),
-                "time": act["time"],
-            }
-        )
+        self.stats.send({"loss": loss_stat.float(), "time": act["time"]})
         if learn:
             self.optimizer.step_([g / self._b for g in g_theta], tick.elapsed)
 
@@ -852,16 +1009,23 @@ class VAEPAPC(mujou.Network):
         scaled: bool = False,
         vis_weight: float = 0.0,
         lookahead: bool = False,
+        two_stack: bool = False,
         checkpoint_blocks: bool = False,
         beta: float = 1.0,
         device: Device = "cpu",
     ) -> None:
         super().__init__()
+        if lookahead and two_stack:
+            raise ValueError("lookahead and two_stack are mutually exclusive")
         encoder = mods.encoder
         predictor = mods.predictor
         assert isinstance(encoder, (TokenEncoder, PAEncoder))
         assert isinstance(predictor, (Predictor, LinearKoopmanPredictor))
         linear_pred = isinstance(predictor, LinearKoopmanPredictor)
+        if linear_pred and two_stack:
+            raise ValueError(
+                "LinearKoopmanPredictor and two_stack are mutually exclusive"
+            )
         self.vae_mod = vae
         self.mods = mods
         self.tau = tau
@@ -880,6 +1044,7 @@ class VAEPAPC(mujou.Network):
             hidden=TensorSpec((batch, n_hid), torch.bool),
             batch=batch,
             period=tau.period,
+            two_stack=two_stack,
             device=device,
         )
         self.vae = VAENode(
@@ -981,10 +1146,11 @@ def train(
     times, grid = t.frames // fnd_jepa.TUBELET, t.size // m.patch
     total_blocks = 4 * m.blocks if enc_blocks is None else enc_blocks
     heads, seed, stamps = m.head_count, conf.seed, ckpt_steps(steps)
+    g2 = arm == "G2"
     lookahead = arm == "Ls"
     linear_pred = arm in ("D1", "Ds", "Ls")
     causal_eff = causal or arm in ("D1", "Ds")
-    scaled = arm in ("Es", "Fs", "Ds", "Ls", "Gs")
+    scaled = arm in ("Es", "Fs", "Ds", "Ls", "Gs", "G2")
     extrap = arm in ("E1", "Es")
     future = arm in ("F1", "Fs")
     general = arm in ("G", "Gs")
@@ -997,6 +1163,7 @@ def train(
         grid=grid,
         count=VAL_COUNT if val_count is None else val_count,
         held=HELD_COUNT if held_count is None else held_count,
+        s_max=s_max,
     )
     pics = val.held[
         torch.linspace(0, len(val.held) - 1, pa.PICTURE_STACKS).round().long()
@@ -1076,6 +1243,7 @@ def train(
         scaled=scaled,
         vis_weight=vis_weight,
         lookahead=lookahead,
+        two_stack=g2,
         checkpoint_blocks=checkpoint_blocks,
         beta=beta,
         device=conf.device,
@@ -1086,7 +1254,7 @@ def train(
     noise = torch.Generator(device=dev).manual_seed(seed + NOISE_SEED)
     timed = (
         False
-        if (extrap or future or general or linear_pred)
+        if (extrap or future or general or g2 or linear_pred)
         else fnd_jepa.ARMS[arm].timed
     )
     g = pa.SIZE // shape.patch
@@ -1097,11 +1265,23 @@ def train(
     dense_mask_flat = dense_mask.reshape(batch, -1)
     lookahead_mask = torch.ones(batch, grid * grid, dtype=torch.bool)
 
-    def draw() -> tuple[Tensor, Tensor, Tensor]:
+    def draw() -> tuple[Tensor, Tensor | None, Tensor, Tensor | None, Tensor]:
+        if g2:
+            _, deltas, ell_g2, enc_hidden, pred_mask = pa.draw_g2_masks(
+                batch, times, grid, s_max, mask_gen
+            )
+            x, x_target = pa.draw_stack_pairs(units, deltas)
+            return x, x_target, enc_hidden, pred_mask, ell_g2
         if lookahead:
             lags = draw_lags(batch, 1, s_max, spacing_gen)
             x_in, x_fut = pa.draw_lookahead(units, lags)
-            return torch.cat([x_in, x_fut], dim=1), lookahead_mask, lags.double().log2()
+            return (
+                torch.cat([x_in, x_fut], dim=1),
+                None,
+                lookahead_mask,
+                None,
+                lags.double().log2(),
+            )
         if scaled:
             sp = draw_lags(batch, 1, s_max, spacing_gen)
             x = pa.draw_tubelet_spaced(units, sp)
@@ -1119,7 +1299,7 @@ def train(
             hidden = dense_mask_flat
         else:
             hidden = fnd_jepa.draw_masks(batch, times, grid, timed, mask_gen)[0]
-        return x, hidden, ell
+        return x, None, hidden, None, ell
 
     start = time.monotonic()
     val_log = (out / "val.jsonl").open("w")
@@ -1164,7 +1344,7 @@ def train(
             if step in stamps:
                 save(step)
             t0 = time.monotonic()
-            x, hidden, ell = nxt.result()
+            x, x_target, hidden, pred_mask, ell = nxt.result()
             wait += time.monotonic() - t0
             nxt = pool.submit(draw)
             x, hidden = x.to(dev, non_blocking=True), hidden.to(dev)
@@ -1181,19 +1361,20 @@ def train(
                 generator=noise,
                 device=dev,
             )
-            run.write(
-                {
-                    net.prev: {
-                        "x": x,
-                        "u": u,
-                        "eps": eps,
-                        "hidden": hidden,
-                        "ell": ell_dev,
-                        "mask": ones,
-                        "reset": ones,
-                    }
-                }
-            )
+            sample: dict[str, Any] = {
+                "x": x,
+                "u": u,
+                "eps": eps,
+                "hidden": hidden,
+                "ell": ell_dev,
+                "mask": ones,
+                "reset": ones,
+            }
+            if g2:
+                assert x_target is not None and pred_mask is not None
+                sample["x_target"] = x_target.to(dev, non_blocking=True)
+                sample["pred_mask"] = pred_mask.to(dev)
+            run.write({net.prev: sample})
             for _ in range(STEPS_PER_BATCH):
                 run.step(tau.period)
             vs = run.read(net.vae_stats)

@@ -784,6 +784,111 @@ def v2s1b_specs() -> list[TrainSpec]:
     ]
 
 
+def v2s2_specs() -> list[TrainSpec]:
+    """VAE -> PA v2 Stage 2 (5 simultaneous runs across all 5 hosts, LPT order):
+    generalized 2-stack dense spatiotemporal prediction (G2) with HybridNorm,
+    thin standard ViT predictor (--pred-blocks 1/2), PC-ALM head-to-head,
+    512x8 encoder scaling, and beta=2.0, evaluating raw ``exp.vision.pa:h_fn``."""
+    return [
+        TrainSpec(
+            "v2g2-pc-hyb-pb1",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2g2-hyb-pb1-s512",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--enc-width",
+                "512",
+                "--enc-blocks",
+                "8",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2g2-hyb-pb1",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2g2-hyb-pb2",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "2",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2g2-hyb-pb1-b2",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--beta",
+                "2.0",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+    ]
+
+
 def _ckpt_name(step: int, batch: int = 128) -> str:
     return f"{step * batch * 0.1:07.1f}.pt"
 
@@ -952,6 +1057,7 @@ def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
     norm = _opt_arg(ea, "--norm", "pre")
     enc_width = _opt_arg(ea, "--enc-width")
     enc_blocks = _opt_arg(ea, "--enc-blocks")
+    pred_blocks = _opt_arg(ea, "--pred-blocks", "4")
     beta_raw = _opt_arg(ea, "--beta", "1.0")
     beta = float(beta_raw) if beta_raw is not None else 1.0
     return (
@@ -964,6 +1070,7 @@ def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
         norm,
         enc_width,
         enc_blocks,
+        pred_blocks,
         beta,
         spec.program,
         spec.arm,
@@ -1314,7 +1421,18 @@ def main(argv: list[str] | None = None) -> None:
     init.add_argument("--root", required=True)
     init.add_argument(
         "--preset",
-        choices=("p1", "p2", "p2b", "p2c", "p2d", "p3", "p3t16", "v2s1a", "v2s1b"),
+        choices=(
+            "p1",
+            "p2",
+            "p2b",
+            "p2c",
+            "p2d",
+            "p3",
+            "p3t16",
+            "v2s1a",
+            "v2s1b",
+            "v2s2",
+        ),
         default="p1",
     )
 
@@ -1352,6 +1470,7 @@ def main(argv: list[str] | None = None) -> None:
             "p3t16": p3_t16_specs,
             "v2s1a": v2s1a_specs,
             "v2s1b": v2s1b_specs,
+            "v2s2": v2s2_specs,
         }
         chosen = presets[args.preset]()
         spec_data = [

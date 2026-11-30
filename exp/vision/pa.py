@@ -135,8 +135,10 @@ __all__ = [
     "build",
     "draw_extrap_masks",
     "draw_future_masks",
+    "draw_g2_masks",
     "draw_general_masks",
     "draw_lookahead",
+    "draw_stack_pairs",
     "draw_tubelet_spaced",
     "encode_encoder",
     "encode_pa",
@@ -163,7 +165,7 @@ type HalfFn = Callable[[Tensor, str], Tensor]
 
 PATCH = 8  # the anchor's patch (job_recipe.sh --patch 8): its grid, its blocks' draw
 TOKEN_DIM = 32  # a token of PA (tok_vae: 8192 a stack over 256 tokens)
-ARMS = ("T0", "S1", "E1", "Es", "F1", "Fs", "D1", "Ds", "Ls", "G", "Gs")
+ARMS = ("T0", "S1", "E1", "Es", "F1", "Fs", "D1", "Ds", "Ls", "G", "Gs", "G2")
 NORMS = ("pre", "peri", "hybrid", "pre-qk")
 RMS_EPS = 1e-6
 S_MAX = (
@@ -271,6 +273,79 @@ def draw_general_masks(b: int, times: int, grid: int, gen: torch.Generator) -> T
     return mask.reshape(b, -1)
 
 
+def draw_g2_masks(
+    b: int, times: int, grid: int, s_max: int, gen: torch.Generator
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    r"""Generalized 2-stack dense spatiotemporal prediction masks for arm ``G2``.
+
+    Each sample independently picks with equal probability $1/3$:
+    - ``kind == 0`` (forward cross-stack): $\Delta = +d$,
+      $\ell = +(\log_2 d + 1.0) > 0$, ``enc_hidden`` all ``False`` (encoder
+      sees all $T g^2$ tokens), ``pred_mask`` all ``True`` (predict all tokens
+      of the target stack).
+    - ``kind == 1`` (backward cross-stack): $\Delta = -d$,
+      $\ell = -(\log_2 d + 1.0) < 0$, ``enc_hidden`` all ``False``,
+      ``pred_mask`` all ``True``.
+    - ``kind == 2`` (all-time spatial tube): $\Delta = 0$, $\ell = 0.0$,
+      ``enc_hidden == pred_mask`` is a contiguous spatial rectangle of area
+      $h w \in [\lceil 0.25 g^2 \rceil, \lfloor 0.75 g^2 \rfloor] \cap
+      [1, g^2 - 1]$ hidden across all $t \in \{0, \dots, T-1\}$.
+
+    $d$ is log-uniform integer on $[1, s_{\max}]$:
+    $\mathrm{clamp}(\mathrm{round}(\exp(u \log s_{\max})), 1, s_{\max})$.
+
+    Returns:
+        ``(kinds, deltas, ell, enc_hidden, pred_mask)`` with shapes
+        ``(b,)`` long, ``(b,)`` long, ``(b,)`` float64,
+        ``(b, times * grid^2)`` bool, and ``(b, times * grid^2)`` bool.
+
+    Raises:
+        ValueError: ``b < 1``, ``times < 2``, ``grid < 2``, or ``s_max < 1``.
+    """
+    if b < 1 or times < 2 or grid < 2 or s_max < 1:
+        raise ValueError(
+            f"draw_g2_masks requires b >= 1, times >= 2, grid >= 2, s_max >= 1, "
+            f"got b={b}, times={times}, grid={grid}, s_max={s_max}"
+        )
+    kinds = torch.randint(3, (b,), generator=gen, dtype=torch.long)
+    if s_max == 1:
+        d = torch.ones(b, dtype=torch.long)
+    else:
+        u = torch.rand(b, generator=gen, dtype=torch.float64)
+        d = (u * math.log(s_max)).exp().round().long().clamp(1, s_max)
+    deltas = torch.where(kinds == 0, d, torch.where(kinds == 1, -d, 0))
+    mag = d.double().log2() + 1.0
+    ell = torch.where(kinds == 0, mag, torch.where(kinds == 1, -mag, 0.0))
+
+    lo = max(1, math.ceil(0.25 * grid * grid))
+    hi = min(grid * grid - 1, math.floor(0.75 * grid * grid))
+    valid_hw = torch.tensor(
+        [
+            (h, w)
+            for h in range(1, grid + 1)
+            for w in range(1, grid + 1)
+            if lo <= h * w <= hi
+        ],
+        dtype=torch.long,
+    )
+    hw = valid_hw[torch.randint(len(valid_hw), (b,), generator=gen)]
+    hs, ws = hw[:, 0], hw[:, 1]
+    r0 = fnd_jepa.uniform_int(grid - hs + 1, gen)
+    c0 = fnd_jepa.uniform_int(grid - ws + 1, gen)
+    r_idx = torch.arange(grid)[None, :]
+    in_r = (r_idx >= r0[:, None]) & (r_idx < (r0 + hs)[:, None])
+    in_c = (r_idx >= c0[:, None]) & (r_idx < (c0 + ws)[:, None])
+    tube = (
+        (in_r[:, :, None] & in_c[:, None, :])[:, None, :, :]
+        .expand(b, times, grid, grid)
+        .reshape(b, -1)
+    )
+    is_tube = (kinds == 2)[:, None]
+    enc_hidden = torch.where(is_tube, tube, False)
+    pred_mask = torch.where(is_tube, tube, True)
+    return kinds, deltas, ell, enc_hidden, pred_mask
+
+
 @torch.no_grad()
 def pullback_scale(vae: TubeletVAE, eps: float = 1e-2) -> Tensor:
     r"""Per-channel RMS pixel sensitivity of ``vae.decoder`` at $z = 0$,
@@ -366,6 +441,41 @@ def draw_lookahead(units: Units, lags: Tensor) -> tuple[Tensor, Tensor]:
         fut_idx = torch.tensor([local + after - 1, local + after], dtype=torch.long)
         futs.append(readers[v][fut_idx])
     return torch.stack(xs), torch.stack(futs)
+
+
+def draw_stack_pairs(units: Units, deltas: Tensor) -> tuple[Tensor, Tensor]:
+    """Draw ``len(deltas)`` dense stack pairs ``(x, x_target)`` u8
+    ``(B, frames, 3, S, S)`` from single training videos without crossing video
+    boundaries, where ``x_target[i]`` is shifted by
+    ``deltas[i] * frames * stride`` frames relative to ``x[i]`` (identical to
+    ``x[i]`` when ``deltas[i] == 0``)."""
+    readers = units._readers
+    lengths = units._lengths
+    if not readers:
+        raise ValueError("draw_stack_pairs requires Units of data='all'")
+    span = units._span
+    step_frames = units._frames * units._stride
+    max_abs = int(deltas.abs().max()) if len(deltas) else 0
+    if span + max_abs * step_frames >= max(lengths):
+        raise ValueError(f"stack offset {max_abs} fits in no video")
+    firsts = torch.tensor([0, *lengths]).cumsum(0)
+    back = torch.arange(units._frames - 1, -1, -1, dtype=torch.long) * units._stride
+    xs: list[Tensor] = []
+    targets: list[Tensor] = []
+    for d in deltas.tolist():
+        shift = d * step_frames
+        lo = span + max(0, -shift)
+        hi_pad = max(0, shift)
+        while True:
+            u = int(torch.randint(units.count, (1,), generator=units._gen))
+            v = int(torch.searchsorted(firsts, torch.tensor(u), right=True)) - 1
+            local = u - int(firsts[v])
+            if local >= lo and local + hi_pad < lengths[v]:
+                break
+        x_i = readers[v][local - back]
+        xs.append(x_i)
+        targets.append(x_i if shift == 0 else readers[v][local + shift - back])
+    return torch.stack(xs), torch.stack(targets)
 
 
 class MuEmbed(PatchEmbed):
@@ -886,6 +996,7 @@ def pa_terms(
     causal: bool = False,
     final_ln: bool = True,
     y_fut: Tensor | None = None,
+    pred_mask: Tensor | None = None,
     again: bool = False,
 ) -> dict[str, Tensor]:
     r"""PA's loss (module docstring) of the input tokens ``x`` ``(B, |Ω|,
@@ -958,6 +1069,7 @@ def pa_terms(
             "per": per.detach(),
             "predictions": preds.reshape(b, total, -1),
         }
+    score_mask = hidden if pred_mask is None else pred_mask
     keep, valid, slot = context_index(hidden)
     context = encode_pa(
         mods, x, heads, keep, valid, times=times, causal=causal,
@@ -965,12 +1077,14 @@ def pa_terms(
     )  # fmt: skip
     y_hat = complete(mods, context, slot, hidden, times, ell)
     err = (y_hat - y).square().mean(-1)  # (B, |Ω|)
-    per = (err * hidden).sum(1) / hidden.sum(1)
+    per = (err * score_mask).sum(1) / score_mask.sum(1)
     loss = per.mean()
     if vis_weight > 0.0:
-        vis = ~hidden
-        vis_per = (err * vis).sum(1) / vis.sum(1).clamp(min=1)
-        loss = loss + vis_weight * vis_per.mean()
+        vis = ~score_mask
+        has_vis = vis.any(1)
+        if bool(has_vis.any()):
+            vis_per = (err * vis).sum(1) / vis.sum(1).clamp(min=1)
+            loss = loss + vis_weight * vis_per[has_vis].mean()
     return {"loss": loss, "per": per.detach(), "predictions": y_hat.detach()}
 
 
@@ -990,6 +1104,8 @@ def joint_terms(
     causal: bool = False,
     final_ln: bool = True,
     x_fut: Tensor | None = None,
+    x_target: Tensor | None = None,
+    pred_mask: Tensor | None = None,
     again: bool = False,
     beta: float = 1.0,
 ) -> dict[str, Tensor]:
@@ -1000,7 +1116,9 @@ def joint_terms(
     ($-\mathcal{L}_\beta / D$) and ``pa``; of ``tok_vae.neg_elbo`` ``nll``,
     ``kl``, ``sq`` and ``kl_channels`` (a stack, or summed); detached,
     $\mu$ ``mu`` ``(B, T, G, G, C)`` and merged, PA's ``tokens`` ``(B, |Ω|,
-    32)``; of ``pa_terms`` ``per`` and ``predictions`` (``again`` its)."""
+    32)`` (and ``tokens_target`` when ``x_target`` is given, computed under
+    ``torch.no_grad()`` so no gradient enters the VAE); of ``pa_terms`` ``per``
+    and ``predictions`` (``again`` its)."""
     v = tok_vae.neg_elbo(vae, x, u, eps, beta=beta)
     mu = v["mu"].detach()
     w = pullback_scale(vae) if pullback else None
@@ -1010,10 +1128,15 @@ def joint_terms(
         with torch.no_grad():
             mu_fut = vae.posterior(x_fut)[0].detach()
             y_fut = tok_vae.merge(mu_fut * w if w is not None else mu_fut)
+    y_target: Tensor | None = None
+    if x_target is not None:
+        with torch.no_grad():
+            mu_t = vae.posterior(x_target)[0].detach()
+            y_target = tok_vae.merge(mu_t * w if w is not None else mu_t)
     p = pa_terms(
-        mods, y, y, hidden, heads=heads, times=times,
-        ell=ell, vis_weight=vis_weight, causal=causal, final_ln=final_ln,
-        y_fut=y_fut, again=again,
+        mods, y, y if y_target is None else y_target, hidden, heads=heads,
+        times=times, ell=ell, vis_weight=vis_weight, causal=causal,
+        final_ln=final_ln, y_fut=y_fut, pred_mask=pred_mask, again=again,
     )  # fmt: skip
     elbo = v["loss"] / x[0].numel()
     out = {"loss": elbo + p["loss"], "elbo": elbo, "pa": p["loss"],
@@ -1022,6 +1145,8 @@ def joint_terms(
            "per": p["per"], "predictions": p["predictions"]}  # fmt: skip
     if y_fut is not None:
         out["y_fut"] = y_fut
+    if y_target is not None:
+        out["tokens_target"] = y_target
     return out
 
 
@@ -1044,6 +1169,8 @@ def joint_backward(
     causal: bool = False,
     final_ln: bool = True,
     x_fut: Tensor | None = None,
+    x_target: Tensor | None = None,
+    pred_mask: Tensor | None = None,
     again: bool = False,
     micro_batch: int | None = None,
     beta: float = 1.0,
@@ -1052,9 +1179,11 @@ def joint_backward(
     over ``micro_batch``-sized chunks when ``micro_batch`` < ``len(x)``.
 
     Because neither the VAE nor PA uses cross-sample normalization and every
-    loss term is a mean over samples, accumulating ``loss / chunks`` yields
-    the same loss and gradients as a single full-batch step (up to floating
-    point reduction order) with proportionally lower peak activation memory.
+    loss term is a mean over samples (reweighting the visible-token term by
+    each chunk's share of rows with visible tokens), accumulating
+    ``loss / chunks`` yields the same loss and gradients as a single full-batch
+    step (up to floating point reduction order) with proportionally lower peak
+    activation memory.
 
     Raises:
         ValueError: ``micro_batch`` is non-positive or does not divide
@@ -1069,25 +1198,42 @@ def joint_backward(
         terms = joint_terms(
             vae, mods, x, u, eps, hidden, heads=heads, times=times,
             ell=ell, vis_weight=vis_weight, pullback=pullback, causal=causal,
-            final_ln=final_ln, x_fut=x_fut, again=again, beta=beta,
+            final_ln=final_ln, x_fut=x_fut, x_target=x_target,
+            pred_mask=pred_mask, again=again, beta=beta,
         )  # fmt: skip
         terms["loss"].backward()
         return {k: terms[k].detach() for k in _STEP_KEYS}
     totals = {
         k: torch.zeros((), dtype=torch.float64, device=x.device) for k in _STEP_KEYS
     }
+    reweight_vis = vis_weight > 0.0 and not isinstance(
+        mods.predictor, LinearKoopmanPredictor
+    )
+    score_mask = hidden if pred_mask is None else pred_mask
+    total_vis = int((~score_mask).any(1).sum()) if reweight_vis else 0
     for i in range(0, b, mb):
         s = slice(i, i + mb)
+        if reweight_vis:
+            chunk_vis = int((~score_mask[s]).any(1).sum())
+            eff_vis_weight = (
+                vis_weight * (chunks * chunk_vis / total_vis) if total_vis > 0 else 0.0
+            )
+        else:
+            eff_vis_weight = vis_weight
         terms = joint_terms(
             vae, mods, x[s], u[s], eps[s], hidden[s], heads=heads, times=times,
-            ell=None if ell is None else ell[s], vis_weight=vis_weight,
+            ell=None if ell is None else ell[s], vis_weight=eff_vis_weight,
             pullback=pullback, causal=causal, final_ln=final_ln,
-            x_fut=None if x_fut is None else x_fut[s], again=again, beta=beta,
+            x_fut=None if x_fut is None else x_fut[s],
+            x_target=None if x_target is None else x_target[s],
+            pred_mask=None if pred_mask is None else pred_mask[s],
+            again=again, beta=beta,
         )  # fmt: skip
         (terms["loss"] / chunks).backward()
         for k in _STEP_KEYS:
             totals[k] += terms[k].detach().double()
-    return {k: (totals[k] / chunks).to(dtype=torch.float32) for k in _STEP_KEYS}
+    out_dtype = vae.log_sigma.dtype
+    return {k: (totals[k] / chunks).to(dtype=out_dtype) for k in _STEP_KEYS}
 
 
 # -- the validation video -------------------------------------------------------
@@ -1098,23 +1244,28 @@ class PAVal:
     """The validation video's 128 px stacks (module docstring): ``stacks`` u8
     ``(V, 8, 3, S, S)`` and their ``masks`` ``(V, |Ω|)``; ``held`` u8 ``(C,
     8, 3, S, S)``; ``video`` its name; optional ``future`` u8 ``(V, 2, 3, S,
-    S)`` for lookahead arm ``Ls``."""
+    S)`` for lookahead arm ``Ls``; optional ``targets`` u8 ``(V, 8, 3, S, S)``,
+    ``pred_masks`` ``(V, |Ω|)`` bool, and ``ell`` ``(V,)`` float64 for ``G2``."""
 
     video: str
     stacks: Tensor
     masks: Tensor
     held: Tensor
     future: Tensor | None = None
+    targets: Tensor | None = None
+    pred_masks: Tensor | None = None
+    ell: Tensor | None = None
 
 
 def pa_val(
     root: Path, data: RunConf, arm: str, *, times: int, grid: int,
-    count: int, held: int,
+    count: int, held: int, s_max: int = 1,
 ) -> PAVal:  # fmt: skip
     """The ``PAVal`` of the 128 px data at ``root`` (``data`` its config):
     the validation video and ``count`` stacks' last frames and masks drawn as
-    ``fnd_val.val_set`` draws them (``fnd_val.VAL_SEED``; $s$ = 1), ``held``
-    stacks whose last frames are spread evenly."""
+    ``fnd_val.val_set`` draws them (``fnd_val.VAL_SEED``; $s$ = 1, or up to
+    ``s_max`` for ``arm == 'G2'``), ``held`` stacks whose last frames are
+    spread evenly."""
     # fnd_val reads jepa_eval, which imports jepa_iid: imported here
     from exp.vision.fnd_val import VAL_SEED
 
@@ -1125,6 +1276,43 @@ def pa_val(
     span = (t.frames - 1) * t.stride
     back = torch.arange(t.frames - 1, -1, -1) * t.stride
     gen = torch.Generator().manual_seed(VAL_SEED)
+    last = torch.linspace(span, len(reader) - 1, held).round().long()
+    held_stacks = torch.stack([reader[e - back] for e in last])
+    if arm == "G2":
+        step_frames = t.frames * t.stride
+        if s_max < 1:
+            raise ValueError(f"G2 requires s_max >= 1, got {s_max}")
+        if span + s_max * step_frames >= len(reader):
+            raise ValueError(
+                f"G2 s_max={s_max} fits in no validation video (len={len(reader)})"
+            )
+        _, deltas, ell, masks, pred_masks = draw_g2_masks(
+            count, times, grid, s_max, gen
+        )
+        shifts = deltas * step_frames
+        lo = span + (-shifts).clamp(min=0)
+        hi = len(reader) - shifts.clamp(min=0)
+        avail = hi - lo
+        ends = lo + fnd_jepa.uniform_int(avail, gen)
+        stacks = torch.stack([reader[e - back] for e in ends])
+        targets = torch.stack(
+            [
+                stacks[i]
+                if int(shifts[i]) == 0
+                else reader[int(ends[i] + shifts[i]) - back]
+                for i in range(count)
+            ]
+        )
+        return PAVal(
+            video,
+            stacks,
+            masks,
+            held_stacks,
+            None,
+            targets=targets,
+            pred_masks=pred_masks,
+            ell=ell,
+        )
     spacing = torch.ones(count, dtype=torch.long)
     lookahead_frames = 8 if arm == "Ls" else 0  # delta=4 tubelets = 0.8 s ahead
     ends = spacing * span + fnd_jepa.uniform_int(
@@ -1151,12 +1339,11 @@ def pa_val(
     else:
         the = fnd_jepa.ARMS[arm]
         masks = fnd_jepa.draw_masks(count, times, grid, the.timed, gen)[0]
-    last = torch.linspace(span, len(reader) - 1, held).round().long()
     return PAVal(
         video,
         torch.stack([reader[e - back] for e in ends]),
         masks,
-        torch.stack([reader[e - back] for e in last]),
+        held_stacks,
         future,
     )
 
@@ -1185,28 +1372,34 @@ def val_rows(
     per, sq, ys = [], [], []
     count = 0
     for i in range(0, len(val.stacks), fnd_jepa.EVAL_BATCH):
-        x = val.stacks[i : i + fnd_jepa.EVAL_BATCH].to(dev)
-        hidden = val.masks[i : i + fnd_jepa.EVAL_BATCH].to(dev)
-        x_fut = (
-            None
-            if val.future is None
-            else val.future[i : i + fnd_jepa.EVAL_BATCH].to(dev)
-        )
+        s = slice(i, i + fnd_jepa.EVAL_BATCH)
+        x = val.stacks[s].to(dev)
+        hidden = val.masks[s].to(dev)
+        x_fut = None if val.future is None else val.future[s].to(dev)
+        x_target = None if val.targets is None else val.targets[s].to(dev)
+        pred_mask = None if val.pred_masks is None else val.pred_masks[s].to(dev)
         g = x.shape[-1] // vae.shape.patch
         u = torch.rand(x.shape, generator=gen).to(dev)
         eps = torch.randn(len(x), x.shape[1] // TUBELET, g, g, c, generator=gen).to(dev)
-        if x_fut is not None:
-            ell: Tensor | None = torch.full(
-                (len(x),), 2.0, device=dev
-            )  # log2(4) = 0.8s
+        if val.ell is not None:
+            ell: Tensor | None = val.ell[s].to(dev)
+        elif x_fut is not None:
+            ell = torch.full((len(x),), 2.0, device=dev)  # log2(4) = 0.8s
         else:
             ell = torch.zeros(len(x), device=dev) if scaled else None
         out = joint_terms(
             vae, mods, x, u, eps, hidden, heads=heads, times=times,
             ell=ell, pullback=pullback, causal=causal, final_ln=final_ln,
-            x_fut=x_fut, beta=beta,
+            x_fut=x_fut, x_target=x_target, pred_mask=pred_mask, beta=beta,
         )  # fmt: skip
-        y = out["y_fut"] if x_fut is not None else out["tokens"]
+        y = (
+            out["tokens_target"]
+            if x_target is not None
+            else out["y_fut"]
+            if x_fut is not None
+            else out["tokens"]
+        )
+        score_mask = hidden if pred_mask is None else pred_mask
         n = len(x)
         mse = (vae.decode(out["mu"]) - (x.float() + 0.5) / 256).square().mean()
         nll_d, kl_d = out["nll"].double(), out["kl"].double()
@@ -1221,11 +1414,12 @@ def val_rows(
         count += n * (x.shape[1] // TUBELET) * g * g
         per.append(out["per"])
         ys.append(y.double())
-        sq.append(((out["predictions"] - y).square().sum(-1) * hidden).double())
+        sq.append(((out["predictions"] - y).square().sum(-1) * score_mask).double())
     means = (sums / len(val.stacks)).tolist()
     kl_per = (kl_c / count).tolist()
     y_all = torch.cat(ys)  # (V, |Ω|, d)
-    dev2 = (y_all - y_all.mean(0)).square().sum(-1) * val.masks.to(dev)
+    all_score_mask = (val.masks if val.pred_masks is None else val.pred_masks).to(dev)
+    dev2 = (y_all - y_all.mean(0)).square().sum(-1) * all_score_mask
     pooled = []
     for chunk in val.held.split(fnd_jepa.EVAL_BATCH):
         toks = _vae_tokens(vae, chunk.to(dev), pullback=pullback)
@@ -1400,17 +1594,25 @@ def train(
     times, grid = t.frames // fnd_jepa.TUBELET, t.size // m.patch
     total_blocks = 4 * m.blocks if enc_blocks is None else enc_blocks
     heads, seed, stamps = m.head_count, conf.seed, ckpt_steps(steps)
+    g2 = arm == "G2"
     lookahead = arm == "Ls"
     linear_pred = arm in ("D1", "Ds", "Ls")
     causal_eff = causal or arm in ("D1", "Ds")
-    scaled = arm in ("Es", "Fs", "Ds", "Ls", "Gs")
+    scaled = arm in ("Es", "Fs", "Ds", "Ls", "Gs", "G2")
     extrap = arm in ("E1", "Es")
     future = arm in ("F1", "Fs")
     general = arm in ("G", "Gs")
     data = hires_conf(to_dict(conf), hires_data, conf.device)
-    val = pa_val(root, data, arm, times=times, grid=grid,
-                 count=VAL_COUNT if val_count is None else val_count,
-                 held=HELD_COUNT if held_count is None else held_count)  # fmt: skip
+    val = pa_val(
+        root,
+        data,
+        arm,
+        times=times,
+        grid=grid,
+        count=VAL_COUNT if val_count is None else val_count,
+        held=HELD_COUNT if held_count is None else held_count,
+        s_max=s_max,
+    )
     pics = val.held[torch.linspace(0, len(val.held) - 1, PICTURE_STACKS).round().long()]
     settings: dict[str, Any] = {
         "vae": {"shape": asdict(shape), "width": vae_width},
@@ -1473,7 +1675,7 @@ def train(
     noise = torch.Generator(device=dev).manual_seed(seed + NOISE_SEED)
     timed = (
         False
-        if (extrap or future or general or linear_pred)
+        if (extrap or future or general or g2 or linear_pred)
         else fnd_jepa.ARMS[arm].timed
     )
     g = SIZE // shape.patch
@@ -1482,12 +1684,21 @@ def train(
     dense_mask_flat = dense_mask.reshape(batch, -1)
     lookahead_mask = torch.ones(batch, grid * grid, dtype=torch.bool)
 
-    def draw() -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
-        """The next batch: 128 px stacks, masks, log2(lag), and (of Ls) x_fut."""
+    def draw() -> tuple[
+        Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None, Tensor | None
+    ]:
+        """The next batch: 128 px stacks, masks, log2(lag)/ell, x_fut, x_target,
+        and pred_mask."""
+        if g2:
+            _, deltas, ell_g2, enc_hidden, pred_mask = draw_g2_masks(
+                batch, times, grid, s_max, mask_gen
+            )
+            x, x_target = draw_stack_pairs(units, deltas)
+            return x, enc_hidden, ell_g2, None, x_target, pred_mask
         if lookahead:
             lags = draw_lags(batch, 1, s_max, spacing_gen)
             x, x_fut = draw_lookahead(units, lags)
-            return x, lookahead_mask, lags.double().log2(), x_fut
+            return x, lookahead_mask, lags.double().log2(), x_fut, None, None
         if scaled:
             sp = draw_lags(batch, 1, s_max, spacing_gen)
             x = draw_tubelet_spaced(units, sp)
@@ -1505,7 +1716,7 @@ def train(
             hidden = dense_mask_flat
         else:
             hidden = fnd_jepa.draw_masks(batch, times, grid, timed, mask_gen)[0]
-        return x, hidden, ell, None
+        return x, hidden, ell, None, None, None
 
     start = time.monotonic()
     val_log = (out / "val.jsonl").open("w")
@@ -1536,12 +1747,16 @@ def train(
             if step in stamps:
                 save(step)
             t0 = time.monotonic()
-            x, hidden, ell, x_fut = nxt.result()
+            x, hidden, ell, x_fut, x_target, pred_mask = nxt.result()
             wait += time.monotonic() - t0
             nxt = pool.submit(draw)
             x, hidden = x.to(dev, non_blocking=True), hidden.to(dev)
             ell_dev = None if ell is None else ell.to(dev)
             x_fut_dev = None if x_fut is None else x_fut.to(dev, non_blocking=True)
+            x_target_dev = (
+                None if x_target is None else x_target.to(dev, non_blocking=True)
+            )
+            pred_mask_dev = None if pred_mask is None else pred_mask.to(dev)
             u = torch.rand(x.shape, generator=noise, device=dev)
             eps = torch.randn(len(x), x.shape[1] // TUBELET, g, g, shape.channels,
                               generator=noise, device=dev)  # fmt: skip
@@ -1555,6 +1770,7 @@ def train(
                 vae, mods, x, u, eps, hidden, heads=heads, times=times,
                 ell=ell_dev, vis_weight=vis_weight, pullback=pullback,
                 causal=causal_eff, final_ln=final_ln, x_fut=x_fut_dev,
+                x_target=x_target_dev, pred_mask=pred_mask_dev,
                 again=checkpoint_blocks, micro_batch=mb, beta=beta,
             )  # fmt: skip
             norms = [_grad_norm(vae_params), _grad_norm(pa_params)]
