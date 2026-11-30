@@ -6,7 +6,7 @@ V18d（時間に並んだ 4 つの stack の今・未来・過去を 1 つの予
 
 1 つの stack の中の時空間の補完から組み直す基礎（問い・原理・評価・段の順序 F0〜F3）は [plans/foundation.md](plans/foundation.md) に書き、図で読める 1 枚のページ [foundation.html](foundation.html)（ブラウザで開く）にまとめた。その回す前に決めたこと・実装・結果は [results/foundation/README.md](results/foundation/README.md) にある。
 
-128 px の tubelet VAE と第 2 段 Predictive Architecture（PA）の同時学習（P1〜P2d）および PC-ALM（`mujou.pc`）での検証（P3）の計画は [plans/vae-pa.md](plans/vae-pa.md)、結果と held-out Zurich（線型・`minGRU`）の評価は [results/vae_pa/README.md](results/vae_pa/README.md) にある。
+128 px の tubelet VAE と第 2 段 Predictive Architecture（PA）の同時学習（P1〜P2d）および PC-ALM（`mujou.pc`）での検証（P3）の計画は [plans/vae-pa.md](plans/vae-pa.md)、結果と held-out Zurich（線型・`minGRU`）の評価は [results/vae_pa/README.md](results/vae_pa/README.md) にある。P1〜P3 の結果を構成図・学習曲線・再構成画像・Zurich 検定グラフで読める 1 枚のページにまとめたものが [report-vae-pa.html](report-vae-pa.html)（ブラウザで開く）。
 
 ## 実行方法
 

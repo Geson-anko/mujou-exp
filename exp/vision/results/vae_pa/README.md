@@ -1,6 +1,6 @@
 # VAE → PA（2 段構成）と PC-ALM の検証記録（P1〜P3）
 
-計画の正本は [../../plans/vae-pa.md](../../plans/vae-pa.md)。本ページは、128 px の tubelet VAE（ELBO のみ・PA から勾配ゼロ）と第 2 段 Predictive Architecture（PA、SIGReg・EMA なし）の同時学習を **BP（P1〜P2d）** で成功条件まで押し上げ、さらに厳密に局所・非同期な **PC-ALM（`mujou.pc`、P3）** で BP と同等の学習と held-out Zurich での有意改善を検証した記録である。
+計画の正本は [../../plans/vae-pa.md](../../plans/vae-pa.md)。P1〜P3 の全体を構成図・グラフ・再構成画像で読める 1 枚の HTML 資料にまとめたものが [../../report-vae-pa.html](../../report-vae-pa.html)（ブラウザで開く）。本ページは、128 px の tubelet VAE（ELBO のみ・PA から勾配ゼロ）と第 2 段 Predictive Architecture（PA、SIGReg・EMA なし）の同時学習を **BP（P1〜P2d）** で成功条件まで押し上げ、さらに厳密に局所・非同期な **PC-ALM（`mujou.pc`、P3）** で BP と同等の学習と held-out Zurich での有意改善を検証した記録である。
 
 - **実装**: [../../tok_vae.py](../../tok_vae.py)（tubelet VAE）、[../../pa.py](../../pa.py)（BP 同時学習・Koopman 予測器・`state_fn`）、[../../pa_pc.py](../../pa_pc.py)（`VAENode → PAEncoderNode ⇄ PAPredictorNode` の PC-ALM 実装）、[worker.py](worker.py)（全 5 ホスト 9 GPU 向けキューワーカー）、[judge_p1.py](judge_p1.py)（事前登録基準の自動判定）
 - **テスト（理論オラクル）**: [../../../../tests/vision/test_tok_vae.py](../../../../tests/vision/test_tok_vae.py)、[../../../../tests/vision/test_pa.py](../../../../tests/vision/test_pa.py)、[../../../../tests/vision/test_hi128.py](../../../../tests/vision/test_hi128.py)、[../../../../tests/vision/test_pa_pc.py](../../../../tests/vision/test_pa_pc.py)（計 65 テスト全通過、`pa_pc` と BP の float64 4 step 機械精度一致・局所性・非同期収束・NaN マスク耐性・`algorithm-reviewer` 承認済み）
