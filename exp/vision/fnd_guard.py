@@ -93,12 +93,19 @@ from exp.lib.gru_dyn import step_blocks
 from exp.lib.linear_dyn import ALPHA_SCALES, fit_scales
 from exp.lib.midpoint import Whitener
 from exp.lib.provenance import configure_determinism
+from exp.lib.tours.stacks import tours_root
 from exp.lib.tours.walking_tours import videos
 from exp.lib.video_io import U8Reader
 from exp.vision.dyn_eval import split_videos
 from exp.vision.eval import BATCH, PCA_SEED
 from exp.vision.fill_eval import FillConf
-from exp.vision.fnd_dyn import FndConf, encode_stacks, load_sets, stack_starts
+from exp.vision.fnd_dyn import (
+    FndConf,
+    encode_stacks,
+    load_sets,
+    same_frames,
+    stack_starts,
+)
 from exp.vision.fnd_jepa import EVAL_BATCH, FndCode, encode, load_fnd
 from exp.vision.geom_eval import GeomConf, _conf_of, _start, _write
 from exp.vision.jepa import JEPAModules
@@ -353,16 +360,29 @@ def noninferior(e: float, refs: Sequence[float], margin: float = NONINFERIOR) ->
 type HalfFn = Callable[[Tensor, str], Tensor]
 
 
+@torch.no_grad()
+def _pca_half_fn(
+    raw_fn: HalfFn, ref: Tensor, d: int, seed: int, dev: torch.device
+) -> HalfFn:
+    """Project each axis's halves' codes of ``raw_fn`` onto ``d`` PCA
+    components fit on both halves of ``ref`` (unchanged when already <= ``d``)."""
+    if raw_fn(ref[:1].to(dev), HALVES[0]).shape[1] <= d:
+        return raw_fn
+    maps: dict[str, tuple[Tensor, Tensor]] = {}
+    for a, b in (("left", "right"), ("top", "bottom"), ("early", "late")):
+        parts = [raw_fn(c.to(dev), h).cpu() for h in (a, b) for c in ref.split(BATCH)]
+        x = torch.cat(parts)
+        del parts
+        fit = pca.fit_pca(x, d, gen=torch.Generator().manual_seed(seed))
+        del x
+        maps[a] = maps[b] = (fit[0].to(dev), fit[1].to(dev))
+    return lambda x, half: pca.encode(raw_fn(x, half), *maps[half])
+
+
 def _pixel_half_fn(ref: Tensor, d: int, seed: int, dev: torch.device) -> HalfFn:
     """``pca``'s half code: each axis's PCA of ``d`` components of both
     halves' pixels of the reference."""
-    maps: dict[str, tuple[Tensor, Tensor]] = {}
-    for a, b in (("left", "right"), ("top", "bottom"), ("early", "late")):
-        x = torch.cat([torch.cat([pixel_halves(c.to(dev), h).cpu() for c in ref.split(BATCH)])
-                       for h in (a, b)])  # fmt: skip
-        fit = pca.fit_pca(x, d, gen=torch.Generator().manual_seed(seed))
-        maps[a] = maps[b] = (fit[0].to(dev), fit[1].to(dev))
-    return lambda x, half: pca.encode(pixel_halves(x, half), *maps[half])
+    return _pca_half_fn(pixel_halves, ref, d, seed, dev)
 
 
 def _jepa(arg: str, device: str) -> tuple[JEPAModules, int, tuple[int, int, int]]:
@@ -406,12 +426,12 @@ def jepa_halves(arg: str, device: str) -> HalfFn:
 
 
 def _role_stacks(
-    conf: Any, root: Path, names: Sequence[str]
+    conf: Any, root: Path, names: Sequence[str], *, hires: Path | None = None
 ) -> list[tuple[Callable[[int, int], Tensor], Tensor]]:
     t = conf.data.tours
     out = []
     for v in names:
-        r = U8Reader(root / v)
+        r = same_frames(root, hires, v)
         out.append(
             ((lambda a, b, r=r: r[a:b]), stack_starts(len(r), t.frames, t.stride))
         )
@@ -419,14 +439,39 @@ def _role_stacks(
 
 
 @torch.no_grad()
-def half_sets(fn: HalfFn, conf: Any, sets_dir: Path, root: Path | None,
-              fconf: FndConf = FndConf(), gconf: GeomConf = GeomConf()) -> HalfSets:  # fmt: skip
+def half_sets(
+    fn: HalfFn,
+    conf: Any,
+    sets_dir: Path,
+    root: Path | None,
+    fconf: FndConf = FndConf(),
+    gconf: GeomConf = GeomConf(),
+    *,
+    hires: Path | None = None,
+    sets_ref: tuple[Any, Any, Tensor, Path] | None = None,
+) -> HalfSets:
     """The halves' codes of ``fn`` on the reference, the training videos'
     roles ``train`` and ``val`` and Zurich (``eval``, its 128 s blocks and
-    the shifted ones; module docstring)."""
+    the shifted ones; module docstring). With ``hires`` (128 px prepared data
+    of the same frames), stacks are read from ``hires`` at the exact same
+    places and frame indices. Pass preloaded ``sets_ref`` (the return tuple of
+    ``sets_and_ref``) to avoid loading ``ref`` twice."""
     dev = torch.device(conf.device)
-    _, zurich, ref, root = sets_and_ref(conf, sets_dir, root, gconf, WidthConf(),
-                                        FillConf(), None, None)  # fmt: skip
+    _, zurich, ref, root = (
+        sets_and_ref(
+            conf,
+            sets_dir,
+            root,
+            gconf,
+            WidthConf(),
+            FillConf(),
+            None,
+            None,
+            hires=hires,
+        )
+        if sets_ref is None
+        else sets_ref
+    )
     t = conf.data.tours
     names = [v for v in videos(root) if v != t.held_out]
     roles = split_videos(names, fconf.split_seed)
@@ -438,16 +483,19 @@ def half_sets(fn: HalfFn, conf: Any, sets_dir: Path, root: Path | None,
     }
     frames = zurich.frames
     zs = stack_starts(len(frames), t.frames, t.stride)
+    eval_src: Tensor | U8Reader = (
+        frames if hires is None else same_frames(root, hires, t.held_out)
+    )
     for half in HALVES:
         codes["ref"][half] = torch.cat([fn(c.to(dev), half).double().cpu()
                                         for c in ref.split(BATCH)]).float()  # fmt: skip
         for role in ("train", "val"):
             parts = [encode_stacks(lambda x, h=half: fn(x, h), get, st, t.frames, t.stride, dev,
                                    lambda z: z, fconf.read)
-                     for get, st in _role_stacks(conf, root, roles[role])]  # fmt: skip
+                     for get, st in _role_stacks(conf, root, roles[role], hires=hires)]  # fmt: skip
             codes[role][half] = torch.cat(parts)
         codes["eval"][half] = encode_stacks(lambda x, h=half: fn(x, h),
-                                            lambda a, b: frames[a:b], zs, t.frames,
+                                            lambda a, b: eval_src[a:b], zs, t.frames,
                                             t.stride, dev, lambda z: z, fconf.read)  # fmt: skip
     blocks = step_blocks([len(zs)], fconf.block, 0)
     blocks_s = step_blocks([len(zs)], fconf.block, fconf.block // 2)
@@ -508,6 +556,18 @@ def main(argv: Sequence[str] | None = None) -> Path:
         q.add_argument("--device")
         if name == "now":
             q.add_argument("--code", choices=("pca",))
+            q.add_argument(
+                "--pca",
+                action="store_true",
+                help="--places's half code reduced by per-axis PCA on ref",
+            )
+            q.add_argument(
+                "--hires-data",
+                help="a places code reads the stacks of this 128 px data_version (hi128)",
+            )
+            q.add_argument(
+                "--hires-root", type=Path, help="instead of --hires-data's root"
+            )
         if name != "obs":
             q.add_argument(
                 "--places", nargs=3, metavar=("NAME", "MODULE:FUNCTION", "ARG")
@@ -530,6 +590,11 @@ def main(argv: Sequence[str] | None = None) -> Path:
                            _content_set(sets["zurich"], obs["zurich"], True))  # fmt: skip
         _write(target, [row], {"code": a.code, "key": meta.get("key")})
         return target
+    if a.cmd == "now":
+        if bool(a.code) == bool(a.places):
+            raise SystemExit("give one of --code, --places")
+        if (a.hires_root is not None or a.hires_data) and a.code == "pca":
+            raise ValueError("the 128 px stacks are of a places code, not 'pca'")
     conf = _conf_of(a.config, a.device)
     determinism = configure_determinism(conf.device)
     dev = torch.device(conf.device)
@@ -550,20 +615,39 @@ def main(argv: Sequence[str] | None = None) -> Path:
         _write(target, [{"part": "time_r2", "code": name, "value": time_r2(tok),
                          "n": len(tok)}], {})  # fmt: skip
         return target
+    hires = a.hires_root
+    if hires is None and a.hires_data:
+        hires = tours_root(a.hires_data)
+    sets_ref: tuple[Any, Any, Tensor, Path] | None = None
     if a.code:
-        _, _, ref, _ = sets_and_ref(conf, a.sets, a.root, gconf, WidthConf(), FillConf(),
-                                    None, None)  # fmt: skip
+        sets_ref = sets_and_ref(
+            conf, a.sets, a.root, gconf, WidthConf(), FillConf(), None, None
+        )
         name = a.code
-        fn = _pixel_half_fn(ref, gconf.pca_dim, conf.seed + PCA_SEED, dev)
+        fn = _pixel_half_fn(sets_ref[2], gconf.pca_dim, conf.seed + PCA_SEED, dev)
     else:
         name, spec, arg = a.places
-        fn = _factory(spec)(arg, conf.device)
+        raw_fn = _factory(spec)(arg, conf.device)
+        if a.pca:
+            sets_ref = sets_and_ref(
+                conf, a.sets, a.root, gconf, WidthConf(), FillConf(),
+                None, None, hires=hires,
+            )  # fmt: skip
+            fn = _pca_half_fn(
+                raw_fn, sets_ref[2], gconf.pca_dim, conf.seed + PCA_SEED, dev
+            )
+        else:
+            fn = raw_fn
     _start(a.out / "now", {"geom": asdict(gconf)}, determinism)
-    h = half_sets(fn, conf, a.sets, a.root, gconf=gconf)
+    h = half_sets(fn, conf, a.sets, a.root, gconf=gconf, hires=hires, sets_ref=sets_ref)
+    del sets_ref
     rows = [r | {"axis": axis} for axis, pairs in PAIRS.items()
             for r in half_rows(h, pairs, gconf.k, c_eps=gconf.c_eps)]  # fmt: skip
+    meta_extra: dict[str, Any] = {"code": name}
+    if hires is not None:
+        meta_extra["hires"] = str(hires)
     target = a.out / "now" / f"{name}.json"
-    _write(target, rows, {"code": name})
+    _write(target, rows, meta_extra)
     return target
 
 

@@ -1,72 +1,70 @@
 r"""The second level of the VAE -> PA stage (``plans/vae-pa.md`` 2.3, 2.4,
-8, 9.3; P1): the predictive architecture (PA) that completes the hidden
-tokens of the VAE's latent space, learned together with the VAE
-(``tok_vae``) in one step, no SIGReg, no EMA.
+8, 9.3; P1, and ``plans/vae-pa-v2.md``): the predictive architecture (PA)
+that completes the hidden tokens of the VAE's latent space, learned together
+with the VAE (``tok_vae``) in one step, no SIGReg, no EMA.
 
 **One step** (``joint_terms``): a batch of 128 px stacks drawn i.i.d. from
 the training videos (``iid.Units`` of ``"all"`` on the 128 px data,
-``hi128.hires_conf``) -> the VAE's negative ELBO $-\mathcal{L}$ a stack
-(``tok_vae.neg_elbo``) -> its $\mu$ detached and merged (``tok_vae.merge``:
-256 tokens x 32, no standardization) -> PA's loss under the arm's masks.
-The loss is
+``hi128.hires_conf``) -> the VAE's negative $\beta$-ELBO $-\mathcal{L}_\beta$
+a stack (``tok_vae.neg_elbo`` with ``--beta``, default 1.0) -> its $\mu$
+detached and merged (``tok_vae.merge``: 256 tokens x 32, optionally
+pullback-scaled) -> PA's loss under the arm's masks. The loss is
 
-$$L = -\mathcal{L} / D + L_{\mathrm{PA}},$$
+$$L = -\mathcal{L}_\beta / D + L_{\mathrm{PA}},$$
 
-$D$ = 393216 the values of a stack (the ELBO a dimension), one backward,
-one AdamW. $\mu$ enters PA detached, so the VAE's gradient is that of its
-ELBO alone and PA's of its loss alone (the targets move as the VAE learns;
-PA cannot move them).
+$D$ = 393216 the values of a stack (the $\beta$-ELBO a dimension), one
+backward, one AdamW. $\mu$ enters PA detached, so the VAE's gradient is that
+of its $\beta$-ELBO alone and PA's of its loss alone (the targets move as
+the VAE learns; PA cannot move them).
 
-**The encoder** is the rebuild's anchor's ViT (``recipe``'s VJEPA run: the
-config of ``jepa_iid.v16_config``, patch ``PATCH`` = 8, so the same width,
-blocks, heads and muP; ``jepa.build_jepa`` of ``seed``) with its patch
-embedding replaced by ``MuEmbed``: a ``Linear`` 32 -> width (LeCun's
+**The encoder** is either ``TokenEncoder`` (the anchor ViT via
+``jepa.build_jepa`` when ``--norm pre`` and block count equals
+``4 * model.blocks``, preserving v1 backward compatibility) or ``PAEncoder``
+built from ``PANormBlock`` when ``--norm`` is in ``NORMS`` (``pre``,
+``peri``, ``hybrid``, ``pre-qk``) or ``--enc-blocks`` overrides the default
+block count. Width can be scaled via ``--enc-width`` (with muP scaling). The
+patch embedding is ``MuEmbed``: a ``Linear`` 32 -> ``enc_width`` (LeCun's
 truncated normal of ``seed + fnd_jepa.EMBED_SEED``, zero bias, muP's input)
-plus the fixed positions ``jepa.sincos_3d``. The context side passes only
-the visible tokens (``fnd_jepa.encode`` with ``keep``).
+plus ``jepa.sincos_3d`` (and an entry ``RMSNorm`` for ``norm='peri'``). The
+context side passes only the visible tokens (``encode_encoder`` with
+``keep``).
 
-**The predictor** is the rebuild's default (width ``PRED_WIDTH`` = 256,
-``PRED_BLOCKS`` = 4 blocks, ``fnd_jepa.complete``): the encoder's visible
-tokens embedded, the mask token at the hidden positions, plus the positions,
-to the 32 coordinates of every position (read at the hidden ones).
+**The predictor** is ``Predictor`` (default width ``PRED_WIDTH`` = 256,
+``PRED_BLOCKS`` = 4 blocks, ``fnd_jepa.complete``) or
+``LinearKoopmanPredictor`` (for arms ``D1``/``Ds``/``Ls``).
 
 **PA's loss** (``pa_terms``): $L_{\mathrm{PA}} = \frac1B \sum_b
 \frac{1}{|U_b|} \sum_{\omega \in U_b} \frac{1}{32} \lVert \hat y_{b,\omega}
 - y_{b,\omega} \rVert^2$, $y$ the tokens (the input's own), $U_b$ the hidden
-positions; the visible targets take no part.
+positions; the visible targets take no part unless ``vis_weight > 0``.
 
-**The masks** are the foundation's multi-block (``fnd_jepa.draw_masks``:
-the first half of a batch short, the rest long) of the arm ``T0`` (every
-block over every time) or ``S1`` (the blocks' lengths drawn), $s$ = 1.
+**The masks** cover the foundation's multi-block (``T0``, ``S1``), temporal
+extrapolation (``E1``, ``Es``, ``F1``, ``Fs``), linear-Koopman dense/lookahead
+(``D1``, ``Ds``, ``Ls``), and v2 generalized spatio-temporal masks ``G`` /
+``Gs`` (``draw_general_masks``: equal 1/3 forward extrapolation, backward
+extrapolation, and all-time spatial tube with zero middle-time interpolation;
+``Gs`` draws tubelet spacing up to ``--s-max``).
 
-**A run** (``train``): AdamW (0.9, 0.999), no weight decay, one rate for
-both (muP's multipliers of PA, ``jepa.jepa_mup_lr``; 1 of the VAE), the
-warmup and cosine of ``iid.lr_at``; the checkpoints (the VAE and PA in one
-file) of ``jepa_iid.ckpt_steps`` (0, 1000, 2000, 4000, 6000 of 6000 steps).
-At each, of the validation video (``PAVal``: the places and masks of
-``fnd_val.val_set``, ``fnd_val.VAL_SEED``) ``val.jsonl``: of the VAE on the
-completion stacks (the noise of ``VAE_VAL_SEED``) ``val_loss`` (the negative
-ELBO a stack, nats), ``val_nll``, ``val_kl``, ``val_mse`` (the mean over
-the values of $(\hat y(\mu) - (x + \frac12) / 256)^2$), ``kl_channels``
-(each channel's KL, its mean over the stacks and tokens), ``used`` (those
-above ``USED_KL`` = 0.01 nat) and ``log_sigma``; of PA ``val_pred`` (its
-loss), ``val_rel`` ($\sum \lVert \hat y - y \rVert^2 / \sum \lVert y -
-\bar y_\omega \rVert^2$ over the hidden tokens, $\bar y_\omega$ token
-$\omega$'s mean over the stacks: ``recipe.val_rows``'s), ``y_var`` and
-``rank`` (``metrics.effective_rank`` of the encoder's mean token of the
-held stacks, whose last frames are spread evenly); and ``recon/<step>.png``
-(``PICTURE_STACKS`` held stacks, each a row of its frames and a row of their
-decoding from $\mu$).
+**A run** (``train``): AdamW (0.9, 0.999), no weight decay (muP multipliers
+of PA via ``mup_mults``; 1 of the VAE), warmup and cosine of ``iid.lr_at``;
+checkpoints (VAE and PA in one file) of ``jepa_iid.ckpt_steps``. At each,
+``val.jsonl`` logs ``PAVal`` metrics (``val_loss``, ``val_nll``, ``val_kl``,
+``val_mse``, ``kl_channels``, ``used``, ``log_sigma``, ``val_pred``,
+``val_rel``, ``y_var``, ``rank``) and ``recon/<step>.png``.
 
-**The codes of a checkpoint** (``fnd_dyn encode --places <name> <fn> <ckpt>
---pca --hires-data <dv>``): ``h_fn`` (PA: the 128 px stacks -> the VAE's
-tokens -> the encoder of every token, no mask, ``(B, 256 w)``; of
-``<PA's ckpt>,<VAE's ckpt>`` the encoder of one on the tokens of the other)
-and ``vae_fn`` (``vae``: the VAE's tokens, ``(B, 8192)``)::
+**The codes of a checkpoint**:
+- ``fnd_dyn encode --places <name> <fn> <ckpt> --pca --hires-data <dv>``:
+  ``h_fn`` (``(B, 256 * enc_width)``; ``<PA ckpt>,<VAE ckpt>`` for
+  ``init-h@vae``), ``vae_fn`` (``(B, 8192)``), and ``state_fn`` (for ``Ls``).
+- ``fnd_guard now --places <name> <fn> <ckpt> --pca --hires-data <dv>``:
+  ``h_halves`` (``(B, 128 * enc_width)``; supports ``<PA ckpt>,<VAE ckpt>``)
+  and ``vae_halves`` (``(B, 128 * 32)``), keeping only ``half_keep(half)``
+  with strictly zero opposite-half leakage::
 
-    python -m exp.vision.pa --hires-data <dv> --shape t16c32 --arm S1 --lr 1e-4 \
-        --steps 6000 --out runs/vae-pa/t16c32-S1-lr1e-4 [--batch 128] [--seed 0] \
-        [--checkpoint-blocks]
+    python -m exp.vision.pa --hires-data <dv> --shape t16c32 --arm Gs --lr 1e-4 \
+        --beta 1.0 --norm peri --enc-width 512 --enc-blocks 16 \
+        --steps 6000 --out runs/vae-pa/t16c32-Gs-peri-w512-b16 [--batch 128] \
+        [--seed 0] [--checkpoint-blocks]
 """
 
 import argparse
@@ -75,7 +73,7 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, override
 
@@ -89,6 +87,7 @@ from exp.lib import ckpt
 from exp.lib.metrics import effective_rank
 from exp.lib.png import write_png
 from exp.lib.provenance import configure_determinism, of_diagnosis
+from exp.lib.randproj import gaussian_projection
 from exp.lib.tours.stacks import tours_root
 from exp.lib.tours.walking_tours import videos
 from exp.lib.video_io import U8Reader
@@ -101,7 +100,11 @@ from exp.vision.iid import DRAW_SEED, NOISE_SEED, Units, draw_lags, lr_at
 from exp.vision.jepa import (
     PRED_BLOCKS,
     PRED_WIDTH,
+    PREDICTOR_SEED,
+    R_SEED,
+    FixedProj,
     JEPAModules,
+    Predictor,
     TokenEncoder,
     build_jepa,
     jepa_mup_lr,
@@ -110,43 +113,59 @@ from exp.vision.jepa import (
     take,
 )
 from exp.vision.jepa_iid import MASK_SEED, ckpt_steps, v16_config
-from exp.vision.models import Block, PatchEmbed
-from exp.vision.schema.model import BASE_WIDTH
+from exp.vision.models import INIT_STD, MLP_RATIO, Block, PatchEmbed
+from exp.vision.schema.model import BASE_WIDTH, HEAD_DIM
 from exp.vision.schema.run import RunConf
 from exp.vision.tok_vae import SHAPES, TUBELET, Shape, TubeletVAE
 
 __all__ = [
     "ARMS",
+    "NORMS",
     "PATCH",
+    "RMS_EPS",
     "SIZE",
     "S_MAX",
     "TOKEN_DIM",
     "LinearKoopmanPredictor",
     "MuEmbed",
+    "PAEncoder",
+    "PANormBlock",
     "PAVal",
+    "PAViTPart",
     "build",
     "draw_extrap_masks",
     "draw_future_masks",
+    "draw_general_masks",
     "draw_lookahead",
     "draw_tubelet_spaced",
+    "encode_encoder",
     "encode_pa",
+    "encoder_width",
     "h_fn",
+    "h_halves",
     "joint_backward",
     "joint_terms",
     "load",
     "main",
+    "mup_mults",
     "pa_terms",
     "pa_val",
     "pullback_scale",
+    "resolve_conf",
     "state_fn",
     "train",
     "vae_fn",
+    "vae_halves",
     "val_rows",
 ]
 
+type HalfFn = Callable[[Tensor, str], Tensor]
+
 PATCH = 8  # the anchor's patch (job_recipe.sh --patch 8): its grid, its blocks' draw
 TOKEN_DIM = 32  # a token of PA (tok_vae: 8192 a stack over 256 tokens)
-ARMS = ("T0", "S1", "E1", "Es", "F1", "Fs", "D1", "Ds", "Ls")  # Ls: lookahead Koopman
+ARMS = ("T0", "S1", "E1", "Es", "F1", "Fs", "D1", "Ds", "Ls", "G", "Gs")
+NORMS = ("pre", "peri", "hybrid", "pre-qk")
+RMS_EPS = 1e-6
 S_MAX = (
     64  # largest tubelet spacing of Es (2*s frames between tubelets -> up to 25.6 s)
 )
@@ -195,6 +214,61 @@ def draw_future_masks(b: int, times: int, grid: int, gen: torch.Generator) -> Te
     idx = torch.randint(len(patterns), (b,), generator=gen)
     time_mask = patterns[idx]  # (b, 4)
     return time_mask[:, :, None].expand(b, times, grid * grid).reshape(b, -1)
+
+
+def draw_general_masks(b: int, times: int, grid: int, gen: torch.Generator) -> Tensor:
+    r"""General spatio-temporal prediction masks ``(b, times * grid^2)`` bool
+    (True hidden, time-major) without middle-time interpolation.
+
+    Each sample independently picks with equal probability $1/3$:
+    (a) forward temporal extrapolation ($k \sim \{1, \dots, T-1\}$, hide $t \ge k$);
+    (b) backward temporal extrapolation ($k \sim \{1, \dots, T-1\}$, hide $t < k$);
+    (c) all-time spatial tube (a contiguous rectangle $(r_0:r_0+h, c_0:c_0+w)$
+        with $h w \in [\lceil 0.25 g^2 \rceil, \lfloor 0.75 g^2 \rfloor] \cap
+        [1, g^2 - 1]$ hidden simultaneously across all $t$).
+
+    Raises:
+        ValueError: ``b < 0``, ``times < 2``, or ``grid < 2``.
+    """
+    if b < 0 or times < 2 or grid < 2:
+        raise ValueError(
+            f"draw_general_masks requires b >= 0, times >= 2, grid >= 2, "
+            f"got b={b}, times={times}, grid={grid}"
+        )
+    if b == 0:
+        return torch.zeros(0, times * grid * grid, dtype=torch.bool)
+    lo = max(1, math.ceil(0.25 * grid * grid))
+    hi = min(grid * grid - 1, math.floor(0.75 * grid * grid))
+    valid_hw = torch.tensor(
+        [
+            (h, w)
+            for h in range(1, grid + 1)
+            for w in range(1, grid + 1)
+            if lo <= h * w <= hi
+        ],
+        dtype=torch.long,
+    )
+    kinds = torch.randint(3, (b,), generator=gen)
+    ks = torch.randint(1, times, (b,), generator=gen)
+    hw = valid_hw[torch.randint(len(valid_hw), (b,), generator=gen)]
+    hs, ws = hw[:, 0], hw[:, 1]
+    r0 = fnd_jepa.uniform_int(grid - hs + 1, gen)
+    c0 = fnd_jepa.uniform_int(grid - ws + 1, gen)
+    t_idx = torch.arange(times)[None, :]
+    r_idx = torch.arange(grid)[None, :]
+    fwd = (t_idx >= ks[:, None])[:, :, None, None].expand(b, times, grid, grid)
+    bwd = (t_idx < ks[:, None])[:, :, None, None].expand(b, times, grid, grid)
+    in_r = (r_idx >= r0[:, None]) & (r_idx < (r0 + hs)[:, None])
+    in_c = (r_idx >= c0[:, None]) & (r_idx < (c0 + ws)[:, None])
+    tube = (in_r[:, :, None] & in_c[:, None, :])[:, None, :, :].expand(
+        b, times, grid, grid
+    )
+    mask = torch.where(
+        kinds[:, None, None, None] == 0,
+        fwd,
+        torch.where(kinds[:, None, None, None] == 1, bwd, tube),
+    )
+    return mask.reshape(b, -1)
 
 
 @torch.no_grad()
@@ -298,15 +372,181 @@ class MuEmbed(PatchEmbed):
     """PA's embedding (module docstring): the tokens ``(B, T P, d)`` to
     ``(B, T P, w)``, ``proj`` (``PatchEmbed``'s ``Linear(d, w)`` of a patch
     of 1 x 1 of ``d`` channels: muP's input) plus ``sincos_3d(times, grid,
-    w)``."""
+    w)``, optionally followed by a token-wise ``norm`` (e.g. ``RMSNorm`` for
+    ``norm='peri'``)."""
 
-    def __init__(self, *, dim_in: int, times: int, grid: int, dim: int) -> None:
+    def __init__(
+        self,
+        *,
+        dim_in: int,
+        times: int,
+        grid: int,
+        dim: int,
+        norm: nn.Module | None = None,
+    ) -> None:
         super().__init__(channels=dim_in, patch=1, size=grid, dim=dim)
         self.pos = sincos_3d(times, grid, dim)
+        self.norm = norm
 
     @override
     def forward(self, x: Tensor) -> Tensor:
-        return self.proj(x) + self.pos
+        y = self.proj(x) + self.pos
+        return y if self.norm is None else self.norm(y)
+
+
+class PANormBlock(nn.Module):
+    r"""Transformer block supporting principled normalization modes ``NORMS``:
+
+    - ``"pre"``: standard Pre-LN ($y = x + \mathrm{Attn}(\mathrm{LN}(x))$,
+      $x' = y + \mathrm{MLP}(\mathrm{LN}(y))$).
+    - ``"peri"``: Peri-LN (Kim et al., ICML 2025):
+      $y = x + \mathrm{RMS}(\mathrm{Attn}(\mathrm{RMS}(x)))$,
+      $x' = y + \mathrm{RMS}(\mathrm{MLP}(\mathrm{RMS}(y)))$.
+    - ``"hybrid"``: HybridNorm (Zhuo et al., NeurIPS 2025): QKV-RMSNorm inside
+      attention with no pre-norm, $y = x + \mathrm{MHA}_{\mathrm{QKV}}(x)$,
+      and Post-RMSNorm after FFN: $x' = \mathrm{RMS}(y + \mathrm{MLP}(y))$.
+    - ``"pre-qk"``: Pre-RMSNorm + QK-RMSNorm (unnormalized $V$),
+      $y = x + \mathrm{Attn}_{\mathrm{QK}}(\mathrm{RMS}(x))$,
+      $x' = y + \mathrm{MLP}(\mathrm{RMS}(y))$.
+
+    All ``RMSNorm`` layers use $\varepsilon =$ ``RMS_EPS``. Optional
+    ``ls1`` / ``ls2`` LayerScale parameters are supported if registered.
+    """
+
+    def __init__(self, dim: int, heads: int, *, norm: str) -> None:
+        super().__init__()
+        if norm not in NORMS:
+            raise ValueError(f"norm is one of {list(NORMS)}, not {norm!r}")
+        if dim < 1 or heads < 1 or dim % heads != 0:
+            raise ValueError(f"dim {dim} is not a positive multiple of heads {heads}")
+        head_dim = dim // heads
+        self._heads = heads
+        self._norm = norm
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.proj = nn.Linear(dim, dim)
+        self.fc1 = nn.Linear(dim, MLP_RATIO * dim)
+        self.fc2 = nn.Linear(MLP_RATIO * dim, dim)
+        self.norm1: nn.Module | None = None
+        self.post1: nn.Module | None = None
+        self.q_norm: nn.Module | None = None
+        self.k_norm: nn.Module | None = None
+        self.v_norm: nn.Module | None = None
+        self.norm2: nn.Module | None = None
+        self.post2: nn.Module | None = None
+        self.ffn_norm: nn.Module | None = None
+        if norm == "pre":
+            self.norm1 = nn.LayerNorm(dim)
+            self.norm2 = nn.LayerNorm(dim)
+        elif norm == "peri":
+            self.norm1 = nn.RMSNorm(dim, eps=RMS_EPS)
+            self.post1 = nn.RMSNorm(dim, eps=RMS_EPS)
+            self.norm2 = nn.RMSNorm(dim, eps=RMS_EPS)
+            self.post2 = nn.RMSNorm(dim, eps=RMS_EPS)
+        elif norm == "hybrid":
+            self.q_norm = nn.RMSNorm(head_dim, eps=RMS_EPS)
+            self.k_norm = nn.RMSNorm(head_dim, eps=RMS_EPS)
+            self.v_norm = nn.RMSNorm(head_dim, eps=RMS_EPS)
+            self.ffn_norm = nn.RMSNorm(dim, eps=RMS_EPS)
+        else:  # "pre-qk"
+            self.norm1 = nn.RMSNorm(dim, eps=RMS_EPS)
+            self.q_norm = nn.RMSNorm(head_dim, eps=RMS_EPS)
+            self.k_norm = nn.RMSNorm(head_dim, eps=RMS_EPS)
+            self.norm2 = nn.RMSNorm(dim, eps=RMS_EPS)
+
+    def forward_masked(self, x: Tensor, attn_mask: Tensor | None = None) -> Tensor:
+        """Apply the block to ``x`` ``(B, L, dim)`` with optional boolean
+        ``attn_mask`` ``(B or 1, 1, L or 1, L)`` -> ``(B, L, dim)``."""
+        n, length, d = x.shape
+        h1 = x if self.norm1 is None else self.norm1(x)
+        q, k, v = (
+            self.qkv(h1)
+            .reshape(n, length, 3, self._heads, d // self._heads)
+            .permute(2, 0, 3, 1, 4)
+        )  # each (n, heads, L, d_head)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        if self.k_norm is not None:
+            k = self.k_norm(k)
+        if self.v_norm is not None:
+            v = self.v_norm(v)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        attn_out = self.proj(a.transpose(1, 2).reshape(n, length, d))
+        if self.post1 is not None:
+            attn_out = self.post1(attn_out)
+        ls1 = getattr(self, "ls1", None)
+        x = x + (attn_out * ls1 if ls1 is not None else attn_out)
+        h2 = x if self.norm2 is None else self.norm2(x)
+        mlp_out = self.fc2(F.gelu(self.fc1(h2)))
+        if self.post2 is not None:
+            mlp_out = self.post2(mlp_out)
+        ls2 = getattr(self, "ls2", None)
+        x = x + (mlp_out * ls2 if ls2 is not None else mlp_out)
+        return x if self.ffn_norm is None else self.ffn_norm(x)
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return self.forward_masked(x)
+
+
+class PAViTPart(nn.Module):
+    """One stage of ``PAEncoder``: optional ``embed``, ``blocks``, and
+    optional final ``norm`` (``head`` is always ``None``)."""
+
+    def __init__(
+        self,
+        blocks: Sequence[nn.Module],
+        *,
+        embed: PatchEmbed | None = None,
+        norm: nn.Module | None = None,
+    ) -> None:
+        super().__init__()
+        self.embed = embed
+        self.blocks = nn.ModuleList(blocks)
+        self.norm = norm
+        self.head: nn.Linear | None = None
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        if self.embed is not None:
+            x = self.embed(x)
+        for block in self.blocks:
+            x = block(x)
+        return x if self.norm is None else self.norm(x)
+
+
+class PAEncoder(nn.Module):
+    """PA encoder mirroring ``TokenEncoder`` for arbitrary normalization blocks
+    and block counts: ``tokens`` ``(B, |Ω|, d)`` (or visible subset via
+    ``keep`` ``(B, V)``) -> ``(B, |Ω| or V, enc_width)``."""
+
+    def __init__(
+        self,
+        parts: Sequence[PAViTPart],
+        *,
+        checkpoint_blocks: bool = False,
+    ) -> None:
+        super().__init__()
+        self.parts = nn.ModuleList(parts)
+        self._vit = list(parts)
+        self._checkpoint = checkpoint_blocks
+
+    @property
+    def vit(self) -> list[PAViTPart]:
+        """The ``PAViTPart`` stages, in order (same modules as ``parts``)."""
+        return self._vit
+
+    @override
+    def forward(self, tokens: Tensor, keep: Tensor | None = None) -> Tensor:
+        embed, norm = self._vit[0].embed, self._vit[-1].norm
+        assert embed is not None
+        x = embed(tokens)
+        if keep is not None:
+            x = take(x, keep)
+        again = self._checkpoint and torch.is_grad_enabled()
+        for part in self._vit:
+            for block in part.blocks:
+                x = checkpoint(block, x, use_reentrant=False) if again else block(x)
+        return x if norm is None else norm(x)
 
 
 class LinearKoopmanPredictor(nn.Module):
@@ -351,6 +591,76 @@ class LinearKoopmanPredictor(nn.Module):
         return self.vis_out(h)
 
 
+def resolve_conf(conf: RunConf, enc_width: int | None) -> RunConf:
+    """Return ``conf`` with ``model.width`` overridden by ``enc_width`` (and
+    validated head count) when ``enc_width`` is given."""
+    if enc_width is None:
+        return conf
+    if enc_width < 1:
+        raise ValueError(f"enc_width must be >= 1, got {enc_width}")
+    if enc_width == conf.model.width:
+        return conf
+    heads = conf.model.heads
+    if heads is None or conf.model.param == "mup":
+        if enc_width % HEAD_DIM != 0:
+            raise ValueError(f"enc_width {enc_width} must be a multiple of {HEAD_DIM}")
+        heads = None
+    elif enc_width % heads != 0:
+        raise ValueError(f"enc_width {enc_width} is not a multiple of heads {heads}")
+    return replace(conf, model=replace(conf.model, width=enc_width, heads=heads))
+
+
+def _init_pa_parts(
+    blocks: Sequence[PANormBlock],
+    *,
+    norm: str,
+    total_blocks: int,
+    param: str,
+    width: int,
+) -> None:
+    r"""Initialize ``PANormBlock`` weights in order: M17 truncated normal
+    (``INIT_STD``), optional muP $k^{-1/2}$ width scaling, and GPT-2
+    $1/\sqrt{2L}$ depth scaling on residual projections (``proj``, ``fc2``)
+    when ``norm == 'pre-qk'``."""
+    k = width / BASE_WIDTH
+    mup_scale = k**-0.5 if param == "mup" and k != 1.0 else 1.0
+    depth_scale = 1.0 / math.sqrt(2 * total_blocks) if norm == "pre-qk" else 1.0
+    with torch.no_grad():
+        for block in blocks:
+            for mod in block.modules():
+                if isinstance(mod, nn.Linear):
+                    nn.init.trunc_normal_(
+                        mod.weight, std=INIT_STD, a=-2 * INIT_STD, b=2 * INIT_STD
+                    )
+                    nn.init.zeros_(mod.bias)
+                    if mup_scale != 1.0:
+                        mod.weight.mul_(mup_scale)
+                    if depth_scale != 1.0 and mod in (block.proj, block.fc2):
+                        mod.weight.mul_(depth_scale)
+                elif isinstance(mod, nn.LayerNorm):
+                    nn.init.ones_(mod.weight)
+                    nn.init.zeros_(mod.bias)
+                elif isinstance(mod, nn.RMSNorm):
+                    nn.init.ones_(mod.weight)
+
+
+def _init_pa_predictor(pred: Predictor) -> None:
+    """Match ``jepa._init_predictor`` for ``Predictor`` built alongside
+    ``PAEncoder``."""
+    lecun = {id(pred.embed), id(pred.out)}
+    for mod in pred.modules():
+        if isinstance(mod, nn.Linear):
+            std = 1 / math.sqrt(mod.in_features) if id(mod) in lecun else INIT_STD
+            nn.init.trunc_normal_(mod.weight, std=std, a=-2 * std, b=2 * std)
+            nn.init.zeros_(mod.bias)
+        elif isinstance(mod, nn.LayerNorm):
+            nn.init.ones_(mod.weight)
+            nn.init.zeros_(mod.bias)
+    nn.init.trunc_normal_(
+        pred.mask_token, std=INIT_STD, a=-2 * INIT_STD, b=2 * INIT_STD
+    )
+
+
 def build(
     conf: RunConf,
     *,
@@ -359,28 +669,89 @@ def build(
     pred_blocks: int = PRED_BLOCKS,
     layer_scale: float | None = None,
     linear_pred: bool = False,
+    norm: str = "pre",
+    enc_width: int | None = None,
+    enc_blocks: int | None = None,
 ) -> JEPAModules:
-    """PA of ``conf`` (the anchor's config) on ``conf.device``: ``build_jepa``
-    of ``seed`` ($d$ = ``TOKEN_DIM``, the fixed $R$ unused), its encoder's
-    embedding replaced by ``MuEmbed`` drawn from ``seed +
-    fnd_jepa.EMBED_SEED`` (module docstring). With ``layer_scale`` set, each
-    encoder block gets learnable per-channel LayerScale parameters ``ls1`` /
-    ``ls2`` initialized to ``layer_scale``. With ``linear_pred``, the predictor
-    is replaced by ``LinearKoopmanPredictor``."""
-    m, t = conf.model, conf.data.tours
-    mods = build_jepa(conf, seed=seed, token_dim=TOKEN_DIM, proj="fixed",
-                      pred_width=pred_width, pred_blocks=pred_blocks)  # fmt: skip
+    """PA of ``conf`` (the anchor's config) on ``conf.device``: with
+    ``norm='pre'`` and default block count ``4 * conf.model.blocks``, wraps
+    ``build_jepa`` of ``seed`` (exact v1 backward compatibility); otherwise
+    builds ``PAEncoder`` with ``PANormBlock`` of ``norm`` (``NORMS``), width
+    ``enc_width``, and ``enc_blocks`` total blocks. The encoder's embedding is
+    ``MuEmbed`` drawn from ``seed + fnd_jepa.EMBED_SEED``. With ``layer_scale``
+    set, each encoder block gets learnable per-channel LayerScale parameters
+    ``ls1`` / ``ls2`` initialized to ``layer_scale``. With ``linear_pred``, the
+    predictor is replaced by ``LinearKoopmanPredictor``.
+
+    Raises:
+        ValueError: ``norm`` is not of ``NORMS``, ``enc_width < 1``,
+            ``enc_blocks < 1``, or ``model.arch != 'vit'``.
+    """
+    if norm not in NORMS:
+        raise ValueError(f"norm is one of {list(NORMS)}, not {norm!r}")
+    if enc_blocks is not None and enc_blocks < 1:
+        raise ValueError(f"enc_blocks must be >= 1, got {enc_blocks}")
+    eff = resolve_conf(conf, enc_width)
+    m, t = eff.model, eff.data.tours
+    if m.arch != "vit":
+        raise ValueError(f"the PA's encoder is the ViT, not {m.arch!r}")
     times, grid = t.frames // fnd_jepa.TUBELET, t.size // m.patch
+    total_blocks = 4 * m.blocks if enc_blocks is None else enc_blocks
+    dev = torch.device(eff.device)
+    embed_norm = nn.RMSNorm(m.width, eps=RMS_EPS) if norm == "peri" else None
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed + fnd_jepa.EMBED_SEED)
-        embed = MuEmbed(dim_in=TOKEN_DIM, times=times, grid=grid, dim=m.width)
+        embed = MuEmbed(
+            dim_in=TOKEN_DIM, times=times, grid=grid, dim=m.width, norm=embed_norm
+        )
         std = 1 / math.sqrt(TOKEN_DIM)
         nn.init.trunc_normal_(embed.proj.weight, std=std, a=-2 * std, b=2 * std)
         nn.init.zeros_(embed.proj.bias)
-    dev = torch.device(conf.device)
-    encoder = mods.encoder
-    assert isinstance(encoder, TokenEncoder)  # build_jepa's
-    encoder.vit[0].embed = embed.to(dev)
+    if norm == "pre" and total_blocks == 4 * m.blocks:
+        mods = build_jepa(eff, seed=seed, token_dim=TOKEN_DIM, proj="fixed",
+                          pred_width=pred_width, pred_blocks=pred_blocks)  # fmt: skip
+        enc_mod = mods.encoder
+        assert isinstance(enc_mod, TokenEncoder)  # build_jepa's
+        enc_mod.vit[0].embed = embed.to(dev)
+        encoder: TokenEncoder | PAEncoder = enc_mod
+    else:
+        with torch.random.fork_rng(devices=[]):
+            blocks = [
+                PANormBlock(m.width, m.head_count, norm=norm)
+                for _ in range(total_blocks)
+            ]
+            # Re-seed before weight init so block 0's draws do not depend on total_blocks.
+            torch.manual_seed(seed)
+            _init_pa_parts(
+                blocks,
+                norm=norm,
+                total_blocks=total_blocks,
+                param=m.param,
+                width=m.width,
+            )
+            out_norm: nn.Module = (
+                nn.LayerNorm(m.width)
+                if norm == "pre"
+                else nn.Identity()
+                if norm == "hybrid"
+                else nn.RMSNorm(m.width, eps=RMS_EPS)
+            )
+            encoder = PAEncoder([PAViTPart(blocks, embed=embed, norm=out_norm)]).to(dev)
+            projection = FixedProj(gaussian_projection(TOKEN_DIM, m.width, R_SEED))
+            torch.manual_seed(seed + PREDICTOR_SEED)
+            predictor = Predictor(
+                width_in=m.width,
+                grid=grid,
+                dim=pred_width,
+                depth=pred_blocks,
+                out_dim=TOKEN_DIM,
+            )
+            _init_pa_predictor(predictor)
+        if m.param == "mup":
+            k = m.width / BASE_WIDTH
+            with torch.no_grad():
+                predictor.embed.weight.mul_(k**-0.5)
+        mods = JEPAModules(encoder, projection.to(dev), predictor.to(dev))
     if layer_scale is not None:
         for part in encoder.vit:
             for block in part.blocks:
@@ -398,10 +769,12 @@ def build(
 
 
 def _attend_pa(
-    block: Block, x: Tensor, heads: int, attn_mask: Tensor | None = None
+    block: Block | PANormBlock, x: Tensor, heads: int, attn_mask: Tensor | None = None
 ) -> Tensor:
     """``block``'s computation with optional general ``attn_mask`` and
     optional LayerScale parameters ``ls1`` / ``ls2``."""
+    if isinstance(block, PANormBlock):
+        return block.forward_masked(x, attn_mask)
     n, length, d = x.shape
     q, k, v = (
         block.qkv(block.norm1(x))
@@ -417,8 +790,8 @@ def _attend_pa(
     return x + (mlp_out * ls2 if ls2 is not None else mlp_out)
 
 
-def encode_pa(
-    mods: JEPAModules,
+def encode_encoder(
+    encoder: TokenEncoder | PAEncoder,
     tokens: Tensor,
     heads: int,
     keep: Tensor | None = None,
@@ -429,15 +802,12 @@ def encode_pa(
     final_ln: bool = True,
     again: bool = False,
 ) -> Tensor:
-    """PA encoder forward pass matching ``fnd_jepa.encode`` when ``causal=False``,
-    ``final_ln=True``, and no LayerScale is attached; adding causal temporal
-    masking ($t_q \\ge t_k$) when ``causal=True`` and omitting the final
-    token-wise ``LayerNorm`` when ``final_ln=False``."""
-    encoder = mods.encoder
-    assert isinstance(encoder, TokenEncoder)
+    """Forward pass of ``encoder`` (``TokenEncoder`` or ``PAEncoder``) on
+    ``tokens`` ``(B, |Ω|, 32)`` with optional ``keep`` ``(B, V)`` long and
+    ``valid`` ``(B, V)`` bool -> ``(B, |Ω| or V, enc_width)``."""
     parts = encoder.vit
     embed, norm = parts[0].embed, parts[-1].norm
-    assert embed is not None and norm is not None
+    assert embed is not None
     x = embed(tokens)
     total = x.shape[1]
     if keep is not None:
@@ -462,14 +832,45 @@ def encode_pa(
     again = again and torch.is_grad_enabled()
     for part in parts:
         for block in part.blocks:
-            assert isinstance(block, Block)
+            assert isinstance(block, (Block, PANormBlock))
             if again:
                 x = checkpoint(
                     _attend_pa, block, x, heads, attn_mask, use_reentrant=False
                 )
             else:
                 x = _attend_pa(block, x, heads, attn_mask)
-    return norm(x) if final_ln else x
+    return norm(x) if (final_ln and norm is not None) else x
+
+
+def encode_pa(
+    mods: JEPAModules,
+    tokens: Tensor,
+    heads: int,
+    keep: Tensor | None = None,
+    valid: Tensor | None = None,
+    *,
+    times: int = 4,
+    causal: bool = False,
+    final_ln: bool = True,
+    again: bool = False,
+) -> Tensor:
+    """PA encoder forward pass matching ``fnd_jepa.encode`` when ``causal=False``,
+    ``final_ln=True``, and no LayerScale is attached; adding causal temporal
+    masking ($t_q \\ge t_k$) when ``causal=True`` and omitting the final
+    token-wise norm when ``final_ln=False``."""
+    encoder = mods.encoder
+    assert isinstance(encoder, (TokenEncoder, PAEncoder))
+    return encode_encoder(
+        encoder,
+        tokens,
+        heads,
+        keep,
+        valid,
+        times=times,
+        causal=causal,
+        final_ln=final_ln,
+        again=again,
+    )
 
 
 def pa_terms(
@@ -590,16 +991,17 @@ def joint_terms(
     final_ln: bool = True,
     x_fut: Tensor | None = None,
     again: bool = False,
+    beta: float = 1.0,
 ) -> dict[str, Tensor]:
     r"""One step's loss (module docstring) of the stacks ``x`` u8 ``(B, 8, 3,
     S, S)`` with the dequantization ``u`` (as ``x``) and the VAE's noise
     ``eps`` ``(B, T, G, G, C)`` under the masks ``hidden`` ``(B, |Ω|)``:
-    ``loss`` $= -\mathcal{L} / D + L_{\mathrm{PA}}$, its terms ``elbo``
-    ($-\mathcal{L} / D$) and ``pa``; of ``tok_vae.neg_elbo`` ``nll``,
+    ``loss`` $= -\mathcal{L}_\beta / D + L_{\mathrm{PA}}$, its terms ``elbo``
+    ($-\mathcal{L}_\beta / D$) and ``pa``; of ``tok_vae.neg_elbo`` ``nll``,
     ``kl``, ``sq`` and ``kl_channels`` (a stack, or summed); detached,
     $\mu$ ``mu`` ``(B, T, G, G, C)`` and merged, PA's ``tokens`` ``(B, |Ω|,
     32)``; of ``pa_terms`` ``per`` and ``predictions`` (``again`` its)."""
-    v = tok_vae.neg_elbo(vae, x, u, eps)
+    v = tok_vae.neg_elbo(vae, x, u, eps, beta=beta)
     mu = v["mu"].detach()
     w = pullback_scale(vae) if pullback else None
     y = tok_vae.merge(mu * w if w is not None else mu)
@@ -644,6 +1046,7 @@ def joint_backward(
     x_fut: Tensor | None = None,
     again: bool = False,
     micro_batch: int | None = None,
+    beta: float = 1.0,
 ) -> dict[str, Tensor]:
     """Compute ``joint_terms`` and call ``backward()``, accumulating gradients
     over ``micro_batch``-sized chunks when ``micro_batch`` < ``len(x)``.
@@ -666,7 +1069,7 @@ def joint_backward(
         terms = joint_terms(
             vae, mods, x, u, eps, hidden, heads=heads, times=times,
             ell=ell, vis_weight=vis_weight, pullback=pullback, causal=causal,
-            final_ln=final_ln, x_fut=x_fut, again=again,
+            final_ln=final_ln, x_fut=x_fut, again=again, beta=beta,
         )  # fmt: skip
         terms["loss"].backward()
         return {k: terms[k].detach() for k in _STEP_KEYS}
@@ -679,7 +1082,7 @@ def joint_backward(
             vae, mods, x[s], u[s], eps[s], hidden[s], heads=heads, times=times,
             ell=None if ell is None else ell[s], vis_weight=vis_weight,
             pullback=pullback, causal=causal, final_ln=final_ln,
-            x_fut=None if x_fut is None else x_fut[s], again=again,
+            x_fut=None if x_fut is None else x_fut[s], again=again, beta=beta,
         )  # fmt: skip
         (terms["loss"] / chunks).backward()
         for k in _STEP_KEYS:
@@ -732,6 +1135,8 @@ def pa_val(
         masks = draw_extrap_masks(count, times, grid, gen)
     elif arm in ("F1", "Fs"):
         masks = draw_future_masks(count, times, grid, gen)
+    elif arm in ("G", "Gs"):
+        masks = draw_general_masks(count, times, grid, gen)
     elif arm in ("D1", "Ds"):
         # Dense causal 1-step-ahead eval mask: timesteps 1..times-1 are targets.
         m = torch.zeros(count, times, grid * grid, dtype=torch.bool)
@@ -768,6 +1173,7 @@ def val_rows(
     pullback: bool = False,
     causal: bool = False,
     final_ln: bool = True,
+    beta: float = 1.0,
 ) -> dict[str, Any]:
     """The numbers of ``val`` (module docstring), ``fnd_jepa.EVAL_BATCH``
     stacks at a time."""
@@ -798,13 +1204,19 @@ def val_rows(
         out = joint_terms(
             vae, mods, x, u, eps, hidden, heads=heads, times=times,
             ell=ell, pullback=pullback, causal=causal, final_ln=final_ln,
-            x_fut=x_fut,
+            x_fut=x_fut, beta=beta,
         )  # fmt: skip
         y = out["y_fut"] if x_fut is not None else out["tokens"]
         n = len(x)
         mse = (vae.decode(out["mu"]) - (x.float() + 0.5) / 256).square().mean()
-        row = [out["nll"] + out["kl"], out["nll"], out["kl"], mse]
-        sums += torch.stack([v.double().cpu() * n for v in row])
+        nll_d, kl_d = out["nll"].double(), out["kl"].double()
+        val_loss = (
+            nll_d
+            if beta == 0.0
+            else (nll_d + kl_d if beta == 1.0 else nll_d + beta * kl_d)
+        )
+        row = [val_loss, nll_d, kl_d, mse.double()]
+        sums += torch.stack([v.cpu() * n for v in row])
         kl_c += out["kl_channels"].double().cpu()
         count += n * (x.shape[1] // TUBELET) * g * g
         per.append(out["per"])
@@ -837,7 +1249,30 @@ def val_rows(
 # -- a run ----------------------------------------------------------------------
 
 
-def _mup_mults(mods: JEPAModules, width: int) -> dict[Tensor, float]:
+def encoder_width(mods: JEPAModules, enc_width: int | None = None) -> int:
+    """Return ``mods.encoder``'s actual output width, verifying ``enc_width``
+    against it when given.
+
+    Raises:
+        ValueError: ``mods.encoder`` has no ``PatchEmbed`` or ``enc_width``
+            disagrees with the encoder's actual width.
+    """
+    actual = next(
+        (
+            int(m.proj.out_features)
+            for m in mods.encoder.modules()
+            if isinstance(m, PatchEmbed)
+        ),
+        None,
+    )
+    if actual is None:
+        raise ValueError("cannot infer encoder width: no PatchEmbed in mods.encoder")
+    if enc_width is not None and enc_width != actual:
+        raise ValueError(f"enc_width {enc_width} does not match encoder width {actual}")
+    return actual
+
+
+def mup_mults(mods: JEPAModules, width: int) -> dict[Tensor, float]:
     """muP learning rate multipliers for both standard ``Predictor`` and
     ``LinearKoopmanPredictor``."""
     if not isinstance(mods.predictor, LinearKoopmanPredictor):
@@ -868,11 +1303,13 @@ def _optimizer(
     lr: float,
     *,
     pa_lr: float | None = None,
+    enc_width: int | None = None,
 ) -> torch.optim.AdamW:
     """One AdamW without weight decay of the VAE and PA, a group per
     ``(owner, mult)`` (muP's of PA, 1 of the VAE; ``pa_lr`` defaults to ``lr``)."""
     lr_pa = lr if pa_lr is None else pa_lr
-    mult = _mup_mults(mods, conf.model.width) if conf.model.param == "mup" else {}
+    width = encoder_width(mods, enc_width)
+    mult = mup_mults(mods, width) if conf.model.param == "mup" else {}
     by: dict[tuple[str, float], list[nn.Parameter]] = {}
     for p in vae.parameters():
         by.setdefault(("vae", 1.0), []).append(p)
@@ -921,6 +1358,10 @@ def train(
     causal: bool = False,
     layer_scale: float | None = None,
     final_ln: bool = True,
+    beta: float = 1.0,
+    norm: str = "pre",
+    enc_width: int | None = None,
+    enc_blocks: int | None = None,
 ) -> None:
     """Learn the VAE of ``shape`` and PA together (module docstring) on the
     128 px data ``hires_data`` at ``root`` into ``out``: ``config.yaml``
@@ -934,7 +1375,9 @@ def train(
     encoder's blocks again in the backward (the same numbers, less memory).
 
     Raises:
-        ValueError: ``arm`` is not of ``ARMS``.
+        ValueError: ``arm`` is not of ``ARMS``, ``norm`` is not of ``NORMS``,
+            ``beta`` is negative or not finite, or ``enc_width``/``enc_blocks``
+            is invalid.
         FloatingPointError: A mean of ``train.jsonl`` is not finite.
     """
     # fnd_val reads jepa_eval, which imports jepa_iid: imported here
@@ -942,13 +1385,28 @@ def train(
 
     if arm not in ARMS:
         raise ValueError(f"arm is one of {list(ARMS)}, not {arm!r}")
+    if norm not in NORMS:
+        raise ValueError(f"norm is one of {list(NORMS)}, not {norm!r}")
+    if not (0.0 <= beta < math.inf):
+        raise ValueError(f"beta must be finite and >= 0, got {beta!r}")
+    if enc_blocks is not None and enc_blocks < 1:
+        raise ValueError(f"enc_blocks must be >= 1, got {enc_blocks}")
+    conf = resolve_conf(conf, enc_width)
     mb = batch if micro_batch is None else micro_batch
     if mb <= 0 or batch % mb != 0:
         raise ValueError(f"micro_batch must be a positive divisor of {batch}, not {mb}")
     dev = torch.device(conf.device)
     t, m = conf.data.tours, conf.model
     times, grid = t.frames // fnd_jepa.TUBELET, t.size // m.patch
+    total_blocks = 4 * m.blocks if enc_blocks is None else enc_blocks
     heads, seed, stamps = m.head_count, conf.seed, ckpt_steps(steps)
+    lookahead = arm == "Ls"
+    linear_pred = arm in ("D1", "Ds", "Ls")
+    causal_eff = causal or arm in ("D1", "Ds")
+    scaled = arm in ("Es", "Fs", "Ds", "Ls", "Gs")
+    extrap = arm in ("E1", "Es")
+    future = arm in ("F1", "Fs")
+    general = arm in ("G", "Gs")
     data = hires_conf(to_dict(conf), hires_data, conf.device)
     val = pa_val(root, data, arm, times=times, grid=grid,
                  count=VAL_COUNT if val_count is None else val_count,
@@ -966,13 +1424,17 @@ def train(
         "loss": "neg_elbo / D + pa (mu detached)",
         "lr": lr,
         "pa_lr": lr if pa_lr is None else pa_lr,
-        "s_max": s_max if arm in ("Es", "Fs", "Ds", "Ls") else 1,
+        "s_max": s_max if scaled else 1,
         "vis_weight": vis_weight,
         "pullback": pullback,
-        "causal": causal or arm in ("D1", "Ds"),
+        "causal": causal_eff,
         "layer_scale": layer_scale,
         "final_ln": final_ln,
-        "linear_pred": arm in ("D1", "Ds", "Ls"),
+        "linear_pred": linear_pred,
+        "beta": beta,
+        "norm": norm,
+        "enc_width": m.width,
+        "enc_blocks": total_blocks,
         "steps": steps,
         "batch": batch,
         "micro_batch": mb,
@@ -996,25 +1458,24 @@ def train(
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.yaml").write_text(yaml.safe_dump(to_dict(conf), sort_keys=False))
     (out / "pa.json").write_text(json.dumps(settings, indent=1))
-    lookahead = arm == "Ls"
-    linear_pred = arm in ("D1", "Ds", "Ls")
-    causal_eff = causal or arm in ("D1", "Ds")
     vae = tok_vae.build(shape, seed=seed, device=conf.device, width=vae_width)
     mods = build(
         conf, seed=seed, pred_width=pred_width, pred_blocks=pred_blocks,
-        layer_scale=layer_scale, linear_pred=linear_pred,
+        layer_scale=layer_scale, linear_pred=linear_pred, norm=norm,
+        enc_width=m.width, enc_blocks=total_blocks,
     )  # fmt: skip
     lr_pa = lr if pa_lr is None else pa_lr
-    opt = _optimizer(vae, mods, conf, lr, pa_lr=lr_pa)
+    opt = _optimizer(vae, mods, conf, lr, pa_lr=lr_pa, enc_width=m.width)
     vae_params, pa_params = list(vae.parameters()), mods.parameters()
     units = Units(data, root, "all", seed=seed + DRAW_SEED)
     mask_gen = torch.Generator().manual_seed(seed + MASK_SEED)
     spacing_gen = torch.Generator().manual_seed(seed + SPACING_SEED)
     noise = torch.Generator(device=dev).manual_seed(seed + NOISE_SEED)
-    scaled = arm in ("Es", "Fs", "Ds", "Ls")
-    extrap = arm in ("E1", "Es")
-    future = arm in ("F1", "Fs")
-    timed = False if (extrap or future or linear_pred) else fnd_jepa.ARMS[arm].timed
+    timed = (
+        False
+        if (extrap or future or general or linear_pred)
+        else fnd_jepa.ARMS[arm].timed
+    )
     g = SIZE // shape.patch
     dense_mask = torch.zeros(batch, times, grid * grid, dtype=torch.bool)
     dense_mask[:, 1:] = True
@@ -1038,6 +1499,8 @@ def train(
             hidden = draw_extrap_masks(batch, times, grid, mask_gen)
         elif future:
             hidden = draw_future_masks(batch, times, grid, mask_gen)
+        elif general:
+            hidden = draw_general_masks(batch, times, grid, mask_gen)
         elif linear_pred:
             hidden = dense_mask_flat
         else:
@@ -1055,7 +1518,7 @@ def train(
                        modules={"vae": vae, **mods.modules()})  # fmt: skip
         row = val_rows(
             vae, mods, val, heads=heads, times=times, scaled=scaled,
-            pullback=pullback, causal=causal_eff, final_ln=final_ln,
+            pullback=pullback, causal=causal_eff, final_ln=final_ln, beta=beta,
         )  # fmt: skip
         val_log.write(
             json.dumps({"step": step, **row, "sec": time.monotonic() - start}) + "\n"
@@ -1092,7 +1555,7 @@ def train(
                 vae, mods, x, u, eps, hidden, heads=heads, times=times,
                 ell=ell_dev, vis_weight=vis_weight, pullback=pullback,
                 causal=causal_eff, final_ln=final_ln, x_fut=x_fut_dev,
-                again=checkpoint_blocks, micro_batch=mb,
+                again=checkpoint_blocks, micro_batch=mb, beta=beta,
             )  # fmt: skip
             norms = [_grad_norm(vae_params), _grad_norm(pa_params)]
             opt.step()
@@ -1130,12 +1593,19 @@ def load(
     d["device"] = device
     conf = from_dict(d)
     settings = json.loads((run / "pa.json").read_text())
+    norm = str(settings.get("norm", "pre"))
+    enc_width_raw = settings.get("enc_width")
+    enc_width = None if enc_width_raw is None else int(enc_width_raw)
+    enc_blocks_raw = settings.get("enc_blocks")
+    enc_blocks = None if enc_blocks_raw is None else int(enc_blocks_raw)
+    conf = resolve_conf(conf, enc_width)
     v, p = settings["vae"], settings["predictor"]
     vae = TubeletVAE(Shape(**v["shape"]), v["width"])
     mods = build(
         conf, seed=conf.seed, pred_width=p["width"], pred_blocks=p["blocks"],
         layer_scale=settings.get("layer_scale"),
         linear_pred=bool(settings.get("linear_pred", False)),
+        norm=norm, enc_width=enc_width, enc_blocks=enc_blocks,
     )  # fmt: skip
     ckpt.load_eval(path, {"vae": vae, **mods.modules()})
     for mod in mods.modules().values():
@@ -1147,7 +1617,7 @@ def _check_size(x: Tensor) -> None:
     if x.shape[-1] != SIZE:
         raise ValueError(
             f"the VAE reads stacks of {SIZE} px, not {x.shape[-1]}: "
-            "fnd_dyn encode --hires-data <the 128 px data_version>"
+            "pass --hires-data <the 128 px data_version>"
         )
 
 
@@ -1211,6 +1681,90 @@ def vae_fn(arg: str, device: str) -> Callable[[Tensor], Tensor]:
     return fn
 
 
+def vae_halves(arg: str, device: str) -> HalfFn:
+    r"""``fnd_guard now``'s half-view code factory for the VAE tokens
+    (``--hires-data``): maps 128 px stacks u8 ``(B, 8, 3, S, S)`` and ``half``
+    to ``float32 (B, 128 * 32)`` keeping only the ``half_keep(half)`` token
+    positions (strictly zero leakage from the opposite half because the
+    tubelet VAE is closed within each tubelet).
+
+    Raises:
+        ValueError: (of a call) Stacks are not ``SIZE`` px or ``half`` is
+            unknown.
+    """
+    from exp.vision.fnd_guard import HALVES, half_keep
+
+    conf, settings, vae, _ = load(Path(arg), device)
+    times = int(settings.get("times", conf.data.tours.frames // fnd_jepa.TUBELET))
+    grid = int(settings.get("grid", conf.data.tours.size // conf.model.patch))
+    pullback = bool(settings.get("pullback", False))
+    keeps = {
+        h: half_keep(h, (times, grid, grid)).flatten().nonzero().squeeze(1).to(device)
+        for h in HALVES
+    }
+
+    @torch.no_grad()
+    def fn(x: Tensor, half: str) -> Tensor:
+        _check_size(x)
+        if half not in keeps:
+            raise ValueError(f"no half {half!r} (of {HALVES})")
+        idx = keeps[half]
+        out = [
+            _vae_tokens(vae, c.to(device), pullback=pullback)[:, idx].flatten(1)
+            for c in x.split(fnd_jepa.EVAL_BATCH)
+        ]
+        return torch.cat(out).float()
+
+    return fn
+
+
+def h_halves(arg: str, device: str) -> HalfFn:
+    r"""``fnd_guard now``'s half-view code factory for the PA encoder
+    (``--hires-data``): maps 128 px stacks u8 ``(B, 8, 3, S, S)`` and ``half``
+    to ``float32 (B, 128 * enc_width)`` by passing only ``half_keep(half)``
+    visible tokens through the PA encoder (strictly zero leakage from the
+    opposite half). Supports ``"<PA ckpt>,<VAE ckpt>"`` for ``init-h@vae``.
+
+    Raises:
+        ValueError: (of a call) Stacks are not ``SIZE`` px or ``half`` is
+            unknown.
+    """
+    from exp.vision.fnd_guard import HALVES, half_keep
+
+    pa_path, _, vae_path = arg.partition(",")
+    conf, settings, vae, mods = load(Path(pa_path), device)
+    if vae_path:
+        vae = load(Path(vae_path), device)[2]
+    heads = conf.model.head_count
+    times = int(settings.get("times", conf.data.tours.frames // fnd_jepa.TUBELET))
+    grid = int(settings.get("grid", conf.data.tours.size // conf.model.patch))
+    pullback = bool(settings.get("pullback", False))
+    causal = bool(settings.get("causal", False))
+    final_ln = bool(settings.get("final_ln", True))
+    keeps = {
+        h: half_keep(h, (times, grid, grid)).flatten().nonzero().squeeze(1).to(device)
+        for h in HALVES
+    }
+
+    @torch.no_grad()
+    def fn(x: Tensor, half: str) -> Tensor:
+        _check_size(x)
+        if half not in keeps:
+            raise ValueError(f"no half {half!r} (of {HALVES})")
+        idx = keeps[half]
+        out: list[Tensor] = []
+        for c in x.split(fnd_jepa.EVAL_BATCH):
+            toks = _vae_tokens(vae, c.to(device), pullback=pullback)
+            keep = idx.expand(len(c), -1)
+            h = encode_pa(
+                mods, toks, heads, keep, times=times, causal=causal, final_ln=final_ln
+            )
+            out.append(h.flatten(1))
+        return torch.cat(out).float()
+
+    return fn
+
+
 STATE_HORIZONS = (0.0, 2.0, 4.0)  # log2(delta): 0.2 s, 0.8 s, 3.2 s ahead
 
 
@@ -1269,7 +1823,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
     ap.add_argument("--arm", choices=ARMS, required=True)
     ap.add_argument("--lr", type=float, required=True)
     ap.add_argument("--pa-lr", type=float, help="PA learning rate (default: --lr)")
-    ap.add_argument("--s-max", type=int, default=S_MAX, help="Es max tubelet spacing")
+    ap.add_argument(
+        "--s-max", type=int, default=S_MAX, help="Es/Gs max tubelet spacing"
+    )
     ap.add_argument("--vis-weight", type=float, default=0.0,
                     help="weight of visible-token reconstruction term")  # fmt: skip
     ap.add_argument("--pullback", action="store_true",
@@ -1280,6 +1836,14 @@ def main(argv: Sequence[str] | None = None) -> Path:
                     help="initial LayerScale on PA encoder residual branches")  # fmt: skip
     ap.add_argument("--no-final-ln", action="store_true",
                     help="omit final token-wise LayerNorm at PA encoder output")  # fmt: skip
+    ap.add_argument("--beta", type=float, default=1.0,
+                    help="KL weight in tubelet VAE negative ELBO")  # fmt: skip
+    ap.add_argument("--norm", choices=NORMS, default="pre",
+                    help="PA encoder normalization scheme")  # fmt: skip
+    ap.add_argument("--enc-width", type=int,
+                    help="PA encoder width (overrides config model.width)")  # fmt: skip
+    ap.add_argument("--enc-blocks", type=int,
+                    help="total PA encoder blocks (overrides 4 * model.blocks)")  # fmt: skip
     ap.add_argument("--steps", type=int, default=6000)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--micro-batch", type=int, help="gradient accumulation chunk size")
@@ -1310,7 +1874,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
           checkpoint_blocks=a.checkpoint_blocks, micro_batch=a.micro_batch,
           pa_lr=a.pa_lr, s_max=a.s_max, vis_weight=a.vis_weight,
           pullback=a.pullback, causal=a.causal, layer_scale=a.layer_scale,
-          final_ln=not a.no_final_ln)  # fmt: skip
+          final_ln=not a.no_final_ln, beta=a.beta, norm=a.norm,
+          enc_width=a.enc_width, enc_blocks=a.enc_blocks)  # fmt: skip
     return a.out
 
 

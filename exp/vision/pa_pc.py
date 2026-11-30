@@ -1,38 +1,43 @@
-r"""P3: Joint VAE -> PA learned by PC-ALM (``plans/vae-pa.md`` 4, 5).
+r"""P3: Joint VAE -> PA learned by PC-ALM (``plans/vae-pa.md`` 4, 5 and
+``plans/vae-pa-v2.md``).
 
 Topology (3 learning nodes + input, strictly local and asynchronous):
 
     inp (PAInput) -> vae (VAENode) -> pa_enc (PAEncoderNode) <-> pa_pred (PAPredictorNode)
 
-- ``VAENode``: one node enclosing the tubelet VAE and its ELBO. It computes
-  its own local ELBO gradient (``-ELBO / D``) and sends detached merged
-  tokens $\mu$ ``(B, 256, 32)`` forward on a unidirectional port. No credit
-  returns from PA to the VAE — "no gradient into the VAE" is enforced by the
-  node boundary itself. ``stats`` is emitted on learning updates only (when
-  the decoder runs).
-- ``PAEncoderNode``: owns ``encoder: TokenEncoder`` only (no reference to
-  ``Predictor``). Passes only the visible tokens through the ViT blocks,
-  scatters them back into fixed-shape ``(B, 256, w)`` with exact zeros at
-  hidden positions, and holds PC-ALM state $(r, \lambda)$ of shape
-  ``(B, 256, w)``. Relaxes $(r, \lambda)$ with credit $g$ from
-  ``PAPredictorNode`` via ``pc.functional.relax_`` and differentiates its
-  local energy $E = -\langle h_{\mathrm{ctx}}, \delta \rangle$ solely with
-  respect to its own encoder parameters when its ``LearnClock`` fires. As in
+- ``VAENode``: one node enclosing the tubelet VAE and its $\beta$-ELBO
+  (``--beta``, default 1.0). It computes its own local $\beta$-ELBO gradient
+  (``-ELBO_beta / D``) and sends detached merged tokens $\mu$ ``(B, 256, 32)``
+  forward on a unidirectional port. No credit returns from PA to the VAE —
+  "no gradient into the VAE" is enforced by the node boundary itself.
+  ``stats`` is emitted on learning updates only (when the decoder runs).
+- ``PAEncoderNode``: owns ``encoder: TokenEncoder | PAEncoder`` only (no
+  reference to ``Predictor``), supporting ``--norm`` (``pre``, ``peri``,
+  ``hybrid``, ``pre-qk``), ``--enc-width``, and ``--enc-blocks``. Passes only
+  the visible tokens through the ViT blocks, scatters them back into
+  fixed-shape ``(B, 256, enc_width)`` with exact zeros at hidden positions,
+  and holds PC-ALM state $(r, \lambda)$ of shape ``(B, 256, enc_width)``.
+  Relaxes $(r, \lambda)$ with credit $g$ from ``PAPredictorNode`` via
+  ``pc.functional.relax_`` and differentiates its local energy
+  $E = -\langle h_{\mathrm{ctx}}, \delta \rangle$ solely with respect to its
+  own encoder parameters when its ``LearnClock`` fires. As in
   ``mujou.pc.Layer``, it relays the target ``y`` (VAE $\mu$ tokens) and
   ``hidden`` mask in ``PAActivity`` so ``PAPredictorNode`` always pairs each
   ``h_ctx`` with the target of the exact same write without hop skew.
-- ``PAPredictorNode``: owns ``predictor: Predictor`` only. Pairs ``h_ctx``
-  with the carried target ``y`` and ``hidden`` mask, runs the predictor
-  blocks, and differentiates the masked L2 loss locally with respect to
-  detached ``h_ctx`` (sending exact credit $g_{\mathrm{in}}$ back to
-  ``PAEncoderNode``) and its own predictor parameters.
+- ``PAPredictorNode``: owns ``predictor: Predictor | LinearKoopmanPredictor``
+  only. Pairs ``h_ctx`` with the carried target ``y`` and ``hidden`` mask
+  (covering all ``pa.ARMS``, including v2 generalized masks ``G``/``Gs``),
+  runs the predictor, and differentiates the masked L2 loss locally with
+  respect to detached ``h_ctx`` (sending exact credit $g_{\mathrm{in}}$ back
+  to ``PAEncoderNode``) and its own predictor parameters.
 
 Under ``mujou.run_manually`` with default ``TimeConstants``
 (``tau.h=4e-3, tau.lam=2e-3, tau.r=4e-3``, ``period=2e-3``), 3 hops
 (``inp -> vae -> pa_enc -> pa_pred``) deliver exact BP credit to ``pa_enc``
 by step 5 (``learn_interval = 5 * period = 10 ms``), where all three nodes
 learn simultaneously from the pre-update weights. Checkpoints match
-``exp.vision.pa``'s format and load directly into ``pa.h_fn`` / ``pa.vae_fn``.
+``exp.vision.pa``'s format and load directly into ``pa.h_fn`` / ``pa.vae_fn``
+and ``pa.h_halves`` / ``pa.vae_halves``.
 """
 
 import argparse
@@ -53,7 +58,6 @@ from mujou.pc.optim import BoundOptimizer, Optimizer
 from mujou.time import Timestamp
 from mujou.types import Device
 from torch import Tensor
-from torch.utils.checkpoint import checkpoint
 
 import mujou
 from exp.lib import ckpt
@@ -77,7 +81,7 @@ from exp.vision.jepa import (
 )
 from exp.vision.jepa_iid import MASK_SEED, ckpt_steps, v16_config
 from exp.vision.models import Block
-from exp.vision.pa import S_MAX, SPACING_SEED, LinearKoopmanPredictor
+from exp.vision.pa import NORMS, S_MAX, SPACING_SEED, LinearKoopmanPredictor, PAEncoder
 from exp.vision.schema.model import HEAD_DIM
 from exp.vision.schema.run import RunConf
 from exp.vision.tok_vae import SHAPES, TUBELET, Shape, TubeletVAE
@@ -116,7 +120,7 @@ def _count(valid: Tensor, like: Tensor) -> tuple[Tensor, Tensor]:
 
 
 def _encode_tokens(
-    encoder: TokenEncoder,
+    encoder: TokenEncoder | PAEncoder,
     tokens: Tensor,
     heads: int,
     keep: Tensor | None = None,
@@ -127,39 +131,19 @@ def _encode_tokens(
     final_ln: bool = True,
     again: bool = False,
 ) -> Tensor:
-    """Run ``encoder``'s ViT blocks on tokens (mirrors ``pa.encode_pa``
-    without needing a ``JEPAModules`` wrapper)."""
-    parts = encoder.vit
-    embed, norm = parts[0].embed, parts[-1].norm
-    assert embed is not None and norm is not None
-    x = embed(tokens)
-    total = x.shape[1]
-    if keep is not None:
-        x = take(x, keep)
-    attn_mask: Tensor | None
-    if causal:
-        per_t = total // times
-        pos = torch.arange(total, device=x.device)[None] if keep is None else keep
-        tok_t = pos // per_t
-        c_mask = tok_t[:, :, None] >= tok_t[:, None, :]
-        if valid is not None:
-            m = c_mask[:, None, :, :] & valid[:, None, None, :]
-            attn_mask = m | (~valid[:, None, :, None])
-        else:
-            attn_mask = c_mask[:, None, :, :]
-    else:
-        attn_mask = None if valid is None else valid[:, None, None, :]
-    again = again and torch.is_grad_enabled()
-    for part in parts:
-        for block in part.blocks:
-            assert isinstance(block, Block)
-            if again:
-                x = checkpoint(
-                    pa._attend_pa, block, x, heads, attn_mask, use_reentrant=False
-                )
-            else:
-                x = pa._attend_pa(block, x, heads, attn_mask)
-    return norm(x) if final_ln else x
+    """Run ``encoder``'s ViT blocks on tokens (delegates to
+    ``pa.encode_encoder``)."""
+    return pa.encode_encoder(
+        encoder,
+        tokens,
+        heads,
+        keep,
+        valid,
+        times=times,
+        causal=causal,
+        final_ln=final_ln,
+        again=again,
+    )
 
 
 # -- message specs --------------------------------------------------------------
@@ -395,12 +379,16 @@ class VAENode(Node):
         learn_interval: float | None,
         pullback: bool = False,
         lookahead: bool = False,
+        beta: float = 1.0,
         device: Device = "cpu",
     ) -> None:
         super().__init__(device=device, period=tau.period)
+        if not (0.0 <= beta < math.inf):
+            raise ValueError(f"beta must be finite and >= 0, got {beta!r}")
         self.vae = vae
         self._pullback = pullback
         self._lookahead = lookahead
+        self._beta = beta
         self.clock = pc.clock.LearnClock.of(
             tau, period=self.period, learn_interval=learn_interval
         )
@@ -507,7 +495,12 @@ class VAENode(Node):
             y = (x.to(dt) + u_clean) / LEVELS
             nll_b = torch.where(valid, gauss_nll(y, y_hat, self.vae.log_sigma), 0.0)
             kl_b = torch.where(valid, gauss_kl(mu, logvar).flatten(1).sum(1), 0.0)
-            elbo_b = (nll_b + kl_b) / self._d_vals
+            loss_b = (
+                nll_b
+                if self._beta == 0.0
+                else (nll_b + kl_b if self._beta == 1.0 else nll_b + self._beta * kl_b)
+            )
+            elbo_b = loss_b / self._d_vals
             energy = weight * elbo_b.sum()
             # Local autograd inside VAENode only (no graph crosses node ports).
             g_theta = list(
@@ -525,13 +518,14 @@ class VAENode(Node):
 
 
 class PAEncoderNode(Node):
-    """Level-2 PA encoder node: owns ``encoder`` (``TokenEncoder``) only,
-    encodes visible tokens (or all tokens causally for ``LinearKoopmanPredictor``),
-    and relaxes PC-ALM state $(r, \\lambda)$ using credit from ``PAPredictorNode``."""
+    """Level-2 PA encoder node: owns ``encoder`` (``TokenEncoder`` or
+    ``PAEncoder``) only, encodes visible tokens (or all tokens causally for
+    ``LinearKoopmanPredictor``), and relaxes PC-ALM state $(r, \\lambda)$ using
+    credit from ``PAPredictorNode``."""
 
     def __init__(
         self,
-        encoder: TokenEncoder,
+        encoder: TokenEncoder | PAEncoder,
         *,
         heads: int,
         times: int = 4,
@@ -820,10 +814,15 @@ def make_optimizers(
     warmup: int,
     steps: int,
     pa_lr: float | None = None,
+    enc_width: int | None = None,
 ) -> dict[str, Optimizer]:
-    """Per-node ``CosineAdamW`` matching ``pa.py``'s AdamW + muP + ``iid.lr_at``."""
+    """Per-node ``CosineAdamW`` matching ``pa.py``'s AdamW + muP + ``iid.lr_at``.
+
+    When ``enc_width`` is omitted, infers the actual width from ``mods.encoder``;
+    raises ``ValueError`` if an explicit ``enc_width`` disagrees with it."""
     lr_pa = lr if pa_lr is None else pa_lr
-    mult = pa._mup_mults(mods, conf.model.width) if conf.model.param == "mup" else {}
+    width = pa.encoder_width(mods, enc_width)
+    mult = pa.mup_mults(mods, width) if conf.model.param == "mup" else {}
     return {
         "vae": CosineAdamW(lr=lr, warmup=warmup, steps=steps),
         "pa_enc": CosineAdamW(lr=lr_pa, warmup=warmup, steps=steps, scale=mult),
@@ -854,12 +853,13 @@ class VAEPAPC(mujou.Network):
         vis_weight: float = 0.0,
         lookahead: bool = False,
         checkpoint_blocks: bool = False,
+        beta: float = 1.0,
         device: Device = "cpu",
     ) -> None:
         super().__init__()
         encoder = mods.encoder
         predictor = mods.predictor
-        assert isinstance(encoder, TokenEncoder)
+        assert isinstance(encoder, (TokenEncoder, PAEncoder))
         assert isinstance(predictor, (Predictor, LinearKoopmanPredictor))
         linear_pred = isinstance(predictor, LinearKoopmanPredictor)
         self.vae_mod = vae
@@ -890,6 +890,7 @@ class VAEPAPC(mujou.Network):
             learn_interval=learn_interval,
             pullback=pullback,
             lookahead=lookahead,
+            beta=beta,
             device=device,
         )
         self.pa_enc = PAEncoderNode(
@@ -956,6 +957,10 @@ def train(
     causal: bool = False,
     layer_scale: float | None = None,
     final_ln: bool = True,
+    beta: float = 1.0,
+    norm: str = "pre",
+    enc_width: int | None = None,
+    enc_blocks: int | None = None,
 ) -> None:
     """Learn VAE + PA jointly via PC-ALM (``VAEPAPC`` + ``mujou.run_manually``)
     on i.i.d. 128 px stacks, writing the exact same checkpoint/log layout as
@@ -964,16 +969,25 @@ def train(
 
     if arm not in ARMS:
         raise ValueError(f"arm is one of {list(ARMS)}, not {arm!r}")
+    if norm not in NORMS:
+        raise ValueError(f"norm is one of {list(NORMS)}, not {norm!r}")
+    if not (0.0 <= beta < math.inf):
+        raise ValueError(f"beta must be finite and >= 0, got {beta!r}")
+    if enc_blocks is not None and enc_blocks < 1:
+        raise ValueError(f"enc_blocks must be >= 1, got {enc_blocks}")
+    conf = pa.resolve_conf(conf, enc_width)
     dev = torch.device(conf.device)
     t, m = conf.data.tours, conf.model
     times, grid = t.frames // fnd_jepa.TUBELET, t.size // m.patch
+    total_blocks = 4 * m.blocks if enc_blocks is None else enc_blocks
     heads, seed, stamps = m.head_count, conf.seed, ckpt_steps(steps)
     lookahead = arm == "Ls"
     linear_pred = arm in ("D1", "Ds", "Ls")
     causal_eff = causal or arm in ("D1", "Ds")
-    scaled = arm in ("Es", "Fs", "Ds", "Ls")
+    scaled = arm in ("Es", "Fs", "Ds", "Ls", "Gs")
     extrap = arm in ("E1", "Es")
     future = arm in ("F1", "Fs")
+    general = arm in ("G", "Gs")
     data = hires_conf(to_dict(conf), hires_data, conf.device)
     val = pa.pa_val(
         root,
@@ -1012,6 +1026,10 @@ def train(
         "layer_scale": layer_scale,
         "final_ln": final_ln,
         "linear_pred": linear_pred,
+        "beta": beta,
+        "norm": norm,
+        "enc_width": m.width,
+        "enc_blocks": total_blocks,
         "steps": steps,
         "batch": batch,
         "warmup": warmup,
@@ -1033,10 +1051,14 @@ def train(
         pred_blocks=pred_blocks,
         layer_scale=layer_scale,
         linear_pred=linear_pred,
+        norm=norm,
+        enc_width=m.width,
+        enc_blocks=total_blocks,
     )
     opts = make_optimizers(
-        vae, mods, conf, lr=lr, warmup=warmup, steps=steps, pa_lr=pa_lr
-    )
+        vae, mods, conf, lr=lr, warmup=warmup, steps=steps, pa_lr=pa_lr,
+        enc_width=m.width,
+    )  # fmt: skip
     net = VAEPAPC(
         vae,
         mods,
@@ -1055,13 +1077,18 @@ def train(
         vis_weight=vis_weight,
         lookahead=lookahead,
         checkpoint_blocks=checkpoint_blocks,
+        beta=beta,
         device=conf.device,
     )
     units = Units(data, root, "all", seed=seed + DRAW_SEED)
     mask_gen = torch.Generator().manual_seed(seed + MASK_SEED)
     spacing_gen = torch.Generator().manual_seed(seed + SPACING_SEED)
     noise = torch.Generator(device=dev).manual_seed(seed + NOISE_SEED)
-    timed = False if (extrap or future or linear_pred) else fnd_jepa.ARMS[arm].timed
+    timed = (
+        False
+        if (extrap or future or general or linear_pred)
+        else fnd_jepa.ARMS[arm].timed
+    )
     g = pa.SIZE // shape.patch
     ones = torch.ones(batch, dtype=torch.bool, device=dev)
     zero_ell = torch.zeros(batch, dtype=torch.float64)
@@ -1086,6 +1113,8 @@ def train(
             hidden = pa.draw_extrap_masks(batch, times, grid, mask_gen)
         elif future:
             hidden = pa.draw_future_masks(batch, times, grid, mask_gen)
+        elif general:
+            hidden = pa.draw_general_masks(batch, times, grid, mask_gen)
         elif linear_pred:
             hidden = dense_mask_flat
         else:
@@ -1116,6 +1145,7 @@ def train(
             pullback=pullback,
             causal=causal_eff,
             final_ln=final_ln,
+            beta=beta,
         )
         val_log.write(
             json.dumps({"step": step, **row, "sec": time.monotonic() - start}) + "\n"
@@ -1216,6 +1246,10 @@ def main(argv: Sequence[str] | None = None) -> Path:
     ap.add_argument("--causal", action="store_true")
     ap.add_argument("--layer-scale", type=float)
     ap.add_argument("--no-final-ln", action="store_true")
+    ap.add_argument("--beta", type=float, default=1.0)
+    ap.add_argument("--norm", choices=NORMS, default="pre")
+    ap.add_argument("--enc-width", type=int)
+    ap.add_argument("--enc-blocks", type=int)
     ap.add_argument("--steps", type=int, default=6000)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--warmup", type=int, default=1000)
@@ -1261,6 +1295,10 @@ def main(argv: Sequence[str] | None = None) -> Path:
         causal=a.causal,
         layer_scale=a.layer_scale,
         final_ln=not a.no_final_ln,
+        beta=a.beta,
+        norm=a.norm,
+        enc_width=a.enc_width,
+        enc_blocks=a.enc_blocks,
     )
     return a.out
 

@@ -142,6 +142,71 @@ class TestRows:
         assert "num_b_s" in row["sets"]["zurich"] and "num" in row["sets"]["val"]
         assert len(row["sets"]["zurich"]["num_b"]) == 2
 
+    @pytest.mark.parametrize("direction", ["future", "past"])
+    def test_three_layer_gru_row_and_cli(self, direction, tmp_path, monkeypatch):
+        from exp.vision.fnd_dyn import FndConf, main
+
+        conf = GRUConf(
+            width=8, window=8, burn=2, lags=(1, 2), batch=16, patience=1, max_epochs=2
+        )
+        sets = {
+            n: seq_set(
+                s.w,
+                (s.bounds[1:] - s.bounds[:-1]).tolist(),
+                conf.margin,
+                200,
+                shifted=n in ("rec", "zurich"),
+            )
+            for n, s in _ou_sets(0.5).items()
+        }
+        row = gru_rows(sets, direction, 3, 11, conf, CPU)
+        assert row["layers"] == 3 and row["dir"] == direction
+        z = row["sets"]["zurich"]
+        for key in ("num_b", "copy_b", "clim_b"):
+            vals = torch.tensor(z[key])
+            assert vals.shape[0] == 2 and torch.isfinite(vals).all()
+            assert (vals > 0).all()
+
+        # CLI `gru --layers 3` writes finite results with layers=3.
+        save_sets(tmp_path / "codes" / "pca.pt", sets, {"code": "pca", "key": "k"})
+        monkeypatch.setattr(fnd_dyn, "FndConf", lambda: FndConf(gru=conf))
+        target = main(
+            [
+                "gru",
+                "--out",
+                str(tmp_path),
+                "--code",
+                "pca",
+                "--layers",
+                "3",
+                "--dir",
+                direction,
+                "--seed",
+                "0",
+                "--device",
+                "cpu",
+            ]
+        )
+        rows = json.loads(target.read_text())
+        assert len(rows) == 1 and rows[0]["layers"] == 3 and rows[0]["dir"] == direction
+        for key in ("num_b", "copy_b", "clim_b"):
+            assert torch.isfinite(torch.tensor(rows[0]["sets"]["zurich"][key])).all()
+
+    def test_same_frames_public_export(self, tmp_path):
+        root = tours_with_zurich(tmp_path / "d")
+        vid = videos(root)[0]
+        r_lo = fnd_dyn.same_frames(root, None, vid)
+        assert len(r_lo) == len(U8Reader(root / vid))
+        hi = write_data(
+            tmp_path / "hi",
+            {
+                v: enlarged(U8Reader(root / v)[0 : len(U8Reader(root / v))])
+                for v in videos(root)
+            },
+        )
+        r_hi = fnd_dyn.same_frames(root, hi, vid)
+        assert r_hi[0:1].shape[-1] == 2 * r_lo[0:1].shape[-1] and len(r_hi) == len(r_lo)
+
     def test_sets_round_trip(self, tmp_path):
         sets = _ou_sets(0.5)
         save_sets(tmp_path / "x.pt", sets, {"code": "pca"})

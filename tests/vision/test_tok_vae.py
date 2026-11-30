@@ -148,3 +148,63 @@ class TestElbo:
         per = 0.5 * (mu0**2 + math.exp(lv0) - 1 - lv0) * 2 * 2 * 2 * 2  # B T G G
         torch.testing.assert_close(out["kl_channels"],
                                    torch.full((8,), per, dtype=torch.float64))  # fmt: skip
+
+    @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0, 2.5])
+    def test_beta_elbo_by_hand_and_beta_one_exact_match(self, beta):
+        shape = SHAPES["t8c8"]
+        mu0, lv0, b = 0.3, -0.5, 0.25
+        vae = constant_vae(shape, mu0, lv0, b)
+        x = torch.full((2, 4, 3, 16, 16), 100, dtype=torch.uint8)
+        u = torch.full(x.shape, 0.5, dtype=torch.float64)
+        eps = torch.zeros(2, 2, 2, 2, 8, dtype=torch.float64)
+        with torch.no_grad():
+            base = neg_elbo(vae, x, u, eps)
+            out = neg_elbo(vae, x, u, eps, beta=beta)
+        p = 4 * 3 * 16 * 16
+        d = 2 * 2 * 2 * 8
+        sigma = 0.1
+        y = 100.5 / 256
+        nll = 0.5 * p * (y - b) ** 2 / sigma**2 + p * (
+            math.log(sigma) + 0.5 * math.log(2 * math.pi)
+        )
+        kl = d * 0.5 * (mu0**2 + math.exp(lv0) - 1 - lv0)
+        assert float(out["nll"]) == pytest.approx(nll, rel=1e-12)
+        assert float(out["kl"]) == pytest.approx(kl, rel=1e-12)
+        assert float(out["loss"]) == pytest.approx(nll + beta * kl, rel=1e-12)
+        assert torch.equal(out["kl_channels"], base["kl_channels"])
+        if beta == 1.0:
+            for k in base:
+                assert torch.equal(out[k], base[k]), k
+
+    @pytest.mark.parametrize("beta", [0.0, 2.5])
+    def test_beta_gradient_matches_weighted_sum(self, beta):
+        shape = SHAPES["t8c8"]
+        vae = build(shape, seed=1, device="cpu", width=WIDTH).double()
+        x = stacks(2, 4, 16, seed=3)
+        gen = torch.Generator().manual_seed(5)
+        u = torch.rand(x.shape, generator=gen, dtype=torch.float64)
+        eps = torch.randn(
+            2, 2, 2, 2, shape.channels, generator=gen, dtype=torch.float64
+        )
+        out = neg_elbo(vae, x, u, eps, beta=beta)
+        if beta == 0.0:
+            assert torch.equal(out["loss"], out["nll"])
+        g_got = torch.autograd.grad(
+            out["loss"], list(vae.parameters()), retain_graph=True
+        )
+        ref_loss = out["nll"] if beta == 0.0 else out["nll"] + beta * out["kl"]
+        g_want = torch.autograd.grad(ref_loss, list(vae.parameters()))
+        for a, b_g in zip(g_got, g_want, strict=True):
+            torch.testing.assert_close(a, b_g, rtol=1e-12, atol=1e-12)
+
+    @pytest.mark.parametrize(
+        "bad", [-1e-6, -1.0, float("nan"), float("inf"), float("-inf")]
+    )
+    def test_invalid_beta_rejected(self, bad):
+        shape = SHAPES["t8c8"]
+        vae = build(shape, seed=0, device="cpu", width=WIDTH)
+        x = stacks(1, 4, 16, seed=0)
+        u = torch.full(x.shape, 0.5)
+        eps = torch.zeros(1, 2, 2, 2, shape.channels)
+        with pytest.raises(ValueError, match="beta"):
+            neg_elbo(vae, x, u, eps, beta=bad)

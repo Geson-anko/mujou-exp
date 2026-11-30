@@ -30,20 +30,28 @@ from pathlib import Path
 import pytest
 import torch
 import yaml
+from torch.nn import functional as F
 
 from exp.lib import ckpt
 from exp.lib.synth_series import ou, white
-from exp.vision.compose import to_dict
+from exp.lib.tours.walking_tours import videos
+from exp.lib.video_io import U8Reader
+from exp.vision import fnd_guard, pa, tok_vae, width_eval
+from exp.vision.compose import from_dict, to_dict
 from exp.vision.fnd_guard import (
+    HALVES,
     PAIRS,
     ContentSet,
     HalfSets,
+    _pca_half_fn,
     content_sums,
     fidelity_of,
     half_keep,
     half_rows,
+    half_sets,
     jepa_halves,
     jepa_tokens,
+    main,
     noninferior,
     pixel_halves,
     time_r2,
@@ -57,8 +65,18 @@ from exp.vision.fnd_jepa import (
     load_fnd,
     time_r2 as jepa_time_r2,
 )
+from exp.vision.geom_eval import _sets_at
 from exp.vision.jepa import PRED_BLOCKS, PRED_WIDTH
+from exp.vision.schema.model import HEAD_DIM
+from tests.vision.test_fill_eval import TINY as FILL_TINY
 from tests.vision.test_fnd_jepa import FRAMES, GRID, SIZE, TIMES, conf_of, stacks
+from tests.vision.test_geom_eval import TINY, tours_with_zurich
+from tests.vision.test_hi128 import enlarged, write_data
+from tests.vision.test_jepa_eval import SPAN, conf_of as jepa_conf_of
+from tests.vision.test_pa import _outside_128, small_conf
+from tests.vision.test_stream_eval import EVERY
+from tests.vision.test_tok_vae import WIDTH, stacks as stacks_u8
+from tests.vision.test_width_eval import WTINY
 
 _F64 = torch.float64
 
@@ -297,3 +315,314 @@ class TestJepaCodes:
         assert code.shape == (3, TIMES * GRID * GRID // 2 * TOKEN_DIM)
         assert torch.equal(fn(changed_out, half), code)
         assert not torch.allclose(fn(changed_in, half), code)
+
+
+# -- v2: 128 px half_sets, pa halves, and now --hires-data --pca ----------------
+
+
+def _shrunk_pixel_halves(x: torch.Tensor, half: str) -> torch.Tensor:
+    """Area-average 2 x 2 downsampling followed by ``pixel_halves`` (recovers
+    the 64 px half pixels bit-for-bit on 2 x 2 enlarged frames)."""
+    down = F.avg_pool2d(x.flatten(0, 1).double(), 2).unflatten(0, x.shape[:2])
+    return pixel_halves(down.to(torch.uint8), half)
+
+
+def _proj_hires_halves(out_dim: int):
+    def factory(arg: str, device: str):
+        dev = torch.device(device)
+        cache: dict[int, torch.Tensor] = {}
+
+        def fn(x: torch.Tensor, half: str) -> torch.Tensor:
+            pix = _shrunk_pixel_halves(x, half).to(dev)
+            in_dim = pix.shape[1]
+            if in_dim not in cache:
+                gen = torch.Generator().manual_seed(17 + out_dim)
+                w = torch.randn(in_dim, out_dim, generator=gen) / math.sqrt(in_dim)
+                cache[in_dim] = w.to(dev)
+            return pix @ cache[in_dim]
+
+        return fn
+
+    return factory
+
+
+wide_hires_halves = _proj_hires_halves(16)  # > TINY.pca_dim (4)
+narrow_hires_halves = _proj_hires_halves(3)  # <= TINY.pca_dim (4), >= TINY.k (2)
+
+
+def _tiny_sets_and_ref(
+    conf, sets_dir, root, gconf, wconf, fconf, spacing, span, *, hires=None
+):
+    return width_eval.sets_and_ref(
+        conf, sets_dir, root, gconf, WTINY, FILL_TINY, EVERY, SPAN, hires=hires
+    )
+
+
+def _build_pa_pair_ckpts(
+    tmp_path: Path,
+    *,
+    shape_name: str,
+    norm: str,
+    enc_width: int = 128,
+    enc_blocks: int = 3,
+) -> tuple[Path, Path]:
+    """Save step-0 and perturbed step-t PA+VAE checkpoints in one run dir."""
+    conf = from_dict(small_conf())
+    shape = tok_vae.SHAPES[shape_name]
+    vae = tok_vae.build(shape, seed=1, device="cpu", width=WIDTH)
+    mods = pa.build(
+        conf,
+        seed=2,
+        norm=norm,
+        enc_width=enc_width,
+        enc_blocks=enc_blocks,
+        pred_width=64,
+        pred_blocks=1,
+    )
+    run = tmp_path / f"pa_{shape_name}_{norm}"
+    run.mkdir(parents=True)
+    (run / "config.yaml").write_text(yaml.safe_dump(to_dict(conf)))
+    settings = {
+        "vae": {
+            "shape": {
+                "name": shape.name,
+                "patch": shape.patch,
+                "channels": shape.channels,
+            },
+            "width": WIDTH,
+        },
+        "predictor": {"width": 64, "blocks": 1},
+        "times": 4,
+        "grid": 8,
+        "norm": norm,
+        "enc_width": enc_width,
+        "enc_blocks": enc_blocks,
+        "pullback": False,
+        "causal": False,
+        "final_ln": True,
+    }
+    (run / "pa.json").write_text(json.dumps(settings))
+    ck0 = ckpt.save_eval(
+        run, program="pa", group="iid", t=0.0, frame=0,
+        modules={"vae": vae, **mods.modules()},
+    )  # fmt: skip
+    gen = torch.Generator().manual_seed(77)
+    with torch.no_grad():
+        for p in (*vae.parameters(), *mods.parameters()):
+            p.add_(0.05 * torch.randn(p.shape, generator=gen, dtype=p.dtype))
+    ckt = ckpt.save_eval(
+        run, program="pa", group="iid", t=12.8, frame=128,
+        modules={"vae": vae, **mods.modules()},
+    )  # fmt: skip
+    return ck0, ckt
+
+
+class TestHiresHalfSets:
+    def test_hires_shrinkage_oracle_matches_lo_bit_for_bit_and_rejects_shift(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(fnd_guard, "sets_and_ref", _tiny_sets_and_ref)
+        root = tours_with_zurich(tmp_path / "d")
+        frames = {
+            v: U8Reader(root / v)[0 : len(U8Reader(root / v))] for v in videos(root)
+        }
+        hi = write_data(tmp_path / "hi", {v: enlarged(x) for v, x in frames.items()})
+        conf = replace(jepa_conf_of(), device="cpu")
+        sets_dir = tmp_path / "tlin"
+        _sets_at(sets_dir, conf, root, TINY)
+
+        want = half_sets(pixel_halves, conf, sets_dir, root, gconf=TINY)
+        got = half_sets(
+            _shrunk_pixel_halves, conf, sets_dir, root, gconf=TINY, hires=hi
+        )
+
+        assert torch.equal(got.blocks, want.blocks)
+        assert got.n_blocks == want.n_blocks
+        for split in ("ref", "train", "val", "eval"):
+            for half in HALVES:
+                assert len(want.codes[split][half]) > 0
+                assert torch.equal(got.codes[split][half], want.codes[split][half]), (
+                    split,
+                    half,
+                )
+
+        shifted = write_data(
+            tmp_path / "shift",
+            {v: enlarged(torch.cat([x[1:], x[-1:]])) for v, x in frames.items()},
+        )
+        with pytest.raises(ValueError, match="differ from the places"):
+            half_sets(
+                _shrunk_pixel_halves, conf, sets_dir, root, gconf=TINY, hires=shifted
+            )
+
+
+class TestPACodesHalves:
+    @pytest.mark.parametrize(
+        ("shape_name", "norm"),
+        [("t8c8", "pre"), ("t8c8", "peri"), ("t16c32", "hybrid"), ("t16c32", "pre-qk")],
+    )
+    def test_vae_and_h_halves_zero_leakage_and_comma_ckpt_init_h_at_vae(
+        self, tmp_path, shape_name, norm
+    ):
+        enc_w = 128
+        ck0, ckt = _build_pa_pair_ckpts(
+            tmp_path, shape_name=shape_name, norm=norm, enc_width=enc_w, enc_blocks=3
+        )
+        fn_vae = pa.vae_halves(str(ckt), "cpu")
+        fn_h = pa.h_halves(str(ckt), "cpu")
+        fn_h0 = pa.h_halves(str(ck0), "cpu")
+        fn_mix = pa.h_halves(f"{ck0},{ckt}", "cpu")
+        _, _, _, mods0 = pa.load(ck0, "cpu")
+        _, _, vaet, _ = pa.load(ckt, "cpu")
+
+        x = stacks_u8(2, 8, 128, seed=3)
+        y = stacks_u8(2, 8, 128, seed=11)
+        toks_t = tok_vae.tokens(vaet, x)
+
+        for half in HALVES:
+            out = _outside_128(half)
+            changed_out = torch.where(out, y, x)
+            changed_in = torch.where(out, x, y)
+
+            c_vae = fn_vae(x, half)
+            c_h = fn_h(x, half)
+            c_mix = fn_mix(x, half)
+            assert c_vae.shape == (2, 128 * 32)
+            assert c_h.shape == (2, 128 * enc_w)
+            assert c_mix.shape == (2, 128 * enc_w)
+
+            # Strict zero leakage from hidden half into visible half representation.
+            assert torch.equal(fn_vae(changed_out, half), c_vae), (norm, half)
+            assert torch.equal(fn_h(changed_out, half), c_h), (norm, half)
+            assert torch.equal(fn_mix(changed_out, half), c_mix), (norm, half)
+            assert not torch.allclose(fn_vae(changed_in, half), c_vae)
+            assert not torch.allclose(fn_h(changed_in, half), c_h)
+
+            # Comma-ckpt init-h@vae = step-0 encoder on step-t VAE tokens.
+            keep = half_keep(half).flatten().nonzero().squeeze(1).expand(2, -1)
+            with torch.no_grad():
+                want_mix = pa.encode_pa(
+                    mods0, toks_t, enc_w // HEAD_DIM, keep, times=4
+                ).flatten(1)
+            torch.testing.assert_close(c_mix, want_mix.float(), rtol=0, atol=0)
+            assert not torch.equal(c_mix, fn_h0(x, half))
+            assert not torch.equal(c_mix, c_h)
+
+        for fn in (fn_vae, fn_h):
+            with pytest.raises(ValueError, match="--hires-data"):
+                fn(x[..., :64, :64], "left")
+            with pytest.raises(ValueError, match="no half"):
+                fn(x, "middle")
+
+
+class TestNowCliHiresPca:
+    def test_pca_half_fn_passthrough_and_projection(self):
+        dev = torch.device("cpu")
+        ref = stacks_u8(20, 8, 32, seed=4)
+        raw_narrow = narrow_hires_halves("", "cpu")
+        wrapped_narrow = _pca_half_fn(raw_narrow, ref, d=4, seed=0, dev=dev)
+        for half in HALVES:
+            assert torch.equal(wrapped_narrow(ref[:3], half), raw_narrow(ref[:3], half))
+
+        raw_wide = wide_hires_halves("", "cpu")
+        wrapped_a = _pca_half_fn(raw_wide, ref, d=4, seed=0, dev=dev)
+        wrapped_b = _pca_half_fn(raw_wide, ref, d=4, seed=0, dev=dev)
+        for half in HALVES:
+            za = wrapped_a(ref[:3], half)
+            zb = wrapped_b(ref[:3], half)
+            assert za.shape == (3, 4) and torch.isfinite(za).all()
+            assert torch.equal(za, zb)
+
+    def test_cli_now_hires_and_pca_for_wide_and_narrow_codes_and_errors(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(fnd_guard, "sets_and_ref", _tiny_sets_and_ref)
+        monkeypatch.setattr(fnd_guard, "GeomConf", lambda: TINY)
+
+        root = tours_with_zurich(tmp_path / "d")
+        frames = {
+            v: U8Reader(root / v)[0 : len(U8Reader(root / v))] for v in videos(root)
+        }
+        hi = write_data(tmp_path / "hi", {v: enlarged(x) for v, x in frames.items()})
+        conf = replace(jepa_conf_of(), device="cpu")
+        run_dir = tmp_path / "cfg_run"
+        run_dir.mkdir()
+        (run_dir / "config.yaml").write_text(yaml.safe_dump(to_dict(conf)))
+        sets_dir = tmp_path / "tlin"
+        _sets_at(sets_dir, conf, root, TINY)
+        out_dir = tmp_path / "out"
+        me = "tests.vision.test_fnd_guard"
+
+        # Wide half code (> pca_dim=4) with --pca and --hires-root produces all 6 pairs.
+        target_wide = main(
+            [
+                "now",
+                "--config", str(run_dir),
+                "--sets", str(sets_dir),
+                "--out", str(out_dir),
+                "--root", str(root),
+                "--hires-root", str(hi),
+                "--places", "wide", f"{me}:wide_hires_halves", "",
+                "--pca",
+                "--device", "cpu",
+            ]
+        )  # fmt: skip
+        rows_wide = json.loads(target_wide.read_text())
+        assert len(rows_wide) == 6
+        assert {r["axis"] for r in rows_wide} == {"now", "future", "past"}
+        for r in rows_wide:
+            assert r["part"] == "half" and r["code"] == "wide"
+            for key in ("num_b", "copy_b", "clim_b"):
+                vals = torch.tensor(r[key])
+                assert torch.isfinite(vals).all() and (vals > 0).all()
+
+        # Narrow half code (<= pca_dim=4) with --pca passes through cleanly.
+        target_narrow = main(
+            [
+                "now",
+                "--config", str(run_dir),
+                "--sets", str(sets_dir),
+                "--out", str(out_dir),
+                "--root", str(root),
+                "--hires-root", str(hi),
+                "--places", "narrow", f"{me}:narrow_hires_halves", "",
+                "--pca",
+                "--device", "cpu",
+            ]
+        )  # fmt: skip
+        rows_narrow = json.loads(target_narrow.read_text())
+        assert len(rows_narrow) == 6
+        assert all(r["part"] == "half" and r["code"] == "narrow" for r in rows_narrow)
+
+        # --code pca with --hires-root / --hires-data raises ValueError.
+        with pytest.raises(ValueError, match="places"):
+            main(
+                [
+                    "now",
+                    "--config", str(run_dir),
+                    "--sets", str(sets_dir),
+                    "--out", str(out_dir),
+                    "--root", str(root),
+                    "--hires-root", str(hi),
+                    "--code", "pca",
+                    "--device", "cpu",
+                ]
+            )  # fmt: skip
+
+        # Both --code and --places, or neither, exits with SystemExit.
+        for bad_flags in (
+            ["--code", "pca", "--places", "wide", f"{me}:wide_hires_halves", ""],
+            [],
+        ):
+            with pytest.raises(SystemExit):
+                main(
+                    [
+                        "now",
+                        "--config", str(run_dir),
+                        "--sets", str(sets_dir),
+                        "--out", str(out_dir),
+                        "--root", str(root),
+                        "--device", "cpu",
+                        *bad_flags,
+                    ]
+                )  # fmt: skip

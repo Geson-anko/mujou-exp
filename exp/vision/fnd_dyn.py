@@ -157,6 +157,7 @@ __all__ = [
     "load_sets",
     "main",
     "rot_sets",
+    "same_frames",
     "save_sets",
     "stack_starts",
 ]
@@ -366,7 +367,7 @@ def encode_code(
     for role in ROLES:
         ws_, lengths = [], []
         for v in roles[role]:
-            reader = _same_frames(root, hires, v)
+            reader = same_frames(root, hires, v)
             starts = stack_starts(len(reader), t.frames, t.stride)
             ws_.append(encode_stacks(fn, lambda a, b, r=reader: r[a:b], starts, t.frames,
                                      t.stride, dev, wh.white, fconf.read))  # fmt: skip
@@ -377,7 +378,7 @@ def encode_code(
     starts = stack_starts(len(frames), t.frames, t.stride)
     src: Tensor | U8Reader = frames
     if hires is not None:
-        src = _same_frames(root, hires, t.held_out)
+        src = same_frames(root, hires, t.held_out)
     wz = encode_stacks(fn, lambda a, b: src[a:b], starts, t.frames, t.stride, dev,
                        wh.white, fconf.read)  # fmt: skip
     keep = cut_keep(ws.before, starts, (t.frames - 1) * t.stride, margin)
@@ -390,7 +391,7 @@ def encode_code(
     return target
 
 
-def _same_frames(root: Path, hires: Path | None, video: str) -> U8Reader:
+def same_frames(root: Path, hires: Path | None, video: str) -> U8Reader:
     """The frames of ``video`` from ``root``, or from ``hires`` if given.
 
     Raises:
@@ -404,6 +405,9 @@ def _same_frames(root: Path, hires: Path | None, video: str) -> U8Reader:
         raise ValueError(f"{video} has {len(hi)} frames at {hires}, {len(reader)} at "
                          f"{root}")  # fmt: skip
     return hi
+
+
+_same_frames = same_frames
 
 
 # -- the rows -----------------------------------------------------------------------

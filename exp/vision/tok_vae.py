@@ -188,14 +188,22 @@ def build(shape: Shape, *, seed: int, device: str, width: int = WIDTH) -> Tubele
     return vae.to(device)
 
 
-def neg_elbo(vae: TubeletVAE, x: Tensor, u: Tensor, eps: Tensor) -> dict[str, Tensor]:
+def neg_elbo(
+    vae: TubeletVAE, x: Tensor, u: Tensor, eps: Tensor, *, beta: float = 1.0
+) -> dict[str, Tensor]:
     r"""The mean over the stacks ``x`` u8 ``(B, n, 3, S, S)`` of $-\log N(y;
-    \hat y, \sigma^2 I)$ (``nll``), KL (``kl``), their sum (``loss``) and
-    $\lVert y - \hat y \rVert^2$ (``sq``), with $y$ = ``dequantize(x, u)``
-    and $z = \mu + e^{\ell/2} \odot$ ``eps`` ``(B, T, G, G, C)``; $\mu$
-    ``mu`` ``(B, T, G, G, C)`` (attached: the caller detaches it); and
-    detached each channel's KL summed over the batch's tokens
-    ``kl_channels`` ``(C,)``."""
+    \hat y, \sigma^2 I)$ (``nll``), KL (``kl``), their $\beta$-weighted sum
+    $-\log N + \beta\,\mathrm{KL}$ (``loss``) and $\lVert y - \hat y \rVert^2$
+    (``sq``), with $y$ = ``dequantize(x, u)`` and $z = \mu + e^{\ell/2} \odot$
+    ``eps`` ``(B, T, G, G, C)``; $\mu$ ``mu`` ``(B, T, G, G, C)`` (attached:
+    the caller detaches it); and detached each channel's raw (unweighted) KL
+    summed over the batch's tokens ``kl_channels`` ``(C,)``.
+
+    Raises:
+        ValueError: ``beta`` is negative or not finite.
+    """
+    if not (0.0 <= beta < math.inf):
+        raise ValueError(f"beta must be finite and >= 0, got {beta!r}")
     mu, logvar = vae.posterior(x)
     z = mu + (0.5 * logvar).exp() * eps
     y_hat = vae.decode(z)
@@ -204,7 +212,8 @@ def neg_elbo(vae: TubeletVAE, x: Tensor, u: Tensor, eps: Tensor) -> dict[str, Te
     kl_el = gauss_kl(mu, logvar)
     kl = kl_el.flatten(1).sum(1).mean()
     sq = (y - y_hat).square().flatten(1).sum(1).mean()
-    return {"loss": nll + kl, "nll": nll, "kl": kl, "sq": sq, "mu": mu,
+    loss = nll if beta == 0.0 else (nll + kl if beta == 1.0 else nll + beta * kl)
+    return {"loss": loss, "nll": nll, "kl": kl, "sq": sq, "mu": mu,
             "kl_channels": kl_el.detach().flatten(0, -2).sum(0)}  # fmt: skip
 
 

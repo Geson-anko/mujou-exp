@@ -12,26 +12,41 @@ from pathlib import Path
 import pytest
 import torch
 import yaml
+from torch import nn
 from torch.nn import functional as F
 
+from exp.lib import ckpt
 from exp.lib.video_io import U8Reader
 from exp.vision import fnd_jepa, tok_vae
 from exp.vision.compose import from_dict, to_dict
+from exp.vision.fnd_guard import HALVES, half_keep
 from exp.vision.fnd_jepa import encode
 from exp.vision.fnd_val import val_set
 from exp.vision.hi128 import hires_conf
 from exp.vision.iid import Units
+from exp.vision.jepa import Predictor
 from exp.vision.jepa_iid import v16_config
+from exp.vision.models import INIT_STD
 from exp.vision.pa import (
+    ARMS,
+    NORMS,
+    RMS_EPS,
     LinearKoopmanPredictor,
+    MuEmbed,
+    PAEncoder,
+    PANormBlock,
+    PAViTPart,
     _optimizer,
     build,
     draw_extrap_masks,
     draw_future_masks,
+    draw_general_masks,
     draw_lookahead,
     draw_tubelet_spaced,
+    encode_encoder,
     encode_pa,
     h_fn,
+    h_halves,
     joint_backward,
     joint_terms,
     load,
@@ -41,10 +56,12 @@ from exp.vision.pa import (
     pullback_scale,
     state_fn,
     vae_fn,
+    vae_halves,
+    val_rows,
 )
 from exp.vision.schema import RunConf
 from exp.vision.schema.data import DataConf, ToursConf
-from exp.vision.schema.model import ModelConf
+from exp.vision.schema.model import BASE_WIDTH, HEAD_DIM, ModelConf
 from tests.vision.test_hi128 import LENGTHS, LO, enlarged, lo_frames, write_data
 from tests.vision.test_tok_vae import WIDTH, stacks
 
@@ -666,3 +683,737 @@ class TestRun:
         x = U8Reader(root / "Zurich")[0:8][None]
         assert state_fn(str(ck), "cpu")(x).shape == (1, 14336)
         assert state_fn(f"{first},{ck}", "cpu")(x).shape == (1, 14336)
+
+    def test_train_v2_gs_peri_beta_enc_scaling_and_halves_end_to_end(self, tmp_path):
+        root = tours_128(tmp_path / "d", n=32)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(yaml.safe_dump(small_conf()))
+        out = tmp_path / "run_v2"
+        main([
+            "--hires-data", root.name, "--root", str(root), "--shape", "t8c8",
+            "--arm", "Gs", "--norm", "peri", "--beta", "2.0",
+            "--enc-width", "128", "--enc-blocks", "3",
+            "--lr", "1e-3", "--s-max", "2",
+            "--pred-width", "64", "--pred-blocks", "1",
+            "--steps", "2", "--batch", "4", "--warmup", "1",
+            "--vae-width", str(WIDTH), "--val-count", "4", "--held-count", "6",
+            "--log-every", "1", "--config", str(cfg), "--device", "cpu",
+            "--out", str(out),
+        ])  # fmt: skip
+        settings = json.loads((out / "pa.json").read_text())
+        assert settings["arm"] == "Gs"
+        assert settings["norm"] == "peri"
+        assert settings["beta"] == 2.0
+        assert settings["enc_width"] == 128
+        assert settings["enc_blocks"] == 3
+        rows = [json.loads(r) for r in (out / "val.jsonl").read_text().splitlines()]
+        assert [r["step"] for r in rows] == [0, 2]
+        for r in rows:
+            assert all(math.isfinite(r[k]) for k in ("val_loss", "val_mse", "val_rel"))
+            assert r["val_loss"] == pytest.approx(
+                r["val_nll"] + 2.0 * r["val_kl"], rel=1e-6
+            )
+
+        first, ck = (
+            sorted((out / "ckpt").iterdir())[0],
+            sorted((out / "ckpt").iterdir())[-1],
+        )
+        assert first != ck
+        conf_l, _, vae_t, mods_t = load(ck, "cpu")
+        assert isinstance(mods_t.encoder, PAEncoder)
+        assert sum(len(p.blocks) for p in mods_t.encoder.vit) == 3
+        assert conf_l.model.width == 128
+
+        x = U8Reader(root / "Zurich")[0:8][None]
+        y = stacks(1, 8, 128, seed=99)
+        assert vae_fn(str(ck), "cpu")(x).shape == (1, 8192)
+        assert h_fn(str(ck), "cpu")(x).shape == (1, 256 * 128)
+        assert not torch.equal(
+            h_fn(f"{first},{ck}", "cpu")(x), h_fn(str(first), "cpu")(x)
+        )
+
+        fn_vae = vae_halves(str(ck), "cpu")
+        fn_h = h_halves(str(ck), "cpu")
+        fn_mix = h_halves(f"{first},{ck}", "cpu")
+        fn_first = h_halves(str(first), "cpu")
+        _, _, _, mods0 = load(first, "cpu")
+        toks_t = tok_vae.tokens(vae_t, x)
+
+        for half in HALVES:
+            outside = _outside_128(half)
+            changed_out = torch.where(outside, y, x)
+            changed_in = torch.where(outside, x, y)
+            c_vae = fn_vae(x, half)
+            c_h = fn_h(x, half)
+            c_mix = fn_mix(x, half)
+            assert c_vae.shape == (1, 128 * 32)
+            assert c_h.shape == (1, 128 * 128)
+            assert c_mix.shape == (1, 128 * 128)
+            # Zero leakage from hidden half into visible half representation.
+            assert torch.equal(fn_vae(changed_out, half), c_vae)
+            assert torch.equal(fn_h(changed_out, half), c_h)
+            assert torch.equal(fn_mix(changed_out, half), c_mix)
+            assert not torch.allclose(fn_vae(changed_in, half), c_vae)
+            assert not torch.allclose(fn_h(changed_in, half), c_h)
+            # Comma-ckpt init-h@vae mixes step-0 encoder with step-t VAE.
+            keep = half_keep(half).flatten().nonzero().squeeze(1)[None]
+            with torch.no_grad():
+                want_mix = encode_pa(
+                    mods0, toks_t, 128 // HEAD_DIM, keep, times=4
+                ).flatten(1)
+            torch.testing.assert_close(c_mix, want_mix.float(), rtol=0, atol=0)
+            assert not torch.equal(c_mix, fn_first(x, half))
+
+        for fn in (fn_vae, fn_h):
+            with pytest.raises(ValueError, match="--hires-data"):
+                fn(x[..., :64, :64], "left")
+            with pytest.raises(ValueError, match="no half"):
+                fn(x, "middle")
+
+
+# -- v2: generalized masks, principled norms, beta, and encoder scaling ---------
+
+
+def _outside_128(half: str) -> torch.Tensor:
+    """The pixels ``(8, 3, 128, 128)`` outside ``half``."""
+    m = torch.ones(8, 3, 128, 128, dtype=torch.bool)
+    h = 64
+    inside = {
+        "left": (..., slice(0, h)),
+        "right": (..., slice(h, None)),
+        "top": (..., slice(0, h), slice(None)),
+        "bottom": (..., slice(h, None), slice(None)),
+        "early": (slice(0, 4),),
+        "late": (slice(4, None),),
+    }
+    m[inside[half]] = False
+    return m
+
+
+def _classify_general_mask(m_tgg: torch.Tensor) -> str:
+    """Strictly classify one ``(T, g, g)`` bool mask into ``forward``,
+    ``backward``, ``tube``, ``invalid_temporal``, or ``invalid``."""
+    times, g, _ = m_tgg.shape
+    if torch.equal(m_tgg, m_tgg[:, :1, :1].expand_as(m_tgg)):
+        t_seq = m_tgg[:, 0, 0].tolist()
+        for k in range(1, times):
+            if t_seq == [False] * k + [True] * (times - k):
+                return "forward"
+            if t_seq == [True] * k + [False] * (times - k):
+                return "backward"
+        return "invalid_temporal"
+    if torch.equal(m_tgg, m_tgg[:1].expand_as(m_tgg)):
+        s = m_tgg[0]
+        area = int(s.sum())
+        lo = max(1, math.ceil(0.25 * g * g))
+        hi = min(g * g - 1, math.floor(0.75 * g * g))
+        if not (lo <= area <= hi):
+            return "invalid"
+        rows = s.any(1).nonzero().flatten().tolist()
+        cols = s.any(0).nonzero().flatten().tolist()
+        r0, r1 = rows[0], rows[-1]
+        c0, c1 = cols[0], cols[-1]
+        contiguous = rows == list(range(r0, r1 + 1)) and cols == list(range(c0, c1 + 1))
+        if contiguous and bool(s[r0 : r1 + 1, c0 : c1 + 1].all()):
+            if area == (r1 - r0 + 1) * (c1 - c0 + 1):
+                return "tube"
+    return "invalid"
+
+
+class TestGeneralMasks:
+    def test_all_three_modes_and_strictly_zero_middle_interpolation(self):
+        assert "G" in ARMS and "Gs" in ARMS
+        b, times, grid = 600, 4, 8
+        m = draw_general_masks(b, times, grid, torch.Generator().manual_seed(0))
+        m_dup = draw_general_masks(b, times, grid, torch.Generator().manual_seed(0))
+        assert torch.equal(m, m_dup)
+        assert m.shape == (b, times * grid * grid) and m.dtype == torch.bool
+        counts = m.sum(1)
+        assert int(counts.min()) > 0 and int(counts.max()) < times * grid * grid
+
+        by_tgg = m.reshape(b, times, grid, grid)
+        modes = [_classify_general_mask(by_tgg[i]) for i in range(b)]
+        assert set(modes) == {"forward", "backward", "tube"}
+        # Each of the 3 modes has p = 1/3 (mean 200, sd ~ 11.5 -> [140, 260] is > 5 sd).
+        for mode in ("forward", "backward", "tube"):
+            c = modes.count(mode)
+            assert 140 <= c <= 260, (mode, c)
+        # Forward and backward extrapolation cover every split k in {1, 2, 3}.
+        fwd_ks = {
+            int((~by_tgg[i, :, 0, 0]).sum())
+            for i, mode in enumerate(modes)
+            if mode == "forward"
+        }
+        bwd_ks = {
+            int(by_tgg[i, :, 0, 0].sum())
+            for i, mode in enumerate(modes)
+            if mode == "backward"
+        }
+        assert fwd_ks == {1, 2, 3}
+        assert bwd_ks == {1, 2, 3}
+        # Spatial tubes vary in area within [ceil(0.25 g^2), floor(0.75 g^2)].
+        tube_areas = {
+            int(by_tgg[i, 0].sum()) for i, mode in enumerate(modes) if mode == "tube"
+        }
+        assert min(tube_areas) >= 16 and max(tube_areas) <= 48 and len(tube_areas) > 3
+
+    def test_edge_cases_and_invalid_args(self):
+        gen = torch.Generator().manual_seed(1)
+        empty = draw_general_masks(0, 4, 8, gen)
+        assert empty.shape == (0, 256) and empty.dtype == torch.bool
+
+        small = draw_general_masks(60, 2, 2, gen)
+        assert small.shape == (60, 8)
+        modes = {_classify_general_mask(small[i].reshape(2, 2, 2)) for i in range(60)}
+        assert modes == {"forward", "backward", "tube"}
+
+        for bad_args in ((-1, 4, 8), (4, 1, 8), (4, 4, 1)):
+            with pytest.raises(ValueError):
+                draw_general_masks(*bad_args, gen)
+
+    @pytest.mark.parametrize("arm", ["G", "Gs"])
+    def test_pa_val_g_and_gs_use_general_masks(self, arm, tmp_path):
+        root = tours_128(tmp_path / "d", n=32)
+        conf = from_dict(small_conf())
+        hconf = hires_conf(to_dict(conf), root.name, "cpu")
+        val = pa_val(root, hconf, arm, times=4, grid=8, count=30, held=6)
+        assert val.masks.shape == (30, 256)
+        modes = {
+            _classify_general_mask(val.masks[i].reshape(4, 8, 8)) for i in range(30)
+        }
+        assert modes.issubset({"forward", "backward", "tube"}) and len(modes) == 3
+
+    @pytest.mark.parametrize("arm", ["G", "Gs"])
+    def test_g_and_gs_zero_hidden_leakage_and_zero_vae_grad(self, arm):
+        conf, vae, mods, (x, u, eps, _) = joint("t8c8", b=4)
+        gen = torch.Generator().manual_seed(17)
+        hidden = draw_general_masks(4, 4, 8, gen)
+        ell = torch.tensor([0.0, 1.0, 2.0, 3.0]) if arm == "Gs" else None
+        heads = conf.model.head_count
+
+        # Zero hidden-token leakage into PA predictions, loss, and encoder grads.
+        toks = torch.randn(4, 256, 32, generator=gen)
+        moved = torch.where(hidden[..., None], toks * 100.0 - 7.0, toks)
+        params = [p for p in mods.encoder.parameters() if p.requires_grad]
+        o0 = pa_terms(mods, toks, toks, hidden, heads=heads, times=4, ell=ell)
+        g0 = torch.autograd.grad(o0["loss"], params, materialize_grads=True)
+        o1 = pa_terms(mods, moved, toks, hidden, heads=heads, times=4, ell=ell)
+        g1 = torch.autograd.grad(o1["loss"], params, materialize_grads=True)
+        assert torch.equal(o0["predictions"], o1["predictions"])
+        assert torch.equal(o0["loss"].detach(), o1["loss"].detach())
+        for a, b_g in zip(g0, g1, strict=True):
+            assert torch.equal(a, b_g)
+
+        # Zero VAE gradient from PA loss.
+        out = joint_terms(vae, mods, x, u, eps, hidden, heads=heads, times=4, ell=ell)
+        out["pa"].backward()
+        assert all(p.grad is None for p in vae.parameters())
+        assert all(
+            p.grad is not None
+            for n, p in mods.encoder.named_parameters()
+            if not n.endswith((".norm.weight", ".norm.bias"))
+        )
+
+
+def _hand_block_forward(
+    block: PANormBlock,
+    x: torch.Tensor,
+    heads: int,
+    norm: str,
+    attn_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """Exact float64 mathematical oracle for ``PANormBlock`` with arbitrary
+    (including non-unit) ``RMSNorm`` weights."""
+    b, length, d = x.shape
+    dh = d // heads
+
+    def rms(t: torch.Tensor, mod: nn.Module | None) -> torch.Tensor:
+        assert isinstance(mod, nn.RMSNorm) and mod.weight is not None
+        return t * torch.rsqrt(t.square().mean(-1, keepdim=True) + RMS_EPS) * mod.weight
+
+    if norm == "peri":
+        h = rms(x, block.norm1)
+        q, k, v = block.qkv(h).reshape(b, length, 3, heads, dh).permute(2, 0, 3, 1, 4)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        y = x + rms(block.proj(attn.transpose(1, 2).reshape(b, length, d)), block.post1)
+        mlp = block.fc2(F.gelu(block.fc1(rms(y, block.norm2))))
+        return y + rms(mlp, block.post2)
+    if norm == "hybrid":
+        q, k, v = block.qkv(x).reshape(b, length, 3, heads, dh).permute(2, 0, 3, 1, 4)
+        q = rms(q, block.q_norm)
+        k = rms(k, block.k_norm)
+        v = rms(v, block.v_norm)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        y = x + block.proj(attn.transpose(1, 2).reshape(b, length, d))
+        mlp = block.fc2(F.gelu(block.fc1(y)))
+        return rms(y + mlp, block.ffn_norm)
+    if norm == "pre-qk":
+        h = rms(x, block.norm1)
+        q, k, v = block.qkv(h).reshape(b, length, 3, heads, dh).permute(2, 0, 3, 1, 4)
+        q, k = rms(q, block.q_norm), rms(k, block.k_norm)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        y = x + block.proj(attn.transpose(1, 2).reshape(b, length, d))
+        mlp = block.fc2(F.gelu(block.fc1(rms(y, block.norm2))))
+        return y + mlp
+    raise ValueError(f"unexpected norm {norm!r}")
+
+
+class TestPrincipledNorms:
+    @pytest.mark.parametrize("norm", ["peri", "hybrid", "pre-qk"])
+    @pytest.mark.parametrize("causal", [False, True])
+    def test_block_matches_hand_formula_float64(self, norm, causal):
+        dim, heads = 32, 4
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(13)
+            block = PANormBlock(dim, heads, norm=norm).double()
+        gen = torch.Generator().manual_seed(29)
+        with torch.no_grad():
+            for mod in block.modules():
+                if isinstance(mod, nn.RMSNorm) and mod.weight is not None:
+                    mod.weight.copy_(
+                        0.5
+                        + torch.rand(
+                            mod.weight.shape, generator=gen, dtype=torch.float64
+                        )
+                    )
+        x = torch.randn(2, 6, dim, generator=gen, dtype=torch.float64)
+        mask = (
+            torch.tril(torch.ones(6, 6, dtype=torch.bool))[None, None]
+            if causal
+            else None
+        )
+        with torch.no_grad():
+            got = block.forward_masked(x, mask)
+            want = _hand_block_forward(block, x, heads, norm, mask)
+        torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
+        if not causal:
+            with torch.no_grad():
+                assert torch.equal(block(x), got)
+
+    def test_hybrid_post_rmsnorm_and_qkv_vs_qk_norm_invariants(self):
+        dim, heads = 32, 4
+        gen = torch.Generator().manual_seed(41)
+        x = torch.randn(2, 8, dim, generator=gen, dtype=torch.float64)
+
+        # 1. Zero residual branches: peri and pre-qk are identity, hybrid is RMSNorm(x).
+        for norm in ("peri", "pre-qk", "hybrid"):
+            blk = PANormBlock(dim, heads, norm=norm).double()
+            with torch.no_grad():
+                for lin in (blk.proj, blk.fc2):
+                    lin.weight.zero_()
+                    lin.bias.zero_()
+                got = blk(x)
+            if norm == "hybrid":
+                want = F.rms_norm(x, (dim,), eps=RMS_EPS)
+                torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
+            else:
+                torch.testing.assert_close(got, x, rtol=1e-12, atol=1e-12)
+
+        # 2. Hybrid full block & encoder output has unit token RMS and identity final norm.
+        conf = from_dict(small_conf())
+        mods_h = build(conf, seed=3, norm="hybrid", enc_width=128, enc_blocks=2)
+        for m in mods_h.modules().values():
+            m.double()
+        toks = torch.randn(2, 256, 32, generator=gen, dtype=torch.float64)
+        with torch.no_grad():
+            h_ln = encode_pa(mods_h, toks, heads=2, times=4, final_ln=True)
+            h_no = encode_pa(mods_h, toks, heads=2, times=4, final_ln=False)
+        assert torch.equal(h_ln, h_no)
+        tok_rms = h_ln.square().mean(-1).sqrt()
+        assert (tok_rms > 1.0 - 1e-3).all() and (tok_rms <= 1.0 + 1e-12).all()
+
+        # 3. QKV-Norm (hybrid) vs QK-Norm (pre-qk): scaling V rows by 10x leaves hybrid
+        #    nearly invariant, whereas pre-qk scales attention output linearly by 10x;
+        #    scaling Q rows by 10x leaves BOTH nearly invariant.
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(5)
+            b_hyb = PANormBlock(dim, heads, norm="hybrid").double()
+            b_pqk = PANormBlock(dim, heads, norm="pre-qk").double()
+        with torch.no_grad():
+            for blk in (b_hyb, b_pqk):
+                blk.qkv.weight.copy_(
+                    0.5 * torch.randn(3 * dim, dim, generator=gen, dtype=torch.float64)
+                    if blk is b_hyb
+                    else b_hyb.qkv.weight
+                )
+                blk.qkv.bias.zero_()
+                blk.proj.weight.copy_(
+                    0.5 * torch.randn(dim, dim, generator=gen, dtype=torch.float64)
+                    if blk is b_hyb
+                    else b_hyb.proj.weight
+                )
+                blk.proj.bias.zero_()
+                blk.fc2.weight.zero_()
+                blk.fc2.bias.zero_()
+            base_hyb = b_hyb(x)
+            base_pqk = b_pqk(x)
+
+            # Scale V rows by 10x.
+            b_hyb.qkv.weight[2 * dim :].mul_(10.0)
+            b_pqk.qkv.weight[2 * dim :].mul_(10.0)
+            v10_hyb = b_hyb(x)
+            v10_pqk = b_pqk(x)
+            # Undo V scale, then scale Q rows by 10x.
+            b_hyb.qkv.weight[2 * dim :].div_(10.0)
+            b_pqk.qkv.weight[2 * dim :].div_(10.0)
+            b_hyb.qkv.weight[:dim].mul_(10.0)
+            b_pqk.qkv.weight[:dim].mul_(10.0)
+            q10_hyb = b_hyb(x)
+            q10_pqk = b_pqk(x)
+
+        torch.testing.assert_close(
+            v10_pqk - x, 10.0 * (base_pqk - x), rtol=1e-11, atol=1e-11
+        )
+        assert (v10_hyb - base_hyb).abs().max() < 1e-4
+        assert (q10_hyb - base_hyb).abs().max() < 1e-4
+        assert (q10_pqk - base_pqk).abs().max() < 1e-4
+
+    def test_peri_entry_norm_invariant(self):
+        conf = from_dict(small_conf())
+        gen = torch.Generator().manual_seed(11)
+        toks = torch.randn(2, 256, 32, generator=gen, dtype=torch.float64)
+        for norm in ("peri", "pre-qk"):
+            mods = build(conf, seed=0, norm=norm, enc_width=128, enc_blocks=2)
+            assert isinstance(mods.encoder, PAEncoder)
+            mods.encoder.double()
+            with torch.no_grad():
+                for part in mods.encoder.vit:
+                    for blk in part.blocks:
+                        assert isinstance(blk, PANormBlock)
+                        blk.proj.weight.zero_()
+                        blk.proj.bias.zero_()
+                        blk.fc2.weight.zero_()
+                        blk.fc2.bias.zero_()
+                embed = mods.encoder.vit[0].embed
+                assert isinstance(embed, MuEmbed)
+                raw = embed.proj(toks) + embed.pos
+                got = encode_pa(mods, toks, heads=2, times=4, final_ln=False)
+                want = F.rms_norm(raw, (128,), eps=RMS_EPS) if norm == "peri" else raw
+            torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
+
+    def test_pre_qk_depth_init_ratio_oracle(self):
+        conf = from_dict(small_conf())
+        m1 = build(conf, seed=7, norm="pre-qk", enc_width=128, enc_blocks=1)
+        m4 = build(conf, seed=7, norm="pre-qk", enc_width=128, enc_blocks=4)
+        assert isinstance(m1.encoder, PAEncoder) and isinstance(m4.encoder, PAEncoder)
+        b1 = m1.encoder.vit[0].blocks[0]
+        b4 = m4.encoder.vit[0].blocks[0]
+        assert isinstance(b1, PANormBlock) and isinstance(b4, PANormBlock)
+        torch.testing.assert_close(
+            b4.proj.weight.double(),
+            0.5 * b1.proj.weight.double(),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        torch.testing.assert_close(
+            b4.fc2.weight.double(), 0.5 * b1.fc2.weight.double(), rtol=1e-12, atol=1e-12
+        )
+        assert torch.equal(b4.qkv.weight, b1.qkv.weight)
+        # Verify INIT_STD factor is present (not bare 1/sqrt(2L)).
+        d_sp = small_conf()
+        d_sp["model"] |= {"width": BASE_WIDTH, "param": "sp"}
+        m_sp = build(
+            from_dict(d_sp), seed=0, norm="pre-qk", enc_width=256, enc_blocks=4
+        )
+        assert isinstance(m_sp.encoder, PAEncoder)
+        b_sp = m_sp.encoder.vit[0].blocks[0]
+        assert isinstance(b_sp, PANormBlock)
+        assert float(b_sp.proj.weight.detach().std()) < 2.0 * INIT_STD / math.sqrt(8)
+
+    @pytest.mark.parametrize("norm", list(NORMS))
+    def test_forward_backward_finite_and_zero_cross_sample_mixing(self, norm):
+        conf = from_dict(small_conf())
+        mods = build(conf, seed=2, norm=norm, enc_width=128, enc_blocks=3)
+        mods.encoder.double()
+        gen = torch.Generator().manual_seed(31)
+        x = torch.randn(3, 256, 32, generator=gen, dtype=torch.float64)
+        h = encode_pa(mods, x, heads=2, times=4)
+        assert torch.isfinite(h).all()
+        params = [p for p in mods.encoder.parameters() if p.requires_grad]
+        g_all = torch.autograd.grad(
+            h.square().mean(), params, retain_graph=True, materialize_grads=True
+        )
+        assert all(torch.isfinite(g).all() for g in g_all)
+        assert all(g.abs().sum() > 0 for g in g_all)
+
+        # Perturbing sample 1 must not move sample 0 or 2 outputs or sample-0 gradients.
+        x2 = x.clone()
+        x2[1] = x2[1] * 50.0 + 7.0
+        h2 = encode_pa(mods, x2, heads=2, times=4)
+        torch.testing.assert_close(h2[0], h[0], rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(h2[2], h[2], rtol=1e-12, atol=1e-12)
+        assert not torch.allclose(h2[1], h[1])
+        g_s0 = torch.autograd.grad(h[0].square().sum(), params, retain_graph=True)
+        g_s0_p = torch.autograd.grad(h2[0].square().sum(), params)
+        for a, b_g in zip(g_s0, g_s0_p, strict=True):
+            torch.testing.assert_close(a, b_g, rtol=1e-12, atol=1e-12)
+
+    @pytest.mark.parametrize("norm", list(NORMS))
+    @pytest.mark.parametrize("arm", ["G", "Gs"])
+    def test_zero_hidden_leakage_across_all_norms_and_general_masks(self, norm, arm):
+        conf = from_dict(small_conf())
+        mods = build(
+            conf,
+            seed=0,
+            norm=norm,
+            enc_width=128,
+            enc_blocks=2,
+            pred_width=64,
+            pred_blocks=1,
+        )
+        gen = torch.Generator().manual_seed(53)
+        hidden = draw_general_masks(4, 4, 8, gen)
+        ell = torch.tensor([0.0, 1.0, 2.0, 3.0]) if arm == "Gs" else None
+        x = torch.randn(4, 256, 32, generator=gen)
+        moved = torch.where(hidden[..., None], x * 100.0 - 7.0, x)
+        seen = torch.where(hidden[..., None], x, x + 1.0)
+        params = [p for p in mods.encoder.parameters() if p.requires_grad]
+
+        o0 = pa_terms(mods, x, x, hidden, heads=2, times=4, ell=ell)
+        g0 = torch.autograd.grad(o0["loss"], params, materialize_grads=True)
+        o1 = pa_terms(mods, moved, x, hidden, heads=2, times=4, ell=ell)
+        g1 = torch.autograd.grad(o1["loss"], params, materialize_grads=True)
+        with torch.no_grad():
+            o2 = pa_terms(mods, seen, x, hidden, heads=2, times=4, ell=ell)
+        assert torch.equal(o0["predictions"], o1["predictions"])
+        assert torch.equal(o0["loss"].detach(), o1["loss"].detach())
+        for a, b_g in zip(g0, g1, strict=True):
+            assert torch.equal(a, b_g)
+        assert not torch.equal(o2["predictions"], o0["predictions"])
+
+    @pytest.mark.parametrize("norm", list(NORMS))
+    def test_checkpoint_blocks_again_matches_across_all_norms(self, norm):
+        conf, vae, _, (x, u, eps, _) = joint("t16c32", b=2)
+        mods = build(
+            conf,
+            seed=0,
+            norm=norm,
+            enc_width=128,
+            enc_blocks=3,
+            pred_width=64,
+            pred_blocks=1,
+        )
+        hidden = draw_general_masks(2, 4, 8, torch.Generator().manual_seed(7))
+        params = [*vae.parameters(), *mods.parameters()]
+        grads = []
+        for again in (False, True):
+            for p in params:
+                p.grad = None
+            out = joint_terms(
+                vae, mods, x, u, eps, hidden, heads=2, times=4, again=again
+            )
+            out["loss"].backward()
+            grads.append((out["loss"].detach(), [p.grad for p in params]))
+        (l0, g0), (l1, g1) = grads
+        assert torch.equal(l0, l1)
+        for a, b_g in zip(g0, g1, strict=True):
+            assert (a is None) == (b_g is None)
+            if a is not None and b_g is not None:
+                torch.testing.assert_close(a, b_g, rtol=1e-6, atol=0)
+
+    @pytest.mark.parametrize("norm", ["peri", "hybrid", "pre-qk"])
+    def test_mup_optimizer_mults_for_scaled_enc_width(self, norm):
+        d = small_conf()
+        d["model"] |= {"width": BASE_WIDTH, "param": "mup"}
+        conf = from_dict(d)
+        enc_w = 2 * BASE_WIDTH  # 512 -> k_w = 2.0 -> mult = 0.5
+        mods = build(conf, seed=0, norm=norm, enc_width=enc_w, enc_blocks=2)
+        vae = tok_vae.build(tok_vae.SHAPES["t8c8"], seed=0, device="cpu", width=WIDTH)
+        opt = _optimizer(vae, mods, conf, lr=1e-3, pa_lr=1e-3, enc_width=enc_w)
+        mult_of = {id(p): g["mult"] for g in opt.param_groups for p in g["params"]}
+        assert isinstance(mods.encoder, PAEncoder)
+        assert isinstance(mods.predictor, Predictor)
+        embed = mods.encoder.vit[0].embed
+        assert isinstance(embed, MuEmbed)
+
+        assert mult_of[id(embed.proj.weight)] == pytest.approx(1.0)
+        assert mult_of[id(mods.predictor.embed.weight)] == pytest.approx(0.5)
+        for part in mods.encoder.vit:
+            for blk in part.blocks:
+                assert isinstance(blk, PANormBlock)
+                for lin in (blk.qkv, blk.proj, blk.fc1, blk.fc2):
+                    assert mult_of[id(lin.weight)] == pytest.approx(0.5)
+                    assert lin.bias is not None
+                    assert mult_of[id(lin.bias)] == pytest.approx(1.0)
+        for mod in mods.encoder.modules():
+            if isinstance(mod, nn.RMSNorm) and mod.weight is not None:
+                assert mult_of[id(mod.weight)] == pytest.approx(1.0)
+        for p in vae.parameters():
+            assert mult_of[id(p)] == pytest.approx(1.0)
+
+        # Omitting enc_width auto-infers actual encoder width (512 != conf.model.width=256).
+        opt_auto = _optimizer(vae, mods, conf, lr=1e-3, pa_lr=1e-3)
+        mult_auto = {
+            id(p): g["mult"] for g in opt_auto.param_groups for p in g["params"]
+        }
+        assert mult_auto == mult_of
+        with pytest.raises(ValueError, match="enc_width"):
+            _optimizer(vae, mods, conf, lr=1e-3, pa_lr=1e-3, enc_width=BASE_WIDTH)
+
+    def test_invalid_norm_and_enc_dims_rejected(self):
+        conf = from_dict(small_conf())
+        with pytest.raises(ValueError, match="norm"):
+            build(conf, seed=0, norm="post")
+        for bad_w in (0, -64):
+            with pytest.raises(ValueError):
+                build(conf, seed=0, norm="peri", enc_width=bad_w)
+        for bad_b in (0, -1):
+            with pytest.raises(ValueError):
+                build(conf, seed=0, norm="peri", enc_blocks=bad_b)
+        for bad_dim, bad_heads in ((0, 4), (-64, 4), (32, 0), (32, -2), (30, 4)):
+            with pytest.raises(ValueError, match="positive multiple"):
+                PANormBlock(bad_dim, bad_heads, norm="peri")
+        with pytest.raises(ValueError, match="norm"):
+            PANormBlock(32, 4, norm="post")
+
+    def test_pa_encoder_accepts_norm_none_symmetrically(self):
+        embed = MuEmbed(dim_in=32, times=4, grid=8, dim=64)
+        blk = PANormBlock(64, 2, norm="peri")
+        part = PAViTPart([blk], embed=embed, norm=None)
+        enc = PAEncoder([part])
+        x = torch.randn(2, 256, 32, generator=torch.Generator().manual_seed(17))
+        with torch.no_grad():
+            want = part(x)
+            got_fwd = enc(x)
+            got_enc = encode_encoder(enc, x, heads=2, times=4)
+        torch.testing.assert_close(got_fwd, want, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(got_enc, want, rtol=1e-6, atol=1e-6)
+
+
+class TestBetaAndScaling:
+    @pytest.mark.parametrize("beta", [0.0, 2.5])
+    def test_joint_terms_beta_oracle_and_zero_pa_grad_to_vae(self, beta):
+        conf, vae, mods, (x, u, eps, _) = joint("t8c8", b=2)
+        vae.double()
+        for m in mods.modules().values():
+            m.double()
+        u = u.double()
+        eps = eps.double()
+        hidden = draw_general_masks(2, 4, 8, torch.Generator().manual_seed(9))
+        heads = conf.model.head_count
+        d_vals = x[0].numel()
+
+        out = joint_terms(vae, mods, x, u, eps, hidden, heads=heads, times=4, beta=beta)
+        want_elbo = (out["nll"] + beta * out["kl"]) / d_vals
+        torch.testing.assert_close(out["elbo"], want_elbo, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(
+            out["loss"], out["elbo"] + out["pa"], rtol=1e-12, atol=1e-12
+        )
+
+        # PA loss alone sends zero grad to VAE.
+        out["pa"].backward(retain_graph=True)
+        assert all(p.grad is None for p in vae.parameters())
+        vae.zero_grad(set_to_none=True)
+        for p in mods.parameters():
+            p.grad = None
+
+        # Joint loss gives VAE strictly its beta-ELBO / D gradient.
+        out["loss"].backward()
+        got_vae = [p.grad.clone() for p in vae.parameters() if p.grad is not None]
+        vae.zero_grad(set_to_none=True)
+        ref = tok_vae.neg_elbo(vae, x, u, eps, beta=beta)["loss"] / d_vals
+        ref.backward()
+        want_vae = [p.grad for p in vae.parameters() if p.grad is not None]
+        assert len(got_vae) == len(want_vae) == len(list(vae.parameters()))
+        for a, b_g in zip(got_vae, want_vae, strict=True):
+            torch.testing.assert_close(a, b_g, rtol=1e-11, atol=1e-11)
+
+        # beta=1.0 matches omitted beta bit-for-bit.
+        with torch.no_grad():
+            o_def = joint_terms(vae, mods, x, u, eps, hidden, heads=heads, times=4)
+            o_one = joint_terms(
+                vae, mods, x, u, eps, hidden, heads=heads, times=4, beta=1.0
+            )
+        for k in ("loss", "elbo", "pa", "nll", "kl"):
+            assert torch.equal(o_def[k], o_one[k]), k
+
+    def test_joint_backward_micro_batch_matches_with_beta(self):
+        conf, vae, mods, (x, u, eps, _) = joint("t8c8", b=4)
+        hidden = draw_general_masks(4, 4, 8, torch.Generator().manual_seed(15))
+        params = [*vae.parameters(), *mods.parameters()]
+        results = []
+        for mb in (None, 2):
+            for p in params:
+                p.grad = None
+            out = joint_backward(
+                vae, mods, x, u, eps, hidden, heads=conf.model.head_count, times=4,
+                beta=2.5, micro_batch=mb,
+            )  # fmt: skip
+            results.append(
+                (out, [None if p.grad is None else p.grad.clone() for p in params])
+            )
+        (o0, g0), (o1, g1) = results
+        for k in o0:
+            torch.testing.assert_close(o0[k], o1[k], rtol=1e-5, atol=1e-6)
+        for a, b_g in zip(g0, g1, strict=True):
+            assert (a is None) == (b_g is None)
+            if a is not None and b_g is not None:
+                torch.testing.assert_close(a, b_g, rtol=1e-5, atol=1e-6)
+
+    def test_val_rows_beta_scales_val_loss_only(self, tmp_path):
+        root = tours_128(tmp_path / "d", n=24)
+        conf = from_dict(small_conf())
+        hconf = hires_conf(to_dict(conf), root.name, "cpu")
+        val = pa_val(root, hconf, "G", times=4, grid=8, count=4, held=4)
+        vae = tok_vae.build(tok_vae.SHAPES["t8c8"], seed=0, device="cpu", width=WIDTH)
+        mods = build(conf, seed=0, norm="peri", enc_width=128, enc_blocks=2)
+        r1 = val_rows(vae, mods, val, heads=2, times=4, beta=1.0)
+        r2 = val_rows(vae, mods, val, heads=2, times=4, beta=2.5)
+        assert r1["val_nll"] == pytest.approx(r2["val_nll"], rel=1e-12)
+        assert r1["val_kl"] == pytest.approx(r2["val_kl"], rel=1e-12)
+        assert r1["kl_channels"] == pytest.approx(r2["kl_channels"], rel=1e-12)
+        assert r1["val_loss"] == pytest.approx(r1["val_nll"] + r1["val_kl"], rel=1e-6)
+        assert r2["val_loss"] == pytest.approx(
+            r2["val_nll"] + 2.5 * r2["val_kl"], rel=1e-6
+        )
+
+    @pytest.mark.parametrize("norm", list(NORMS))
+    def test_enc_width_enc_blocks_scaling_and_checkpoint_round_trip(
+        self, norm, tmp_path
+    ):
+        enc_w, enc_b = 192, 3  # 3 heads of 64, 3 blocks (non-multiple of 4)
+        conf = from_dict(small_conf())
+        vae = tok_vae.build(tok_vae.SHAPES["t8c8"], seed=1, device="cpu", width=WIDTH)
+        mods = build(
+            conf, seed=2, norm=norm, enc_width=enc_w, enc_blocks=enc_b,
+            pred_width=64, pred_blocks=1,
+        )  # fmt: skip
+        run = tmp_path / f"run_{norm}"
+        run.mkdir()
+        (run / "config.yaml").write_text(yaml.safe_dump(to_dict(conf)))
+        settings = {
+            "vae": {
+                "shape": {"name": "t8c8", "patch": 8, "channels": 8},
+                "width": WIDTH,
+            },
+            "predictor": {"width": 64, "blocks": 1},
+            "times": 4,
+            "grid": 8,
+            "norm": norm,
+            "enc_width": enc_w,
+            "enc_blocks": enc_b,
+            "beta": 1.5,
+        }
+        (run / "pa.json").write_text(json.dumps(settings))
+        ck = ckpt.save_eval(
+            run, program="pa", group="iid", t=0.0, frame=0,
+            modules={"vae": vae, **mods.modules()},
+        )  # fmt: skip
+
+        conf_l, sets_l, vae_l, mods_l = load(ck, "cpu")
+        assert conf_l.model.width == enc_w
+        assert sets_l["norm"] == norm and sets_l["enc_blocks"] == enc_b
+        assert isinstance(mods_l.encoder, (fnd_jepa.TokenEncoder, PAEncoder))
+        assert sum(len(p.blocks) for p in mods_l.encoder.vit) == enc_b
+
+        x = stacks(2, 8, 128, seed=5)
+        code_h = h_fn(str(ck), "cpu")(x)
+        with torch.no_grad():
+            want_h = encode_pa(
+                mods_l, tok_vae.tokens(vae_l, x), enc_w // HEAD_DIM, times=4
+            ).flatten(1)
+        assert code_h.shape == (2, 256 * enc_w)
+        assert torch.equal(code_h, want_h.float())
+        assert vae_fn(str(ck), "cpu")(x).shape == (2, 8192)
+        assert h_halves(str(ck), "cpu")(x, "left").shape == (2, 128 * enc_w)
+        assert vae_halves(str(ck), "cpu")(x, "left").shape == (2, 128 * 32)
