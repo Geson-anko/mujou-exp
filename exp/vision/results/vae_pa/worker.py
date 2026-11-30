@@ -624,6 +624,60 @@ def p3_t16_specs() -> list[TrainSpec]:
     ]
 
 
+def v2s1a_specs() -> list[TrainSpec]:
+    """VAE -> PA v2 Stage 1a (5 simultaneous runs across all 5 hosts):
+    principled encoder norms (peri, hybrid, pre-qk, pre) with generalized
+    spatiotemporal masks (Gs / G), standard ViT predictor, no LayerScale,
+    and raw encoder output ``exp.vision.pa:h_fn``."""
+    return [
+        TrainSpec(
+            "v2-peri-gs-t8",
+            "t8c8",
+            "Gs",
+            "1e-3",
+            extra_args=("--norm", "peri", "--s-max", "8", "--pa-lr", "3e-4"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2-hyb-gs-t8",
+            "t8c8",
+            "Gs",
+            "1e-3",
+            extra_args=("--norm", "hybrid", "--s-max", "8", "--pa-lr", "3e-4"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2-pqk-gs-t8",
+            "t8c8",
+            "Gs",
+            "1e-3",
+            extra_args=("--norm", "pre-qk", "--s-max", "8", "--pa-lr", "3e-4"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2-pre-gs-t8",
+            "t8c8",
+            "Gs",
+            "1e-3",
+            extra_args=("--norm", "pre", "--s-max", "8", "--pa-lr", "3e-4"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2-peri-g-t8",
+            "t8c8",
+            "G",
+            "1e-3",
+            extra_args=("--norm", "peri", "--pa-lr", "3e-4"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+    ]
+
+
 def _ckpt_name(step: int, batch: int = 128) -> str:
     return f"{step * batch * 0.1:07.1f}.pt"
 
@@ -704,11 +758,49 @@ def _eval_done(eval_dir: Path, code: str) -> bool:
     ).exists()
 
 
+def _should_keep_code(code: str) -> bool:
+    """Return whether ``code`` is a step-0, step-6000, or init-h@vae code."""
+    return (
+        code.endswith("-0")
+        or code.endswith("-6000")
+        or code.startswith("inith-at-vae-")
+    )
+
+
+def _finalize_code_files(
+    code: str,
+    eval_dir: Path,
+    mirror_codes: list[str],
+    keep_final_codes: bool,
+) -> None:
+    """Mirror completed eval JSONs and keep or remove ``codes/<code>.pt``."""
+    keep = keep_final_codes and _should_keep_code(code)
+    code_pt = eval_dir / "codes" / f"{code}.pt"
+    for dst in mirror_codes:
+        if dst == code:
+            continue
+        for sub in ("lin", "content"):
+            src_p = eval_dir / sub / f"{code}.json"
+            dst_p = eval_dir / sub / f"{dst}.json"
+            if src_p.exists() and not dst_p.exists():
+                shutil.copyfile(src_p, dst_p)
+        if keep and code_pt.exists():
+            dst_pt = eval_dir / "codes" / f"{dst}.pt"
+            if not dst_pt.exists() and not dst_pt.is_symlink():
+                try:
+                    dst_pt.symlink_to(code_pt.name)
+                except OSError:
+                    shutil.copyfile(code_pt, dst_pt)
+    if code_pt.exists() and not keep:
+        code_pt.unlink()
+
+
 def _run_cpu_post(
     code: str,
     eval_dir: Path,
     env: dict[str, str],
     mirror_codes: list[str],
+    keep_final_codes: bool = False,
 ) -> tuple[str, int]:
     log_dir = eval_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -730,18 +822,16 @@ def _run_cpu_post(
         )  # fmt: skip
     rc = r1.returncode or r2.returncode
     if rc == 0:
-        for dst in mirror_codes:
-            if dst == code:
-                continue
-            for sub in ("lin", "content"):
-                src_p = eval_dir / sub / f"{code}.json"
-                dst_p = eval_dir / sub / f"{dst}.json"
-                if src_p.exists() and not dst_p.exists():
-                    shutil.copyfile(src_p, dst_p)
-        code_pt = eval_dir / "codes" / f"{code}.pt"
-        if code_pt.exists():
-            code_pt.unlink()
+        _finalize_code_files(code, eval_dir, mirror_codes, keep_final_codes)
     return code, rc
+
+
+def _opt_arg(ea: tuple[str, ...], flag: str, default: str | None = None) -> str | None:
+    if flag in ea:
+        idx = ea.index(flag)
+        if idx + 1 < len(ea):
+            return ea[idx + 1]
+    return default
 
 
 def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
@@ -751,9 +841,27 @@ def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
     if pref == "vae":
         return (spec.shape, spec.seed, pb)
     causal = "--causal" in ea or spec.arm in ("D1", "Ds")
-    ls = ea[ea.index("--layer-scale") + 1] if "--layer-scale" in ea else None
+    ls = _opt_arg(ea, "--layer-scale")
     noln = "--no-final-ln" in ea
-    return (spec.shape, spec.seed, pb, causal, ls, noln, spec.program, spec.arm)
+    norm = _opt_arg(ea, "--norm", "pre")
+    enc_width = _opt_arg(ea, "--enc-width")
+    enc_blocks = _opt_arg(ea, "--enc-blocks")
+    beta_raw = _opt_arg(ea, "--beta", "1.0")
+    beta = float(beta_raw) if beta_raw is not None else 1.0
+    return (
+        spec.shape,
+        spec.seed,
+        pb,
+        causal,
+        ls,
+        noln,
+        norm,
+        enc_width,
+        enc_blocks,
+        beta,
+        spec.program,
+        spec.arm,
+    )
 
 
 def _eval_tasks(
@@ -1002,7 +1110,12 @@ def run_worker(args: argparse.Namespace) -> None:
                     if rc == 0:
                         env = _clean_env(args.gpu, f"cpu-{code}", args.data_root)
                         fut = cpu_pool.submit(
-                            _run_cpu_post, code, root / "eval", env, mirrors
+                            _run_cpu_post,
+                            code,
+                            root / "eval",
+                            env,
+                            mirrors,
+                            args.keep_final_codes,
                         )
                         pending_cpu.append(fut)
                     else:
@@ -1095,7 +1208,7 @@ def main(argv: list[str] | None = None) -> None:
     init.add_argument("--root", required=True)
     init.add_argument(
         "--preset",
-        choices=("p1", "p2", "p2b", "p2c", "p2d", "p3", "p3t16"),
+        choices=("p1", "p2", "p2b", "p2c", "p2d", "p3", "p3t16", "v2s1a"),
         default="p1",
     )
 
@@ -1110,6 +1223,11 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("--data-version", default=DATA_VERSION_DEFAULT)
     run.add_argument("--data-root", default=DATA_ROOT_DEFAULT)
     run.add_argument("--poll", type=float, default=15.0)
+    run.add_argument(
+        "--keep-final-codes",
+        action="store_true",
+        help="keep codes/<code>.pt for -0, -6000, and inith-at-vae- codes",
+    )
 
     st = sub.add_parser("status", help="print progress summary")
     st.add_argument("--root", required=True)
@@ -1126,6 +1244,7 @@ def main(argv: list[str] | None = None) -> None:
             "p2d": p2d_specs,
             "p3": p3_specs,
             "p3t16": p3_t16_specs,
+            "v2s1a": v2s1a_specs,
         }
         chosen = presets[args.preset]()
         spec_data = [
