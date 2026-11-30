@@ -1,0 +1,1041 @@
+"""Atomic-queue GPU worker and status monitor for the VAE -> PA experiments.
+
+Designed to saturate all 9 GPUs across ``std-00``..``std-03`` (4x 4090 + 4x
+4060) and ``mini-00`` (1x 5070 Ti):
+
+- ``--role big`` (4090 and 5070 Ti): claims pending training jobs from
+  ``<root>/spec.json`` using ``O_CREAT | O_EXCL`` locks on NAS; once no
+  training job remains, immediately claims ready ``pa`` and ``inith-at-vae``
+  evaluations (12 GiB VRAM for PCA fit on 262144-d encoder tokens).
+- ``--role small`` (4060, 8 GiB): continuously claims ready ``vae``
+  evaluations (``pa:vae_fn``, ~0.2 GiB VRAM) as checkpoints finish writing.
+
+Checkpoint readiness is checked strictly via ``val.jsonl`` containing the
+step row (``pa.py`` writes ``val.jsonl`` only after ``ckpt.save_eval`` has
+finished), eliminating mtime heuristics. CPU ``lin`` and ``content`` steps
+run on a background thread pool so the GPU moves directly to the next
+``encode``.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+CONF_DEFAULT = "/nas/geson/mujou-exp/runs/v18c-long/v18c-lr1e-4-lam0.5-r0.5-s0"
+SETS_DEFAULT = "/nas/geson/mujou-exp/runs/v18c-tlin"
+DATA_VERSION_DEFAULT = "5e80d07769f5"
+DATA_ROOT_DEFAULT = "/data/geson/mujou-exp/.fleet/data"
+CKPT_STEPS = (0, 1000, 2000, 4000, 6000)
+
+
+@dataclass(frozen=True)
+class TrainSpec:
+    name: str
+    shape: str
+    arm: str
+    lr: str
+    steps: int = 6000
+    batch: int = 128
+    seed: int = 0
+    extra_args: tuple[str, ...] = ()
+    program: str = "exp.vision.pa"
+    eval_fn: str = "exp.vision.pa:h_fn"
+
+
+def p1_specs() -> list[TrainSpec]:
+    """The 8 pre-registered P1 runs ordered longest-first (LPT scheduling)."""
+    return [
+        TrainSpec("t8c8-S1-lr1e-4", "t8c8", "S1", "1e-4"),
+        TrainSpec("t8c8-S1-lr1e-3", "t8c8", "S1", "1e-3"),
+        TrainSpec("t8c8-T0-lr1e-4", "t8c8", "T0", "1e-4"),
+        TrainSpec("t8c8-T0-lr1e-3", "t8c8", "T0", "1e-3"),
+        TrainSpec("t16c32-S1-lr1e-4", "t16c32", "S1", "1e-4"),
+        TrainSpec("t16c32-S1-lr1e-3", "t16c32", "S1", "1e-3"),
+        TrainSpec("t16c32-T0-lr1e-4", "t16c32", "T0", "1e-4"),
+        TrainSpec("t16c32-T0-lr1e-3", "t16c32", "T0", "1e-3"),
+    ]
+
+
+def p2_specs() -> list[TrainSpec]:
+    """5 surgical P2 arms on t8c8 (VAE lr=1e-3), ordered longest-first."""
+    return [
+        TrainSpec(
+            "p2-extrap-es-vis",
+            "t8c8",
+            "Es",
+            "1e-3",
+            extra_args=(
+                "--pa-lr",
+                "1e-4",
+                "--pred-width",
+                "128",
+                "--pred-blocks",
+                "1",
+                "--vis-weight",
+                "0.5",
+            ),
+        ),  # fmt: skip
+        TrainSpec(
+            "p2-extrap-es",
+            "t8c8",
+            "Es",
+            "1e-3",
+            extra_args=("--pa-lr", "1e-4", "--pred-width", "128", "--pred-blocks", "2"),
+        ),
+        TrainSpec(
+            "p2-extrap-e1",
+            "t8c8",
+            "E1",
+            "1e-3",
+            extra_args=("--pa-lr", "1e-4", "--pred-width", "128", "--pred-blocks", "2"),
+        ),
+        TrainSpec(
+            "p2-s1-thin",
+            "t8c8",
+            "S1",
+            "1e-3",
+            extra_args=("--pa-lr", "1e-4", "--pred-width", "128", "--pred-blocks", "1"),
+        ),
+        TrainSpec(
+            "p2-s1-palr1e-5",
+            "t8c8",
+            "S1",
+            "1e-3",
+            extra_args=("--pa-lr", "1e-5"),
+        ),
+    ]
+
+
+def p2b_specs() -> list[TrainSpec]:
+    """5 orthogonal P2b arms on t8c8 (VAE lr=1e-3) testing pullback metric,
+    LayerScale, causal temporal attention, and bounded multi-scale horizon."""
+    return [
+        TrainSpec(
+            "p2b-pb-fs8-causal-vis",
+            "t8c8",
+            "Fs",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--s-max",
+                "8",
+                "--vis-weight",
+                "0.1",
+                "--pa-lr",
+                "2e-4",
+                "--pred-width",
+                "128",
+                "--pred-blocks",
+                "2",
+            ),
+        ),
+        TrainSpec(
+            "p2b-pb-fs8-causal",
+            "t8c8",
+            "Fs",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "1e-4",
+                "--pred-width",
+                "128",
+                "--pred-blocks",
+                "2",
+            ),
+        ),
+        TrainSpec(
+            "p2b-pb-f1-causal",
+            "t8c8",
+            "F1",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--pa-lr",
+                "1e-4",
+                "--pred-width",
+                "128",
+                "--pred-blocks",
+                "2",
+            ),
+        ),
+        TrainSpec(
+            "p2b-pb-e1-ls",
+            "t8c8",
+            "E1",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--layer-scale",
+                "0.05",
+                "--pa-lr",
+                "1e-4",
+                "--pred-width",
+                "128",
+                "--pred-blocks",
+                "2",
+            ),
+        ),
+        TrainSpec(
+            "p2b-pb-e1",
+            "t8c8",
+            "E1",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--pa-lr",
+                "1e-4",
+                "--pred-width",
+                "128",
+                "--pred-blocks",
+                "2",
+            ),
+        ),
+    ]
+
+
+def p2c_specs() -> list[TrainSpec]:
+    """5 surgical P2c arms on t8c8 (VAE lr=1e-3, pullback, causal, no final LN)
+    testing LinearKoopmanPredictor (D1/Ds) and no-final-LN F1."""
+    return [
+        TrainSpec(
+            "p2c-ds16-lin-vis",
+            "t8c8",
+            "Ds",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "16",
+                "--vis-weight",
+                "0.25",
+                "--pa-lr",
+                "2e-4",
+            ),
+        ),
+        TrainSpec(
+            "p2c-ds8-lin",
+            "t8c8",
+            "Ds",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "1e-4",
+            ),
+        ),
+        TrainSpec(
+            "p2c-d1-lin",
+            "t8c8",
+            "D1",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--pa-lr",
+                "1e-4",
+            ),
+        ),
+        TrainSpec(
+            "p2c-f1-noln",
+            "t8c8",
+            "F1",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--pa-lr",
+                "1e-4",
+                "--pred-width",
+                "128",
+                "--pred-blocks",
+                "1",
+            ),
+        ),
+        TrainSpec(
+            "p2c-ds8-lin-hi",
+            "t8c8",
+            "Ds",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.1",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+            ),
+        ),
+    ]
+
+
+def p2d_specs() -> list[TrainSpec]:
+    """5 surgical P2d arms testing Lookahead Linear Koopman (Ls) on dense 0.8 s
+    stacks (zero train-test shift, 100% of PA loss focused on frontier h_3)."""
+    return [
+        TrainSpec(
+            "p2d-ls16-vis025",
+            "t8c8",
+            "Ls",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "16",
+                "--vis-weight",
+                "0.25",
+                "--pa-lr",
+                "2e-4",
+            ),
+        ),
+        TrainSpec(
+            "p2d-ls16-bidir",
+            "t8c8",
+            "Ls",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "16",
+                "--vis-weight",
+                "0.25",
+                "--pa-lr",
+                "2e-4",
+            ),
+        ),
+        TrainSpec(
+            "p2d-ls16-pa2e-4",
+            "t8c8",
+            "Ls",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "16",
+                "--pa-lr",
+                "2e-4",
+            ),
+        ),
+        TrainSpec(
+            "p2d-ls8-pa2e-4",
+            "t8c8",
+            "Ls",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "2e-4",
+            ),
+        ),
+        TrainSpec(
+            "p2d-ls32-pa3e-4",
+            "t8c8",
+            "Ls",
+            "1e-3",
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "32",
+                "--vis-weight",
+                "0.25",
+                "--pa-lr",
+                "3e-4",
+            ),
+        ),
+    ]
+
+
+def p3_specs() -> list[TrainSpec]:
+    """P3 PC-ALM verification suite (3x PC-ALM on 4090s + Seed-2 BP on mini-00)
+    evaluating Koopman predictive state_fn head-to-head against BP."""
+    return [
+        TrainSpec(
+            "p3-pc-ls8-s0",
+            "t8c8",
+            "Ls",
+            "1e-3",
+            seed=0,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "2e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+        TrainSpec(
+            "p3-pc-ds16-vis-s0",
+            "t8c8",
+            "Ds",
+            "1e-3",
+            seed=0,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "16",
+                "--vis-weight",
+                "0.25",
+                "--pa-lr",
+                "2e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+        TrainSpec(
+            "p3-pc-ls8-s2",
+            "t8c8",
+            "Ls",
+            "1e-3",
+            seed=2,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "2e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+        TrainSpec(
+            "p3-bp-ls8-s2",
+            "t8c8",
+            "Ls",
+            "1e-3",
+            seed=2,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "2e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+        TrainSpec(
+            "p3-pc-ds8-lin-hi-s0",
+            "t8c8",
+            "Ds",
+            "1e-3",
+            seed=0,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.1",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+    ]
+
+
+def _ckpt_name(step: int, batch: int = 128) -> str:
+    return f"{step * batch * 0.1:07.1f}.pt"
+
+
+def _clean_env(gpu: str, tag: str, data_root: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("PYTHON_GIL", None)
+    env["CUDA_VISIBLE_DEVICES"] = gpu
+    env["MUJOU_EXP_DATA"] = data_root
+    env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["PYTHONPYCACHEPREFIX"] = f"/tmp/pycache-vp-{tag}"
+    return env
+
+
+def _try_claim(lock_path: Path, payload: dict[str, Any]) -> bool:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    try:
+        os.write(fd, (json.dumps(payload) + "\n").encode())
+    finally:
+        os.close(fd)
+    return True
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=1) + "\n")
+    os.replace(tmp, path)
+
+
+def _val_steps(run_dir: Path) -> set[int]:
+    val_file = run_dir / "val.jsonl"
+    if not val_file.exists():
+        return set()
+    steps: set[int] = set()
+    for line in val_file.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            steps.add(int(json.loads(line)["step"]))
+        except json.JSONDecodeError, KeyError, ValueError:
+            continue
+    return steps
+
+
+def _load_specs(root: Path) -> list[TrainSpec]:
+    spec_file = root / "spec.json"
+    if not spec_file.exists():
+        return p1_specs()
+    raw = json.loads(spec_file.read_text())
+    return [
+        TrainSpec(
+            name=r["name"],
+            shape=r["shape"],
+            arm=r["arm"],
+            lr=str(r["lr"]),
+            steps=int(r.get("steps", 6000)),
+            batch=int(r.get("batch", 128)),
+            seed=int(r.get("seed", 0)),
+            extra_args=tuple(r.get("extra_args", ())),
+            program=str(r.get("program", "exp.vision.pa")),
+            eval_fn=str(r.get("eval_fn", "exp.vision.pa:h_fn")),
+        )
+        for r in raw
+    ]
+
+
+def _eval_done(eval_dir: Path, code: str) -> bool:
+    return (eval_dir / "lin" / f"{code}.json").exists() and (
+        eval_dir / "content" / f"{code}.json"
+    ).exists()
+
+
+def _run_cpu_post(
+    code: str,
+    eval_dir: Path,
+    env: dict[str, str],
+    mirror_codes: list[str],
+) -> tuple[str, int]:
+    log_dir = eval_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    cpu_env = env.copy()
+    cpu_env["CUDA_VISIBLE_DEVICES"] = ""
+    lin_log = log_dir / f"lin-{code}.log"
+    cnt_log = log_dir / f"content-{code}.log"
+    with lin_log.open("w") as f:
+        r1 = subprocess.run(
+            [sys.executable, "-m", "exp.vision.fnd_dyn", "lin",
+             "--out", str(eval_dir), "--code", code],
+            env=cpu_env, stdout=f, stderr=subprocess.STDOUT, check=False,
+        )  # fmt: skip
+    with cnt_log.open("w") as f:
+        r2 = subprocess.run(
+            [sys.executable, "-m", "exp.vision.fnd_guard", "content",
+             "--out", str(eval_dir), "--code", code],
+            env=cpu_env, stdout=f, stderr=subprocess.STDOUT, check=False,
+        )  # fmt: skip
+    rc = r1.returncode or r2.returncode
+    if rc == 0:
+        for dst in mirror_codes:
+            if dst == code:
+                continue
+            for sub in ("lin", "content"):
+                src_p = eval_dir / sub / f"{code}.json"
+                dst_p = eval_dir / sub / f"{dst}.json"
+                if src_p.exists() and not dst_p.exists():
+                    shutil.copyfile(src_p, dst_p)
+        code_pt = eval_dir / "codes" / f"{code}.pt"
+        if code_pt.exists():
+            code_pt.unlink()
+    return code, rc
+
+
+def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
+    """Equivalence key for step-0 code deduplication."""
+    ea = spec.extra_args
+    pb = "--pullback" in ea
+    if pref == "vae":
+        return (spec.shape, spec.seed, pb)
+    causal = "--causal" in ea or spec.arm in ("D1", "Ds")
+    ls = ea[ea.index("--layer-scale") + 1] if "--layer-scale" in ea else None
+    noln = "--no-final-ln" in ea
+    return (spec.shape, spec.seed, pb, causal, ls, noln, spec.program, spec.arm)
+
+
+def _eval_tasks(
+    root: Path, specs: list[TrainSpec], role: str
+) -> list[tuple[str, str, str, list[str]]]:
+    """Return ``(code, fn_spec, ckpt_arg, mirror_codes)`` for ready tasks."""
+    eval_dir = root / "eval"
+    runs_dir = root / "runs"
+    tasks: list[tuple[str, str, str, list[str]]] = []
+
+    prefixes = ("vae",) if role == "small" else ("pa",)
+    # Small GPUs (8 GB) can also evaluate compact state_fn (14336-d, <1 GiB).
+    if role == "small" and any(s.eval_fn.endswith(":state_fn") for s in specs):
+        prefixes = ("vae", "pa")
+    for pref in prefixes:
+        # Step 0 deduplicated per exact step-0 code equivalence class.
+        groups: dict[tuple[Any, ...], list[TrainSpec]] = {}
+        for s in specs:
+            if pref == "pa" and role == "small" and not s.eval_fn.endswith(":state_fn"):
+                continue
+            groups.setdefault(
+                (*_step0_key(s, pref), s.eval_fn if pref == "pa" else ""), []
+            ).append(s)
+        for group in groups.values():
+            fn = "exp.vision.pa:vae_fn" if pref == "vae" else group[0].eval_fn
+            mirrors = [f"{pref}-{g.name}-0" for g in group]
+            if all(_eval_done(eval_dir, m) for m in mirrors):
+                continue
+            for g in group:
+                rdir = runs_dir / g.name
+                ckpt = rdir / "ckpt" / _ckpt_name(0, g.batch)
+                if 0 in _val_steps(rdir) and ckpt.exists():
+                    code = f"{pref}-{g.name}-0"
+                    tasks.append((code, fn, str(ckpt), mirrors))
+                    break
+
+        # Steps > 0 per run (prioritize step 6000 first for fast verdict!).
+        for step in (6000, 4000, 2000, 1000):
+            for s in specs:
+                if (
+                    pref == "pa"
+                    and role == "small"
+                    and not s.eval_fn.endswith(":state_fn")
+                ):
+                    continue
+                if step > s.steps:
+                    continue
+                fn = "exp.vision.pa:vae_fn" if pref == "vae" else s.eval_fn
+                code = f"{pref}-{s.name}-{step}"
+                if _eval_done(eval_dir, code):
+                    continue
+                rdir = runs_dir / s.name
+                ckpt = rdir / "ckpt" / _ckpt_name(step, s.batch)
+                if step in _val_steps(rdir) and ckpt.exists():
+                    tasks.append((code, fn, str(ckpt), []))
+
+    for s in specs:
+        if role == "small" and not s.eval_fn.endswith(":state_fn"):
+            continue
+        code = f"inith-at-vae-{s.name}"
+        if _eval_done(eval_dir, code):
+            continue
+        rdir = runs_dir / s.name
+        ck0 = rdir / "ckpt" / _ckpt_name(0, s.batch)
+        ckf = rdir / "ckpt" / _ckpt_name(s.steps, s.batch)
+        if s.steps in _val_steps(rdir) and ck0.exists() and ckf.exists():
+            tasks.append((code, s.eval_fn, f"{ck0},{ckf}", []))
+    return tasks
+
+
+def _all_done(root: Path, specs: list[TrainSpec]) -> bool:
+    eval_dir = root / "eval"
+    state_dir = root / "state"
+    for s in specs:
+        if not (state_dir / "train-done" / f"{s.name}.json").exists():
+            return False
+        for step in CKPT_STEPS:
+            if step > s.steps:
+                continue
+            if not _eval_done(eval_dir, f"vae-{s.name}-{step}"):
+                return False
+            if not _eval_done(eval_dir, f"pa-{s.name}-{step}"):
+                return False
+        if not _eval_done(eval_dir, f"inith-at-vae-{s.name}"):
+            return False
+    return True
+
+
+def _run_train(
+    spec: TrainSpec,
+    root: Path,
+    gpu: str,
+    micro_batch: int | None,
+    data_version: str,
+    data_root: str,
+    worker_id: str,
+) -> int:
+    run_dir = root / "runs" / spec.name
+    log_path = root / "logs" / f"train-{spec.name}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable, "-m", spec.program,
+        "--hires-data", data_version,
+        "--shape", spec.shape,
+        "--arm", spec.arm,
+        "--lr", spec.lr,
+        "--steps", str(spec.steps),
+        "--batch", str(spec.batch),
+        "--seed", str(spec.seed),
+        "--checkpoint-blocks",
+        "--out", str(run_dir),
+        *spec.extra_args,
+    ]  # fmt: skip
+    if micro_batch is not None and spec.program == "exp.vision.pa":
+        cmd += ["--micro-batch", str(micro_batch)]
+    env = _clean_env(gpu, f"tr-{spec.name}", data_root)
+    t0 = time.monotonic()
+    with log_path.open("w") as f:
+        f.write(f"worker={worker_id} host={socket.gethostname()} gpu={gpu} cmd={cmd}\n")
+        f.flush()
+        res = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT)
+    elapsed = time.monotonic() - t0
+    rec = {
+        "name": spec.name,
+        "worker": worker_id,
+        "host": socket.gethostname(),
+        "gpu": gpu,
+        "micro_batch": micro_batch,
+        "rc": res.returncode,
+        "sec": round(elapsed, 1),
+    }
+    sub = "train-done" if res.returncode == 0 else "train-fail"
+    _write_json_atomic(root / "state" / sub / f"{spec.name}.json", rec)
+    return res.returncode
+
+
+def _run_eval_gpu(
+    code: str,
+    fn: str,
+    ckpt_arg: str,
+    root: Path,
+    gpu: str,
+    conf: str,
+    sets: str,
+    data_version: str,
+    data_root: str,
+) -> int:
+    eval_dir = root / "eval"
+    log_path = eval_dir / "logs" / f"enc-{code}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable, "-m", "exp.vision.fnd_dyn", "encode",
+        "--config", conf,
+        "--sets", sets,
+        "--out", str(eval_dir),
+        "--device", "cuda",
+        "--places", code, fn, ckpt_arg,
+        "--pca",
+        "--hires-data", data_version,
+    ]  # fmt: skip
+    env = _clean_env(gpu, f"ev-{code}", data_root)
+    with log_path.open("w") as f:
+        res = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT)
+    return res.returncode
+
+
+def run_worker(args: argparse.Namespace) -> None:
+    root = Path(args.root)
+    state_dir = root / "state"
+    worker_id = f"{args.host}-gpu{args.gpu}-{args.role}"
+    hb_path = state_dir / "workers" / f"{worker_id}.json"
+    specs = _load_specs(root)
+    pending_cpu: list[Future[tuple[str, int]]] = []
+
+    def heartbeat(status: str, task: str = "") -> None:
+        _write_json_atomic(
+            hb_path,
+            {
+                "worker": worker_id,
+                "pid": os.getpid(),
+                "status": status,
+                "task": task,
+                "ts": time.time(),
+            },
+        )
+
+    def drain_cpu(wait: bool = False) -> None:
+        keep: list[Future[tuple[str, int]]] = []
+        for fut in pending_cpu:
+            if wait or fut.done():
+                code, rc = fut.result()
+                sub = "eval-done" if rc == 0 else "eval-fail"
+                _write_json_atomic(
+                    state_dir / sub / f"{code}.json",
+                    {"code": code, "worker": worker_id, "rc": rc, "ts": time.time()},
+                )
+            else:
+                keep.append(fut)
+        pending_cpu[:] = keep
+
+    with ThreadPoolExecutor(max_workers=2) as cpu_pool:
+        heartbeat("started")
+        while not (root / "STOP").exists():
+            drain_cpu(wait=False)
+            specs = _load_specs(root)
+            did_work = False
+
+            # 1. Big GPUs prioritize training jobs first.
+            if args.role == "big":
+                for spec in specs:
+                    if (
+                        args.micro_batch is not None
+                        and spec.program == "exp.vision.pa_pc"
+                    ):
+                        continue
+                    done_p = state_dir / "train-done" / f"{spec.name}.json"
+                    fail_p = state_dir / "train-fail" / f"{spec.name}.json"
+                    if done_p.exists() or fail_p.exists():
+                        continue
+                    lock = state_dir / "train-claims" / f"{spec.name}.lock"
+                    if _try_claim(
+                        lock,
+                        {"worker": worker_id, "pid": os.getpid(), "ts": time.time()},
+                    ):
+                        heartbeat("training", spec.name)
+                        _run_train(
+                            spec, root, args.gpu, args.micro_batch,
+                            args.data_version, args.data_root, worker_id,
+                        )  # fmt: skip
+                        did_work = True
+                        break
+                if did_work:
+                    continue
+
+            # 2. Claim any ready evaluation task for this role.
+            for code, fn, ckpt_arg, mirrors in _eval_tasks(root, specs, args.role):
+                lock = state_dir / "eval-claims" / f"{code}.lock"
+                if _try_claim(
+                    lock, {"worker": worker_id, "pid": os.getpid(), "ts": time.time()}
+                ):
+                    heartbeat("encoding", code)
+                    rc = _run_eval_gpu(
+                        code, fn, ckpt_arg, root, args.gpu,
+                        args.conf, args.sets, args.data_version, args.data_root,
+                    )  # fmt: skip
+                    if rc == 0:
+                        env = _clean_env(args.gpu, f"cpu-{code}", args.data_root)
+                        fut = cpu_pool.submit(
+                            _run_cpu_post, code, root / "eval", env, mirrors
+                        )
+                        pending_cpu.append(fut)
+                    else:
+                        _write_json_atomic(
+                            state_dir / "eval-fail" / f"{code}.json",
+                            {"code": code, "worker": worker_id, "rc": rc, "stage": "encode"},
+                        )  # fmt: skip
+                    did_work = True
+                    break
+
+            if did_work:
+                continue
+
+            if _all_done(root, specs):
+                drain_cpu(wait=True)
+                heartbeat("finished")
+                return
+
+            # Also stop if all training jobs finished (or failed) and no evals left.
+            all_tr_settled = all(
+                (state_dir / "train-done" / f"{s.name}.json").exists()
+                or (state_dir / "train-fail" / f"{s.name}.json").exists()
+                for s in specs
+            )
+            if all_tr_settled and not _eval_tasks(root, specs, args.role):
+                drain_cpu(wait=True)
+                if not _eval_tasks(root, specs, args.role):
+                    heartbeat("idle-done")
+                    return
+
+            heartbeat("waiting")
+            time.sleep(args.poll)
+
+        drain_cpu(wait=True)
+        heartbeat("stopped")
+
+
+def show_status(root: Path) -> None:
+    specs = _load_specs(root)
+    state_dir = root / "state"
+    eval_dir = root / "eval"
+    print(f"=== VAE-PA Status ({root}) ===")
+    for s in specs:
+        rdir = root / "runs" / s.name
+        done = (state_dir / "train-done" / f"{s.name}.json").exists()
+        fail = (state_dir / "train-fail" / f"{s.name}.json").exists()
+        claimed = (state_dir / "train-claims" / f"{s.name}.lock").exists()
+        st = "DONE" if done else "FAIL" if fail else "RUN " if claimed else "WAIT"
+        step = 0
+        elbo, pa, sec = "-", "-", "-"
+        tr_log = rdir / "train.jsonl"
+        if tr_log.exists():
+            lines = [ln for ln in tr_log.read_text().splitlines() if ln.strip()]
+            if lines:
+                last = json.loads(lines[-1])
+                step = int(last["step"])
+                elbo = f"{last['elbo']:.3f}"
+                pa = f"{last['pa']:.3f}"
+                sec = f"{last['sec'] / 60:.1f}m"
+        vae_n = sum(_eval_done(eval_dir, f"vae-{s.name}-{k}") for k in CKPT_STEPS)
+        pa_n = sum(_eval_done(eval_dir, f"pa-{s.name}-{k}") for k in CKPT_STEPS)
+        ctrl = int(_eval_done(eval_dir, f"inith-at-vae-{s.name}"))
+        print(
+            f"{s.name:20s} [{st}] step={step:4d}/{s.steps} "
+            f"elbo={elbo:>7s} pa={pa:>6s} t={sec:>6s}  "
+            f"eval vae={vae_n}/5 pa={pa_n}/5 ctrl={ctrl}/1"
+        )
+    wdir = state_dir / "workers"
+    if wdir.exists():
+        print("--- Workers ---")
+        now = time.time()
+        for p in sorted(wdir.glob("*.json")):
+            w = json.loads(p.read_text())
+            age = int(now - w["ts"])
+            print(
+                f"{w['worker']:24s} {w['status']:10s} {w.get('task', ''):24s} ({age}s ago)"
+            )
+    fdir = state_dir / "eval-fail"
+    if fdir.exists() and any(fdir.glob("*.json")):
+        print("--- Eval Failures ---")
+        for p in sorted(fdir.glob("*.json")):
+            print(p.read_text().strip())
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="vae_pa_worker")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    init = sub.add_parser("init", help="write spec.json into root")
+    init.add_argument("--root", required=True)
+    init.add_argument(
+        "--preset", choices=("p1", "p2", "p2b", "p2c", "p2d", "p3"), default="p1"
+    )
+
+    run = sub.add_parser("run", help="run a GPU worker loop")
+    run.add_argument("--root", required=True)
+    run.add_argument("--host", required=True)
+    run.add_argument("--gpu", required=True)
+    run.add_argument("--role", choices=("big", "small"), required=True)
+    run.add_argument("--micro-batch", type=int, default=None)
+    run.add_argument("--conf", default=CONF_DEFAULT)
+    run.add_argument("--sets", default=SETS_DEFAULT)
+    run.add_argument("--data-version", default=DATA_VERSION_DEFAULT)
+    run.add_argument("--data-root", default=DATA_ROOT_DEFAULT)
+    run.add_argument("--poll", type=float, default=15.0)
+
+    st = sub.add_parser("status", help="print progress summary")
+    st.add_argument("--root", required=True)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "init":
+        root = Path(args.root)
+        root.mkdir(parents=True, exist_ok=True)
+        presets = {
+            "p1": p1_specs,
+            "p2": p2_specs,
+            "p2b": p2b_specs,
+            "p2c": p2c_specs,
+            "p2d": p2d_specs,
+            "p3": p3_specs,
+        }
+        chosen = presets[args.preset]()
+        spec_data = [
+            {
+                "name": s.name,
+                "shape": s.shape,
+                "arm": s.arm,
+                "lr": s.lr,
+                "steps": s.steps,
+                "batch": s.batch,
+                "seed": s.seed,
+                "extra_args": list(s.extra_args),
+                "program": s.program,
+                "eval_fn": s.eval_fn,
+            }
+            for s in chosen
+        ]
+        _write_json_atomic(root / "spec.json", spec_data)
+    elif args.cmd == "run":
+        run_worker(args)
+    else:
+        show_status(Path(args.root))
+
+
+if __name__ == "__main__":
+    main()
