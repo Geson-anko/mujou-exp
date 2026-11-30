@@ -514,6 +514,116 @@ def p3_specs() -> list[TrainSpec]:
     ]
 
 
+def p3_t16_specs() -> list[TrainSpec]:
+    """P3 t16c32 verification suite (4x PC-ALM on 4090s + 1x BP on mini-00):
+    tests whether t16c32 (sharper val_mse=0.0066) matches or beats t8c8 once
+    paired with --pullback, LinearKoopmanPredictor, and state_fn."""
+    return [
+        TrainSpec(
+            "t16-pc-ds8-lin-hi-s0",
+            "t16c32",
+            "Ds",
+            "1e-3",
+            seed=0,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.1",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+        TrainSpec(
+            "t16-pc-ls8-s0",
+            "t16c32",
+            "Ls",
+            "1e-3",
+            seed=0,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "2e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+        TrainSpec(
+            "t16-pc-ds16-vis-s0",
+            "t16c32",
+            "Ds",
+            "1e-3",
+            seed=0,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.05",
+                "--no-final-ln",
+                "--s-max",
+                "16",
+                "--vis-weight",
+                "0.25",
+                "--pa-lr",
+                "2e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+        TrainSpec(
+            "t16-pc-ds8-lin-hi-s2",
+            "t16c32",
+            "Ds",
+            "1e-3",
+            seed=2,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.1",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+        TrainSpec(
+            "t16-bp-ds8-lin-hi-s0",
+            "t16c32",
+            "Ds",
+            "1e-3",
+            seed=0,
+            extra_args=(
+                "--pullback",
+                "--causal",
+                "--layer-scale",
+                "0.1",
+                "--no-final-ln",
+                "--s-max",
+                "8",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:state_fn",
+        ),
+    ]
+
+
 def _ckpt_name(step: int, batch: int = 128) -> str:
     return f"{step * batch * 0.1:07.1f}.pt"
 
@@ -984,7 +1094,9 @@ def main(argv: list[str] | None = None) -> None:
     init = sub.add_parser("init", help="write spec.json into root")
     init.add_argument("--root", required=True)
     init.add_argument(
-        "--preset", choices=("p1", "p2", "p2b", "p2c", "p2d", "p3"), default="p1"
+        "--preset",
+        choices=("p1", "p2", "p2b", "p2c", "p2d", "p3", "p3t16"),
+        default="p1",
     )
 
     run = sub.add_parser("run", help="run a GPU worker loop")
@@ -1013,6 +1125,7 @@ def main(argv: list[str] | None = None) -> None:
             "p2c": p2c_specs,
             "p2d": p2d_specs,
             "p3": p3_specs,
+            "p3t16": p3_t16_specs,
         }
         chosen = presets[args.preset]()
         spec_data = [
