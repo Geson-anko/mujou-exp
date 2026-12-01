@@ -1,6 +1,7 @@
 """Build ``exp/vision/report-vae-pa.html``, the standalone report of the
-two-level VAE -> PA experiments (P1-P2d BP and P3 PC-ALM), from NAS run logs
-and the page template ``vae_pa.html.in`` next to this file.
+two-level VAE -> PA experiments (v1 P1-P3, P3-t16, and v2 Stage 1a-3 with
+HybridNorm, Arm G2, 512x8 scaling, and 512x8 PC-ALM), from NAS run logs and
+the page template ``vae_pa.html.in`` next to this file.
 
 Usage::
 
@@ -38,26 +39,40 @@ STAGE_JUDGES = (
     ("p2c", "vae-pa-p2c/p2c-judge.json"),
     ("p2d", "vae-pa-p2d/p2d-judge.json"),
     ("p3", "vae-pa-p3/p3-judge.json"),
+    ("p3t16", "vae-pa-p3-t16/p3-t16-judge.json"),
+)
+
+V2_JUDGES = (
+    ("v2s1a", "vae-pa-v2-s1a/v2-s1a-judge-zurich.json"),
+    ("v2s1b", "vae-pa-v2-s1b/v2-s1b-judge-zurich.json"),
+    ("v2s2", "vae-pa-v2-s2/v2-s2-judge-zurich.json"),
+    ("v2s3", "vae-pa-v2-s3/v2-s3-judge-zurich.json"),
 )
 
 CURVE_RUNS = {
-    "bp_ls8_s0": "vae-pa-p2d/runs/p2d-ls8-pa2e-4",
-    "pc_ls8_s0": "vae-pa-p3/runs/p3-pc-ls8-s0",
-    "bp_ds16_s0": "vae-pa-p2c/runs/p2c-ds16-lin-vis",
-    "pc_ds16_s0": "vae-pa-p3/runs/p3-pc-ds16-vis-s0",
     "bp_ds8hi_s0": "vae-pa-p2c/runs/p2c-ds8-lin-hi",
     "pc_ds8hi_s0": "vae-pa-p3/runs/p3-pc-ds8-lin-hi-s0",
-    "bp_ls8_s2": "vae-pa-p3/runs/p3-bp-ls8-s2",
-    "pc_ls8_s2": "vae-pa-p3/runs/p3-pc-ls8-s2",
+    "bp_ls8_s0": "vae-pa-p2d/runs/p2d-ls8-pa2e-4",
+    "pc_ls8_s0": "vae-pa-p3/runs/p3-pc-ls8-s0",
+    "v2g2_bp_256": "vae-pa-v2-s2/runs/v2g2-hyb-pb1",
+    "v2g2_pc_256": "vae-pa-v2-s2/runs/v2g2-pc-hyb-pb1",
+    "v2g2_bp_512": "vae-pa-v2-s2/runs/v2g2-hyb-pb1-s512",
+    "v2g2_pc_512": "vae-pa-v2-s3/runs/v2g2-pc-hyb-pb1-s512",
+    "v2g2_s512_s2": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-s512-s2",
+    "v2g2_s512_b2": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-s512-b2",
+    "v2g2_t16": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-t16",
+    "v2g2_pb": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-pb",
 }
 
 RECON_IMAGES = {
     "p1_t8c8_1e4": "vae-pa/runs/t8c8-S1-lr1e-4/recon/006000.png",
     "p1_t8c8_1e3": "vae-pa/runs/t8c8-S1-lr1e-3/recon/006000.png",
     "p1_t16c32_1e3": "vae-pa/runs/t16c32-S1-lr1e-3/recon/006000.png",
-    "bp_ls8_s0": "vae-pa-p2d/runs/p2d-ls8-pa2e-4/recon/006000.png",
-    "pc_ls8_s0": "vae-pa-p3/runs/p3-pc-ls8-s0/recon/006000.png",
-    "pc_ds8hi_s0": "vae-pa-p3/runs/p3-pc-ds8-lin-hi-s0/recon/006000.png",
+    "p3_pc_ds8hi": "vae-pa-p3/runs/p3-pc-ds8-lin-hi-s0/recon/006000.png",
+    "v2_pc_s512": "vae-pa-v2-s3/runs/v2g2-pc-hyb-pb1-s512/recon/006000.png",
+    "v2_b2_s512": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-s512-b2/recon/006000.png",
+    "v2_t16": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-t16/recon/006000.png",
+    "v2_pb": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-pb/recon/006000.png",
 }
 
 
@@ -70,10 +85,16 @@ def _r(x: float | None, digits: int = 5) -> float | None:
 def _round_score(s: dict[str, Any] | None) -> dict[str, float | None] | None:
     if s is None:
         return None
-    return {k: _r(float(v), 5) for k, v in s.items()}
+    return {k: _r(float(v), 5) if v is not None else None for k, v in s.items()}
 
 
-def _encode_jpg(path: Path, size: int = 480, quality: int = 62) -> str:
+def _round_pillars(p: dict[str, Any] | None) -> dict[str, Any] | None:
+    if p is None:
+        return None
+    return {k: _round_score(v) for k, v in p.items()}
+
+
+def _encode_jpg(path: Path, size: int = 384, quality: int = 46) -> str:
     """Resize a recon PNG grid and return a base64 JPEG data URL."""
     with Image.open(path) as im:
         im = im.convert("RGB")
@@ -94,8 +115,8 @@ def _train_curve(run_dir: Path) -> dict[str, list[Any]]:
             continue
         row = json.loads(ln)
         steps.append(int(row["step"]))
-        elbo.append(_r(float(row["elbo"]), 5))
-        pa.append(_r(float(row["pa"]), 5))
+        elbo.append(_r(float(row["elbo"]), 4))
+        pa.append(_r(float(row["pa"]), 4))
     return {"step": steps, "elbo": elbo, "pa": pa}
 
 
@@ -156,6 +177,52 @@ def _mean_curves(curves: list[list[float]]) -> list[float | None]:
     return [_r(sum(curves[i][j] for i in range(n)) / n, 5) for j in range(m)]
 
 
+def _extract_v2_stage(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = json.loads(path.read_text())
+    ref = {
+        "pca": {
+            "lin": _round_score(raw["pca"]["lin"]) if raw.get("pca") else None,
+            "pillars": (
+                _round_pillars(raw["pca"]["pillars"]) if raw.get("pca") else None
+            ),
+        },
+        "mean8": {
+            "lin": _round_score(raw["mean8"]["lin"]) if raw.get("mean8") else None,
+            "pillars": (
+                _round_pillars(raw["mean8"]["pillars"]) if raw.get("mean8") else None
+            ),
+        },
+    }
+    runs_out: list[dict[str, Any]] = []
+    for r in raw["runs"]:
+        v6 = r.get("val_6000") or {}
+        pls = r.get("pillars") or {}
+        pa6 = r["pa"].get("6000") or r["pa"].get(6000)
+        runs_out.append(
+            {
+                "name": r["name"],
+                "shape": r["shape"],
+                "arm": r["arm"],
+                "lr": r["lr"],
+                "passed_screen": bool(r.get("passed_screen")),
+                "passed_3pillar": bool(r.get("passed_3pillar")),
+                "c_pca": _r(pa6.get("c_pca"), 4) if pa6 else None,
+                "pa6000": _round_score(pa6),
+                "vae6000": _round_score(r["vae"].get("6000") or r["vae"].get(6000)),
+                "ctrl": _round_score(r.get("init_h_at_vae")),
+                "pillars": {
+                    k: _round_pillars(pls.get(k))
+                    for k in ("pa_final", "vae_final", "init_h", "init_h_at_vae")
+                },
+                "val_mse": _r(v6.get("val_mse"), 4),
+                "used": v6.get("used"),
+                "val_rel": _r(v6.get("val_rel"), 4),
+                "rank": _r(v6.get("rank"), 3),
+            }
+        )
+    return ref, {"runs": runs_out}
+
+
 def extract(runs: Path) -> dict[str, Any]:
     """Extract all verified numbers and compressed recon images from ``runs``."""
     ref_ev = runs / "fnd-f0-eval"
@@ -169,7 +236,10 @@ def extract(runs: Path) -> dict[str, Any]:
     stages: dict[str, Any] = {}
     ref_val: dict[str, Any] = {}
     for key, rel in STAGE_JUDGES:
-        raw = json.loads((runs / rel).read_text())
+        p = runs / rel
+        if not p.exists():
+            continue
+        raw = json.loads(p.read_text())
         if not ref_val:
             ref_val = {
                 "pca": _round_score(raw["pca"]),
@@ -189,12 +259,12 @@ def extract(runs: Path) -> dict[str, Any]:
                     "pa": {
                         str(k): _round_score(v)
                         for k, v in r["pa"].items()
-                        if v is not None
+                        if v is not None and str(k) == "6000"
                     },
                     "vae": {
                         str(k): _round_score(v)
                         for k, v in r["vae"].items()
-                        if v is not None
+                        if v is not None and str(k) == "6000"
                     },
                     "ctrl": _round_score(r.get("init_h_at_vae")),
                     "val_mse": _r(v6.get("val_mse"), 4),
@@ -209,29 +279,43 @@ def extract(runs: Path) -> dict[str, Any]:
     state_codes = (
         ("init_h_s0", "st-ds16-vis-0"),
         ("inith_at_vae", "st-ls16-bidir-inithvae"),
-        ("st_ds16_vis_2k", "st-ds16-vis-2000"),
         ("st_ds16_vis_6k", "st-ds16-vis-6000"),
         ("st_ds8_lin_hi_6k", "st-ds8-lin-hi-6000"),
-        ("st_ls16_bidir_2k", "st-ls16-bidir-2000"),
-        ("st_ls16_bidir_6k", "st-ls16-bidir-6000"),
-        ("st_ls16_pa2e4_6k", "st-ls16-pa2e-4-6000"),
-        ("st_ls8_pa2e4_2k", "st-ls8-pa2e-4-2000"),
         ("st_ls8_pa2e4_6k", "st-ls8-pa2e-4-6000"),
-        ("st_ls32_pa3e4_6k", "st-ls32-pa3e-4-6000"),
     )
     state_val = {k: _val_score(p2d_st, code, pca_val_c) for k, code in state_codes}
 
-    # Training curves for matched BP vs PC-ALM pairs
-    curves = {k: _train_curve(runs / rel) for k, rel in CURVE_RUNS.items()}
+    # v2 stages (3-pillar Zurich judgments)
+    v2: dict[str, Any] = {}
+    ref_v2: dict[str, Any] = {}
+    for key, rel in V2_JUDGES:
+        p = runs / rel
+        if not p.exists():
+            continue
+        r_ref, stage_obj = _extract_v2_stage(p)
+        if not ref_v2:
+            ref_v2 = r_ref
+        v2[key] = stage_obj
 
-    # Held-out Zurich minGRU + lin + content
+    # Fixed-target cross-prediction summary (v2s2 + v2s3)
+    ft_path = runs / "vae-pa-v2-s3" / "diag_k256" / "summary.json"
+    fixed_target = json.loads(ft_path.read_text()) if ft_path.exists() else {}
+
+    # Training curves for matched BP vs PC-ALM pairs (v1 and v2)
+    curves = {
+        k: _train_curve(runs / rel)
+        for k, rel in CURVE_RUNS.items()
+        if (runs / rel / "train.jsonl").exists()
+    }
+
+    # Held-out Zurich v1 minGRU + lin + content
     pca_g = _load_gru(ref_ev / "gru" / "pca")
     rot_g = _load_gru(ref_ev / "gru" / "rot")
     zur_specs = (
-        ("pca", "pca（画素基準）", "ref", ref_ev, "pca", pca_g),
+        ("pca", "pca（画素基準・参考）", "ref", ref_ev, "pca", pca_g),
         (
             "mean8",
-            "mean8（時間平均）",
+            "mean8（時間平均・参考）",
             "ref",
             ref_ev,
             "mean8",
@@ -252,22 +336,6 @@ def extract(runs: Path) -> dict[str, Any]:
             p3_ev,
             "inith-at-vae-p3-pc-ls8-s0",
             _load_gru(p2d_st / "gru" / "st-ls8-inithvae"),
-        ),
-        (
-            "bp_ds16_s0",
-            "BP Ds (s_max=16, vis)",
-            "bp",
-            p2d_st,
-            "st-ds16-vis-6000",
-            _load_gru(p2d_st / "gru" / "st-ds16-vis-6000"),
-        ),
-        (
-            "pc_ds16_s0",
-            "PC-ALM Ds (s_max=16, vis)",
-            "pc",
-            p3_ev,
-            "pa-p3-pc-ds16-vis-s0-6000",
-            _load_gru(p3_ev / "gru" / "gru-p3-pc-ds16-vis-s0"),
         ),
         (
             "bp_ds8hi_s0",
@@ -352,20 +420,14 @@ def extract(runs: Path) -> dict[str, Any]:
         )
 
     pair_specs = (
-        ("vs 基準", "PC-ALM Ds (high-lr) vs pca", "pc_ds8hi_s0", "pca"),
-        ("vs 基準", "PC-ALM Ds (high-lr) vs VAE@6000", "pc_ds8hi_s0", "vae_pb"),
-        ("vs 基準", "PC-ALM Ds (high-lr) vs init-h@vae", "pc_ds8hi_s0", "inith_vae"),
-        ("vs 基準", "PC-ALM Ls (s0) vs pca", "pc_ls8_s0", "pca"),
-        ("vs 基準", "PC-ALM Ls (s0) vs VAE@6000", "pc_ls8_s0", "vae_pb"),
-        ("vs 基準", "PC-ALM Ls (s0) vs init-h@vae", "pc_ls8_s0", "inith_vae"),
-        ("vs 基準", "PC-ALM Ls (s2) vs pca", "pc_ls8_s2", "pca"),
-        ("vs 基準", "PC-ALM Ls (s2) vs VAE@6000", "pc_ls8_s2", "vae_pb"),
-        ("vs 基準", "PC-ALM Ls (s2) vs init-h@vae", "pc_ls8_s2", "inith_vae"),
-        ("vs 基準", "PC-ALM Ds (vis) vs pca", "pc_ds16_s0", "pca"),
-        ("vs 基準", "PC-ALM Ds (vis) vs VAE@6000", "pc_ds16_s0", "vae_pb"),
+        ("vs 対照", "PC-ALM Ds (high-lr) vs VAE@6000", "pc_ds8hi_s0", "vae_pb"),
+        ("vs 対照", "PC-ALM Ds (high-lr) vs init-h@vae", "pc_ds8hi_s0", "inith_vae"),
+        ("vs 対照", "PC-ALM Ds (high-lr) vs pca（参考）", "pc_ds8hi_s0", "pca"),
+        ("vs 対照", "PC-ALM Ls (s0) vs VAE@6000", "pc_ls8_s0", "vae_pb"),
+        ("vs 対照", "PC-ALM Ls (s0) vs init-h@vae", "pc_ls8_s0", "inith_vae"),
+        ("vs 対照", "PC-ALM Ls (s2) vs VAE@6000", "pc_ls8_s2", "vae_pb"),
         ("PC-ALM vs BP", "PC-ALM Ds (high-lr) vs BP", "pc_ds8hi_s0", "bp_ds8hi_s0"),
         ("PC-ALM vs BP", "PC-ALM Ls (s0) vs BP", "pc_ls8_s0", "bp_ls8_s0"),
-        ("PC-ALM vs BP", "PC-ALM Ds (vis) vs BP", "pc_ds16_s0", "bp_ds16_s0"),
         ("PC-ALM vs BP", "PC-ALM Ls (s2) vs BP", "pc_ls8_s2", "bp_ls8_s2"),
     )
     pair_rows: list[dict[str, Any]] = []
@@ -388,12 +450,19 @@ def extract(runs: Path) -> dict[str, Any]:
             }
         )
 
-    images = {k: _encode_jpg(runs / rel) for k, rel in RECON_IMAGES.items()}
+    images = {
+        k: _encode_jpg(runs / rel)
+        for k, rel in RECON_IMAGES.items()
+        if (runs / rel).exists()
+    }
 
     return {
         "ref": ref_val,
+        "ref_v2": ref_v2,
         "stages": stages,
         "state_val": state_val,
+        "v2": v2,
+        "fixed_target": fixed_target,
         "curves": curves,
         "zurich": {"lags_sec": lags_sec, "rows": zurich_rows, "pairs": pair_rows},
         "img": images,
