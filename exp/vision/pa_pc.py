@@ -41,6 +41,7 @@ and ``pa.h_halves`` / ``pa.vae_halves``.
 """
 
 import argparse
+import importlib
 import json
 import math
 import time
@@ -453,6 +454,19 @@ def _vae_posterior(vae: TubeletVAE, x: Tensor) -> tuple[Tensor, Tensor]:
 
 def _vae_decode(vae: TubeletVAE, z: Tensor) -> Tensor:
     return vae.decode(z)
+
+
+def _prepare_compile_runtime(device: torch.device) -> None:
+    """Configure single-process Inductor compilation and pre-import Triton on the
+    main thread before ``mujou`` spawns background worker threads."""
+    import torch._inductor.config as inductor_cfg
+
+    inductor_cfg.compile_threads = 1
+    if device.type == "cuda":
+        try:
+            importlib.import_module("triton")
+        except ImportError:
+            pass
 
 
 class VAENode(Node):
@@ -1143,6 +1157,9 @@ class VAEPAPC(mujou.Network):
             raise ValueError(
                 "LinearKoopmanPredictor and two_stack are mutually exclusive"
             )
+        if compile_model:
+            _prepare_compile_runtime(torch.device(device))
+        self._device_obj = torch.device(device)
         self.vae_mod = vae
         self.mods = mods
         self.tau = tau
@@ -1214,6 +1231,70 @@ class VAEPAPC(mujou.Network):
         self.prev = self.inp.prev
         self.vae_stats = self.vae.stats
         self.pa_stats = self.pa_pred.stats
+        if compile_model:
+            self._warmup_compile()
+
+    def _warmup_compile(self) -> None:
+        """Warm up all per-node compiled graphs sequentially on the main thread
+        so ``mujou`` worker threads never trigger lazy Triton/Inductor init."""
+        dev = self._device_obj
+        x_spec = self.inp.act_spec.field("x", TensorSpec)
+        hid_spec = self.inp.act_spec.field("hidden", TensorSpec)
+        ell_spec = self.inp.act_spec.field("ell", TensorSpec)
+        x_full = x_spec.zeros(device=dev)
+        x_in = x_full[:, : self.vae._in_frames]
+        hid = hid_spec.zeros(device=dev)
+        hid[:, ::2] = True
+        ell = ell_spec.zeros(device=dev)
+        dt = self.vae.vae.log_sigma.dtype
+
+        # 1. VAENode inference & autograd paths.
+        with torch.no_grad(), self.vae._ctx():
+            _ = self.vae._posterior_fn(self.vae.vae, x_in)
+            if self.vae._two_stack:
+                _ = self.vae._posterior_fn(self.vae.vae, x_full)
+            if self.vae._lookahead:
+                _ = self.vae._posterior_fn(
+                    self.vae.vae, x_full[:, self.vae._in_frames :]
+                )
+        with torch.enable_grad():
+            with self.vae._ctx():
+                mu_r, lv_r = self.vae._posterior_fn(self.vae.vae, x_in)
+            z = mu_r.to(dt) + lv_r.to(dt) * 0.0
+            with self.vae._ctx():
+                y_r = self.vae._decode_fn(self.vae.vae, z).to(dt)
+            torch.autograd.grad(y_r.sum(), self.vae._params, allow_unused=True)
+
+        # 2. PAEncoderNode inference & autograd paths.
+        tok_dummy = self.vae.tok_spec.field("tokens", TensorSpec).zeros(device=dev)[
+            :, : self.pa_enc._in_toks
+        ]
+        with torch.no_grad():
+            _ = self.pa_enc._encode_visible(tok_dummy, hid)
+        with torch.enable_grad():
+            h_enc = self.pa_enc._encode_visible(tok_dummy, hid)
+            torch.autograd.grad(h_enc.sum(), self.pa_enc._params, allow_unused=True)
+
+        # 3. PAPredictorNode inference & autograd path.
+        if isinstance(self.pa_pred.predictor, Predictor):
+            h_dummy = (
+                self.pa_enc.act_spec.field("h", TensorSpec)
+                .zeros(device=dev)
+                .requires_grad_()
+            )
+            ell_arg = ell if self.pa_pred._scaled else None
+            with torch.enable_grad():
+                y_hat = self.pa_pred._predict_transformer(
+                    self.pa_pred.predictor, h_dummy, hid, ell_arg
+                )
+                torch.autograd.grad(
+                    y_hat.sum(),
+                    [h_dummy, *self.pa_pred._params],
+                    allow_unused=True,
+                )
+
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
 
 # -- P3 training loop (i.i.d. batches via mujou.run_manually) -------------------
