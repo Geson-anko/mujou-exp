@@ -2288,3 +2288,56 @@ class TestEncMaskTokenAndPrecision:
             for p in m.parameters():
                 if p.requires_grad and p.grad is not None:
                     assert torch.isfinite(p.grad).all()
+
+    def test_compile_joint_backward_matches_eager_and_clean_keys(self, tmp_path):
+        conf = from_dict(small_conf())
+        shape = tok_vae.SHAPES["t8c8"]
+        vae_e = tok_vae.build(shape, seed=3, device="cpu", width=WIDTH)
+        vae_c = tok_vae.build(shape, seed=3, device="cpu", width=WIDTH)
+        mods_e = build(
+            conf, seed=5, pred_width=64, pred_blocks=1, norm="hybrid",
+            enc_width=128, enc_blocks=2, enc_mask_token=True,
+        )  # fmt: skip
+        mods_c = build(
+            conf, seed=5, pred_width=64, pred_blocks=1, norm="hybrid",
+            enc_width=128, enc_blocks=2, enc_mask_token=True,
+        )  # fmt: skip
+        x = stacks(2, 8, 128, seed=5)
+        gen = torch.Generator().manual_seed(7)
+        u = torch.rand(x.shape, generator=gen)
+        eps = torch.randn(2, 4, 16, 16, 8, generator=gen)
+        hidden = fnd_jepa.draw_masks(2, 4, 8, True, gen)[0]
+        r_eager = joint_backward(vae_e, mods_e, x, u, eps, hidden, heads=2, times=4)
+        compiled_terms = torch.compile(joint_terms, backend="eager")
+        r_comp = joint_backward(
+            vae_c, mods_c, x, u, eps, hidden, heads=2, times=4,
+            terms_fn=compiled_terms,
+        )  # fmt: skip
+        for k, v in r_comp.items():
+            assert torch.isfinite(v)
+            torch.testing.assert_close(v, r_eager[k], rtol=1e-5, atol=1e-5)
+        for mod in (vae_c, mods_c.encoder, mods_c.predictor):
+            assert not any("_orig_mod" in k for k in mod.state_dict())
+
+        # CLI --compile records setting in pa.json without mutating state_dict keys.
+        root = tours_128(tmp_path / "d_comp", n=48)
+        cfg = tmp_path / "cfg_comp.yaml"
+        cfg.write_text(yaml.safe_dump(small_conf()))
+        out = tmp_path / "run_comp"
+        main([
+            "--hires-data", root.name, "--root", str(root), "--shape", "t8c8",
+            "--arm", "G2", "--norm", "hybrid", "--s-max", "2",
+            "--pred-width", "64", "--pred-blocks", "1",
+            "--enc-width", "128", "--enc-blocks", "1",
+            "--enc-mask-token", "--compile",
+            "--lr", "1e-3", "--steps", "1", "--batch", "2", "--warmup", "1",
+            "--vae-width", str(WIDTH), "--val-count", "2", "--held-count", "4",
+            "--log-every", "1", "--config", str(cfg), "--device", "cpu",
+            "--out", str(out),
+        ])  # fmt: skip
+        settings = json.loads((out / "pa.json").read_text())
+        assert settings["compile"] is True
+        ck = sorted((out / "ckpt").iterdir())[-1]
+        _, _, vae_ld, mods_ld = load(ck, "cpu")
+        for mod in (vae_ld, mods_ld.encoder, mods_ld.predictor):
+            assert not any("_orig_mod" in k for k in mod.state_dict())

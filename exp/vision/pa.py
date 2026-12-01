@@ -1325,9 +1325,11 @@ def joint_backward(
     micro_batch: int | None = None,
     beta: float = 1.0,
     precision: str = "fp32",
+    terms_fn: Callable[..., dict[str, Tensor]] | None = None,
 ) -> dict[str, Tensor]:
-    """Compute ``joint_terms`` and call ``backward()``, accumulating gradients
-    over ``micro_batch``-sized chunks when ``micro_batch`` < ``len(x)``.
+    """Compute ``joint_terms`` (or ``terms_fn``) and call ``backward()``,
+    accumulating gradients over ``micro_batch``-sized chunks when
+    ``micro_batch`` < ``len(x)``.
 
     Because neither the VAE nor PA uses cross-sample normalization and every
     loss term is a mean over samples (reweighting the visible-token term by
@@ -1344,9 +1346,10 @@ def joint_backward(
     mb = b if micro_batch is None else micro_batch
     if mb <= 0 or b % mb != 0:
         raise ValueError(f"micro_batch must be a positive divisor of {b}, not {mb}")
+    fn = joint_terms if terms_fn is None else terms_fn
     chunks = b // mb
     if chunks == 1:
-        terms = joint_terms(
+        terms = fn(
             vae, mods, x, u, eps, hidden, heads=heads, times=times,
             ell=ell, vis_weight=vis_weight, pullback=pullback, causal=causal,
             final_ln=final_ln, x_fut=x_fut, x_target=x_target,
@@ -1371,7 +1374,7 @@ def joint_backward(
             )
         else:
             eff_vis_weight = vis_weight
-        terms = joint_terms(
+        terms = fn(
             vae, mods, x[s], u[s], eps[s], hidden[s], heads=heads, times=times,
             ell=None if ell is None else ell[s], vis_weight=eff_vis_weight,
             pullback=pullback, causal=causal, final_ln=final_ln,
@@ -1719,6 +1722,7 @@ def train(
     enc_blocks: int | None = None,
     enc_mask_token: bool = False,
     precision: str = "fp32",
+    compile_model: bool = False,
 ) -> None:
     """Learn the VAE of ``shape`` and PA together (module docstring) on the
     128 px data ``hires_data`` at ``root`` into ``out``: ``config.yaml``
@@ -1802,6 +1806,7 @@ def train(
         "enc_blocks": total_blocks,
         "enc_mask_token": enc_mask_token,
         "precision": precision,
+        "compile": compile_model,
         "steps": steps,
         "batch": batch,
         "micro_batch": mb,
@@ -1833,6 +1838,7 @@ def train(
     )  # fmt: skip
     lr_pa = lr if pa_lr is None else pa_lr
     opt = _optimizer(vae, mods, conf, lr, pa_lr=lr_pa, enc_width=m.width)
+    step_terms: Any = torch.compile(joint_terms) if compile_model else joint_terms
     vae_params, pa_params = list(vae.parameters()), mods.parameters()
     units = Units(data, root, "all", seed=seed + DRAW_SEED)
     mask_gen = torch.Generator().manual_seed(seed + MASK_SEED)
@@ -1938,7 +1944,7 @@ def train(
                 causal=causal_eff, final_ln=final_ln, x_fut=x_fut_dev,
                 x_target=x_target_dev, pred_mask=pred_mask_dev,
                 again=checkpoint_blocks, micro_batch=mb, beta=beta,
-                precision=precision,
+                precision=precision, terms_fn=step_terms,
             )  # fmt: skip
             norms = [_grad_norm(vae_params), _grad_norm(pa_params)]
             opt.step()
@@ -2240,6 +2246,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
                     help="replace masked PA encoder tokens with learned mask_token (fixed seq len)")  # fmt: skip
     ap.add_argument("--precision", choices=PRECISIONS, default="fp32",
                     help="training precision (fp32, tf32, or bf16 autocast)")  # fmt: skip
+    ap.add_argument("--compile", action="store_true",
+                    help="compile model forward/backward with torch.compile")  # fmt: skip
     ap.add_argument("--steps", type=int, default=6000)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--micro-batch", type=int, help="gradient accumulation chunk size")
@@ -2272,7 +2280,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
           pullback=a.pullback, causal=a.causal, layer_scale=a.layer_scale,
           final_ln=not a.no_final_ln, beta=a.beta, norm=a.norm,
           enc_width=a.enc_width, enc_blocks=a.enc_blocks,
-          enc_mask_token=a.enc_mask_token, precision=a.precision)  # fmt: skip
+          enc_mask_token=a.enc_mask_token, precision=a.precision,
+          compile_model=a.compile)  # fmt: skip
     return a.out
 
 

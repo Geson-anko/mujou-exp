@@ -1081,3 +1081,78 @@ class TestV2S4Specs:
         )
         env = worker._clean_env("0", "t", "/tmp/data")
         assert env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+
+
+class TestV2S5Specs:
+    def test_v2s5_specs_and_step0_keys(self):
+        specs = worker.v2s5_specs()
+        assert [s.name for s in specs] == [
+            "v2s5-bp-g1b-b32mb16",
+            "v2s5-bp-h631-b32",
+            "v2s5-pc-l304-b32",
+            "v2s5-bp-l304-b32",
+            "v2s5-bp-b87-b64",
+        ]
+        by_name = {s.name: s for s in specs}
+        for s in specs:
+            assert s.shape == "t8c8" and s.arm == "G2"
+            assert "--compile" in s.extra_args
+            assert "--enc-mask-token" in s.extra_args
+            assert worker._opt_arg(s.extra_args, "--precision") == "bf16"
+        assert by_name["v2s5-bp-g1b-b32mb16"].min_vram_gb == 20
+        assert by_name["v2s5-bp-l304-b32"].steps == 12000
+        assert by_name["v2s5-bp-b87-b64"].steps == 12000
+        # Different encoder sizes and programs produce distinct step-0 PA keys.
+        pa_keys = {worker._step0_key(s, "pa") for s in specs}
+        assert len(pa_keys) == 5
+
+    def test_dynamic_ckpt_steps_eval_tasks_and_keep_code(self, tmp_path):
+        root = tmp_path / "w5"
+        worker.main(["init", "--root", str(root), "--preset", "v2s5"])
+        specs = worker._load_specs(root)
+        assert any(s.min_vram_gb == 20 for s in specs)
+        assert worker._should_keep_code("pa-v2s5-bp-l304-b32-12000", specs)
+        assert not worker._should_keep_code("pa-v2s5-bp-l304-b32-2000", specs)
+
+        # Populate checkpoints + val steps for the 12000-step run; verify 12000, 10000,
+        # 6000, 2000 are queued (in descending order) and 4000/1000 are NOT expected.
+        sp_12k = next(s for s in specs if s.name == "v2s5-bp-l304-b32")
+        rdir = root / "runs" / sp_12k.name
+        (rdir / "ckpt").mkdir(parents=True)
+        for st in (0, 2000, 6000, 10000, 12000):
+            (rdir / "ckpt" / worker._ckpt_name(st, sp_12k.batch)).write_text("x")
+        (rdir / "val.jsonl").write_text(
+            "\n".join(json.dumps({"step": st}) for st in (0, 2000, 6000, 10000, 12000))
+            + "\n"
+        )
+        tasks = worker._eval_tasks(root, [sp_12k], "big")
+        codes = [t[0] for t in tasks]
+        assert codes[:5] == [
+            f"pa-{sp_12k.name}-0",
+            f"pa-{sp_12k.name}-12000",
+            f"pa-{sp_12k.name}-10000",
+            f"pa-{sp_12k.name}-6000",
+            f"pa-{sp_12k.name}-2000",
+        ]
+        assert f"inith-at-vae-{sp_12k.name}" in codes
+        assert not worker._all_done(root, [sp_12k])
+
+    def test_run_train_does_not_duplicate_micro_batch(self, tmp_path, monkeypatch):
+        sp = next(s for s in worker.v2s5_specs() if s.name == "v2s5-bp-g1b-b32mb16")
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, env=None, stdout=None, stderr=None):
+            seen_cmds.append(list(cmd))
+
+            class _Res:
+                returncode = 0
+
+            return _Res()
+
+        monkeypatch.setattr(worker.subprocess, "run", fake_run)
+        rc = worker._run_train(
+            sp, tmp_path, "0", micro_batch=8, data_version="dv", data_root="/d",
+            worker_id="w0",
+        )  # fmt: skip
+        assert rc == 0
+        assert seen_cmds[0].count("--micro-batch") == 1

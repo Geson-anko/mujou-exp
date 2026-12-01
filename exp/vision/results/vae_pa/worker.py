@@ -19,16 +19,20 @@ run on a background thread pool so the GPU moves directly to the next
 
 import argparse
 import json
+import math
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from exp.vision.jepa_iid import ckpt_steps
 
 CONF_DEFAULT = "/nas/geson/mujou-exp/runs/v18c-long/v18c-lr1e-4-lam0.5-r0.5-s0"
 SETS_DEFAULT = "/nas/geson/mujou-exp/runs/v18c-tlin"
@@ -49,6 +53,7 @@ class TrainSpec:
     extra_args: tuple[str, ...] = ()
     program: str = "exp.vision.pa"
     eval_fn: str = "exp.vision.pa:h_fn"
+    min_vram_gb: int = 0
 
 
 def p1_specs() -> list[TrainSpec]:
@@ -1069,6 +1074,132 @@ def v2s4_specs() -> list[TrainSpec]:
     ]
 
 
+def v2s5_specs() -> list[TrainSpec]:
+    """Wave 5 (G2 `t8c8`, `HybridNorm`, `pred_blocks=1`, `--enc-mask-token`,
+    `--precision bf16`, `--compile`): scale encoder width/depth up to ~1.02B
+    at lower batch sizes (LPT order)."""
+    base = (
+        "--norm",
+        "hybrid",
+        "--s-max",
+        "8",
+        "--pred-blocks",
+        "1",
+        "--pred-width",
+        "256",
+        "--enc-mask-token",
+        "--precision",
+        "bf16",
+        "--compile",
+        "--pa-lr",
+        "3e-4",
+    )
+    return [
+        TrainSpec(
+            "v2s5-bp-g1b-b32mb16",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=6000,
+            batch=32,
+            min_vram_gb=20,
+            extra_args=(
+                *base,
+                "--enc-width",
+                "1536",
+                "--enc-blocks",
+                "36",
+                "--micro-batch",
+                "16",
+                "--warmup",
+                "1000",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s5-bp-h631-b32",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=6000,
+            batch=32,
+            min_vram_gb=14,
+            extra_args=(
+                *base,
+                "--enc-width",
+                "1280",
+                "--enc-blocks",
+                "32",
+                "--warmup",
+                "1000",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s5-pc-l304-b32",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=6000,
+            batch=32,
+            min_vram_gb=12,
+            extra_args=(
+                *base,
+                "--enc-width",
+                "1024",
+                "--enc-blocks",
+                "24",
+                "--warmup",
+                "1000",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s5-bp-l304-b32",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=12000,
+            batch=32,
+            min_vram_gb=12,
+            extra_args=(
+                *base,
+                "--enc-width",
+                "1024",
+                "--enc-blocks",
+                "24",
+                "--warmup",
+                "1500",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s5-bp-b87-b64",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=12000,
+            batch=64,
+            min_vram_gb=12,
+            extra_args=(
+                *base,
+                "--enc-width",
+                "768",
+                "--enc-blocks",
+                "12",
+                "--warmup",
+                "1500",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+    ]
+
+
 def _ckpt_name(step: int, batch: int = 128) -> str:
     return f"{step * batch * 0.1:07.1f}.pt"
 
@@ -1122,6 +1253,28 @@ def _val_steps(run_dir: Path) -> set[int]:
     return steps
 
 
+def _gpu_vram_gb(gpu: str) -> float:
+    """Return total VRAM (GiB) of ``gpu`` via ``nvidia-smi``, or ``inf`` if unavailable."""
+    dev_id = gpu.split(",")[0].strip()
+    if not dev_id:
+        return math.inf
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits",
+                "-i",
+                dev_id,
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return float(out.strip().splitlines()[0]) / 1024.0
+    except OSError, ValueError, IndexError, subprocess.SubprocessError:
+        return math.inf
+
+
 def _load_specs(root: Path) -> list[TrainSpec]:
     spec_file = root / "spec.json"
     if not spec_file.exists():
@@ -1139,6 +1292,7 @@ def _load_specs(root: Path) -> list[TrainSpec]:
             extra_args=tuple(r.get("extra_args", ())),
             program=str(r.get("program", "exp.vision.pa")),
             eval_fn=str(r.get("eval_fn", "exp.vision.pa:h_fn")),
+            min_vram_gb=int(r.get("min_vram_gb", 0)),
         )
         for r in raw
     ]
@@ -1150,13 +1304,17 @@ def _eval_done(eval_dir: Path, code: str) -> bool:
     ).exists()
 
 
-def _should_keep_code(code: str) -> bool:
-    """Return whether ``code`` is a step-0, step-6000, or init-h@vae code."""
-    return (
+def _should_keep_code(code: str, specs: Sequence[TrainSpec] | None = None) -> bool:
+    """Return whether ``code`` is a step-0, final-step, or init-h@vae code."""
+    if (
         code.endswith("-0")
         or code.endswith("-6000")
         or code.startswith("inith-at-vae-")
-    )
+    ):
+        return True
+    if specs is not None:
+        return any(code.endswith(f"-{s.steps}") for s in specs)
+    return False
 
 
 def _finalize_code_files(
@@ -1164,9 +1322,10 @@ def _finalize_code_files(
     eval_dir: Path,
     mirror_codes: list[str],
     keep_final_codes: bool,
+    specs: Sequence[TrainSpec] | None = None,
 ) -> None:
     """Mirror completed eval JSONs and keep or remove ``codes/<code>.pt``."""
-    keep = keep_final_codes and _should_keep_code(code)
+    keep = keep_final_codes and _should_keep_code(code, specs)
     code_pt = eval_dir / "codes" / f"{code}.pt"
     for dst in mirror_codes:
         if dst == code:
@@ -1193,6 +1352,7 @@ def _run_cpu_post(
     env: dict[str, str],
     mirror_codes: list[str],
     keep_final_codes: bool = False,
+    specs: Sequence[TrainSpec] | None = None,
 ) -> tuple[str, int]:
     log_dir = eval_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -1214,7 +1374,7 @@ def _run_cpu_post(
         )  # fmt: skip
     rc = r1.returncode or r2.returncode
     if rc == 0:
-        _finalize_code_files(code, eval_dir, mirror_codes, keep_final_codes)
+        _finalize_code_files(code, eval_dir, mirror_codes, keep_final_codes, specs)
     return code, rc
 
 
@@ -1230,14 +1390,16 @@ def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
     """Equivalence key for step-0 code deduplication."""
     ea = spec.extra_args
     pb = "--pullback" in ea
+    vae_width = _opt_arg(ea, "--vae-width", "64")
     if pref == "vae":
-        return (spec.shape, spec.seed, pb)
+        return (spec.shape, spec.seed, pb, vae_width)
     causal = "--causal" in ea or spec.arm in ("D1", "Ds")
     ls = _opt_arg(ea, "--layer-scale")
     noln = "--no-final-ln" in ea
     norm = _opt_arg(ea, "--norm", "pre")
     enc_width = _opt_arg(ea, "--enc-width")
     enc_blocks = _opt_arg(ea, "--enc-blocks")
+    pred_width = _opt_arg(ea, "--pred-width", "256")
     pred_blocks = _opt_arg(ea, "--pred-blocks", "4")
     enc_mt = "--enc-mask-token" in ea
     beta_raw = _opt_arg(ea, "--beta", "1.0")
@@ -1252,8 +1414,10 @@ def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
         norm,
         enc_width,
         enc_blocks,
+        pred_width,
         pred_blocks,
         enc_mt,
+        vae_width,
         beta,
         spec.program,
         spec.arm,
@@ -1272,6 +1436,10 @@ def _eval_tasks(
     # Small GPUs (8 GB) can also evaluate compact state_fn (14336-d, <1 GiB).
     if role == "small" and any(s.eval_fn.endswith(":state_fn") for s in specs):
         prefixes = ("vae", "pa")
+    step_order = sorted(
+        {st for s in specs for st in ckpt_steps(s.steps) if st > 0},
+        reverse=True,
+    )
     for pref in prefixes:
         # Step 0 deduplicated per exact step-0 code equivalence class.
         groups: dict[tuple[Any, ...], list[TrainSpec]] = {}
@@ -1294,8 +1462,8 @@ def _eval_tasks(
                     tasks.append((code, fn, str(ckpt), mirrors))
                     break
 
-        # Steps > 0 per run (prioritize step 6000 first for fast verdict!).
-        for step in (6000, 4000, 2000, 1000):
+        # Steps > 0 per run (prioritize final checkpoints first for fast verdict!).
+        for step in step_order:
             for s in specs:
                 if (
                     pref == "pa"
@@ -1303,7 +1471,7 @@ def _eval_tasks(
                     and not s.eval_fn.endswith(":state_fn")
                 ):
                     continue
-                if step > s.steps:
+                if step not in ckpt_steps(s.steps):
                     continue
                 fn = "exp.vision.pa:vae_fn" if pref == "vae" else s.eval_fn
                 code = f"{pref}-{s.name}-{step}"
@@ -1334,9 +1502,7 @@ def _all_done(root: Path, specs: list[TrainSpec]) -> bool:
     for s in specs:
         if not (state_dir / "train-done" / f"{s.name}.json").exists():
             return False
-        for step in CKPT_STEPS:
-            if step > s.steps:
-                continue
+        for step in ckpt_steps(s.steps):
             if not _eval_done(eval_dir, f"vae-{s.name}-{step}"):
                 return False
             if not _eval_done(eval_dir, f"pa-{s.name}-{step}"):
@@ -1371,7 +1537,11 @@ def _run_train(
         "--out", str(run_dir),
         *spec.extra_args,
     ]  # fmt: skip
-    if micro_batch is not None and spec.program == "exp.vision.pa":
+    if (
+        micro_batch is not None
+        and spec.program == "exp.vision.pa"
+        and "--micro-batch" not in spec.extra_args
+    ):
         cmd += ["--micro-batch", str(micro_batch)]
     env = _clean_env(gpu, f"tr-{spec.name}", data_root)
     t0 = time.monotonic()
@@ -1431,6 +1601,7 @@ def run_worker(args: argparse.Namespace) -> None:
     hb_path = state_dir / "workers" / f"{worker_id}.json"
     specs = _load_specs(root)
     pending_cpu: list[Future[tuple[str, int]]] = []
+    vram_gb = _gpu_vram_gb(args.gpu) if args.role == "big" else 0.0
 
     def heartbeat(status: str, task: str = "") -> None:
         _write_json_atomic(
@@ -1468,6 +1639,8 @@ def run_worker(args: argparse.Namespace) -> None:
             # 1. Big GPUs prioritize training jobs first.
             if args.role == "big":
                 for spec in specs:
+                    if spec.min_vram_gb > 0 and vram_gb < spec.min_vram_gb:
+                        continue
                     if (
                         args.micro_batch is not None
                         and spec.program == "exp.vision.pa_pc"
@@ -1512,6 +1685,7 @@ def run_worker(args: argparse.Namespace) -> None:
                             env,
                             mirrors,
                             args.keep_final_codes,
+                            specs,
                         )
                         pending_cpu.append(fut)
                     else:
@@ -1571,13 +1745,15 @@ def show_status(root: Path) -> None:
                 elbo = f"{last['elbo']:.3f}"
                 pa = f"{last['pa']:.3f}"
                 sec = f"{last['sec'] / 60:.1f}m"
-        vae_n = sum(_eval_done(eval_dir, f"vae-{s.name}-{k}") for k in CKPT_STEPS)
-        pa_n = sum(_eval_done(eval_dir, f"pa-{s.name}-{k}") for k in CKPT_STEPS)
+        c_steps = ckpt_steps(s.steps)
+        vae_n = sum(_eval_done(eval_dir, f"vae-{s.name}-{k}") for k in c_steps)
+        pa_n = sum(_eval_done(eval_dir, f"pa-{s.name}-{k}") for k in c_steps)
         ctrl = int(_eval_done(eval_dir, f"inith-at-vae-{s.name}"))
+        tot = len(c_steps)
         print(
-            f"{s.name:20s} [{st}] step={step:4d}/{s.steps} "
+            f"{s.name:20s} [{st}] step={step:5d}/{s.steps} "
             f"elbo={elbo:>7s} pa={pa:>6s} t={sec:>6s}  "
-            f"eval vae={vae_n}/5 pa={pa_n}/5 ctrl={ctrl}/1"
+            f"eval vae={vae_n}/{tot} pa={pa_n}/{tot} ctrl={ctrl}/1"
         )
     wdir = state_dir / "workers"
     if wdir.exists():
@@ -1617,6 +1793,7 @@ def main(argv: list[str] | None = None) -> None:
             "v2s2",
             "v2s3",
             "v2s4",
+            "v2s5",
         ),
         default="p1",
     )
@@ -1658,6 +1835,7 @@ def main(argv: list[str] | None = None) -> None:
             "v2s2": v2s2_specs,
             "v2s3": v2s3_specs,
             "v2s4": v2s4_specs,
+            "v2s5": v2s5_specs,
         }
         chosen = presets[args.preset]()
         spec_data = [
@@ -1672,6 +1850,7 @@ def main(argv: list[str] | None = None) -> None:
                 "extra_args": list(s.extra_args),
                 "program": s.program,
                 "eval_fn": s.eval_fn,
+                **({"min_vram_gb": s.min_vram_gb} if s.min_vram_gb else {}),
             }
             for s in chosen
         ]

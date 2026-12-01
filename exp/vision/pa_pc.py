@@ -447,6 +447,14 @@ class PAInput(Node):
         self.next.send(msg)
 
 
+def _vae_posterior(vae: TubeletVAE, x: Tensor) -> tuple[Tensor, Tensor]:
+    return vae.posterior(x)
+
+
+def _vae_decode(vae: TubeletVAE, z: Tensor) -> Tensor:
+    return vae.decode(z)
+
+
 class VAENode(Node):
     """Level-1 VAE node: learns its own tubelet ELBO locally and sends
     detached merged tokens $\\mu$ (optionally pullback-scaled) ``(B, 256, 32)``
@@ -467,6 +475,7 @@ class VAENode(Node):
         lookahead: bool = False,
         beta: float = 1.0,
         amp_bf16: bool = False,
+        compile_model: bool = False,
         device: Device = "cpu",
     ) -> None:
         super().__init__(device=device, period=tau.period)
@@ -480,6 +489,12 @@ class VAENode(Node):
         self._lookahead = lookahead
         self._beta = beta
         self._amp_bf16 = amp_bf16
+        self._posterior_fn: Any = (
+            torch.compile(_vae_posterior) if compile_model else _vae_posterior
+        )
+        self._decode_fn: Any = (
+            torch.compile(_vae_decode) if compile_model else _vae_decode
+        )
         self.clock = pc.clock.LearnClock.of(
             tau, period=self.period, learn_interval=learn_interval
         )
@@ -543,7 +558,7 @@ class VAENode(Node):
             return toks
         with torch.no_grad():
             with self._ctx():
-                mu_fut = self.vae.posterior(x_fut)[0].detach().to(dt)
+                mu_fut = self._posterior_fn(self.vae, x_fut)[0].detach().to(dt)
             fut_toks = tok_vae.merge(mu_fut * w if w is not None else mu_fut)
         return torch.cat([toks, fut_toks], dim=1)
 
@@ -551,7 +566,7 @@ class VAENode(Node):
     def _encode_target(self, x_target: Tensor, w: Tensor | None) -> Tensor:
         dt = self.vae.log_sigma.dtype
         with self._ctx():
-            mu_t = self.vae.posterior(x_target)[0].detach().to(dt)
+            mu_t = self._posterior_fn(self.vae, x_target)[0].detach().to(dt)
         return tok_vae.merge(mu_t * w if w is not None else mu_t)
 
     @override
@@ -567,7 +582,9 @@ class VAENode(Node):
         if not learn:
             with torch.no_grad():
                 with self._ctx():
-                    mu = self.vae.posterior(x_in)[0].to(self.vae.log_sigma.dtype)
+                    mu = self._posterior_fn(self.vae, x_in)[0].to(
+                        self.vae.log_sigma.dtype
+                    )
                 w = pa.pullback_scale(self.vae) if self._pullback else None
                 tokens = self._encode_detached(mu, x_fut, w)
                 tokens_target = (
@@ -637,11 +654,11 @@ class VAENode(Node):
         per_n = n.clamp(min=1)
         with torch.enable_grad():
             with self._ctx():
-                mu_raw, logvar_raw = self.vae.posterior(x)
+                mu_raw, logvar_raw = self._posterior_fn(self.vae, x)
             mu, logvar = mu_raw.to(dt), logvar_raw.to(dt)
             z = mu + (0.5 * logvar).exp() * eps_clean
             with self._ctx():
-                y_hat = self.vae.decode(z).to(dt)
+                y_hat = self._decode_fn(self.vae, z).to(dt)
             y = (x.to(dt) + u_clean) / LEVELS
             nll_b = torch.where(valid, gauss_nll(y, y_hat, self.vae.log_sigma), 0.0)
             kl_b = torch.where(valid, gauss_kl(mu, logvar).flatten(1).sum(1), 0.0)
@@ -689,6 +706,7 @@ class PAEncoderNode(Node):
         lookahead: bool = False,
         checkpoint_blocks: bool = False,
         amp_bf16: bool = False,
+        compile_model: bool = False,
         device: Device = "cpu",
     ) -> None:
         super().__init__(device=device, period=tau.period)
@@ -702,6 +720,9 @@ class PAEncoderNode(Node):
         self._lookahead = lookahead
         self._again = checkpoint_blocks
         self._amp_bf16 = amp_bf16
+        self._encode_fn: Any = (
+            torch.compile(_encode_tokens) if compile_model else _encode_tokens
+        )
         self._enc_mask_token = pa.has_enc_mask_token(encoder)
         self._tau = tau
         self.clock = pc.clock.LearnClock.of(
@@ -768,7 +789,7 @@ class PAEncoderNode(Node):
         tok_in = tokens[:, : self._in_toks] if self._lookahead else tokens
         if self._linear_pred:
             with ctx:
-                h = _encode_tokens(
+                h = self._encode_fn(
                     self.encoder,
                     tok_in,
                     self._heads,
@@ -780,7 +801,7 @@ class PAEncoderNode(Node):
             return h.to(dt)
         if self._enc_mask_token:
             with ctx:
-                h = _encode_tokens(
+                h = self._encode_fn(
                     self.encoder,
                     tokens,
                     self._heads,
@@ -793,7 +814,7 @@ class PAEncoderNode(Node):
             return torch.where(hidden[..., None], 0.0, h.to(dt))
         keep, ctx_valid, slot = context_index(hidden)
         with ctx:
-            ctx_h = _encode_tokens(
+            ctx_h = self._encode_fn(
                 self.encoder,
                 tokens,
                 self._heads,
@@ -850,6 +871,39 @@ class PAEncoderNode(Node):
             self.optimizer.step_([g / self._b for g in g_theta], tick.elapsed)
 
 
+def _predict_transformer_fn(
+    pred: Predictor,
+    h_ctx: Tensor,
+    hidden: Tensor,
+    ell: Tensor | None,
+    *,
+    times: int,
+    amp_bf16: bool,
+) -> Tensor:
+    dt = h_ctx.dtype
+    ctx = (
+        torch.autocast(device_type=h_ctx.device.type, dtype=torch.bfloat16)
+        if amp_bf16
+        else nullcontext()
+    )
+    dim = pred.mask_token.shape[0]
+    grid = math.isqrt(hidden.shape[1] // times)
+    with ctx:
+        if ell is None:
+            table = sincos_3d(times, grid, dim).to(h_ctx)
+        else:
+            table = pred.st_positions(times, ell).to(h_ctx)
+        c = pred.embed(h_ctx)
+        x = torch.where(hidden[..., None], pred.mask_token.to(c.dtype), c) + table.to(
+            c.dtype
+        )
+        for block in pred.blocks:
+            assert isinstance(block, Block)
+            x = attend(block, x, dim // HEAD_DIM)
+        out = pred.out(pred.norm(x))
+    return out.to(dt)
+
+
 class PAPredictorNode(Node):
     """Level-2 PA predictor output node: owns ``predictor`` (``Predictor`` or
     ``LinearKoopmanPredictor``) only, predicts future/hidden tokens from
@@ -869,6 +923,7 @@ class PAPredictorNode(Node):
         vis_weight: float = 0.0,
         lookahead: bool = False,
         amp_bf16: bool = False,
+        compile_model: bool = False,
         device: Device = "cpu",
     ) -> None:
         super().__init__(device=device, period=tau.period)
@@ -883,6 +938,11 @@ class PAPredictorNode(Node):
         self._vis_weight = vis_weight
         self._lookahead = lookahead
         self._amp_bf16 = amp_bf16
+        self._pred_fn: Any = (
+            torch.compile(_predict_transformer_fn)
+            if compile_model
+            else _predict_transformer_fn
+        )
         self.clock = pc.clock.LearnClock.of(
             tau, period=self.period, learn_interval=learn_interval
         )
@@ -896,28 +956,14 @@ class PAPredictorNode(Node):
     def _predict_transformer(
         self, pred: Predictor, h_ctx: Tensor, hidden: Tensor, ell: Tensor | None
     ) -> Tensor:
-        dt = h_ctx.dtype
-        ctx = (
-            torch.autocast(device_type=h_ctx.device.type, dtype=torch.bfloat16)
-            if self._amp_bf16
-            else nullcontext()
+        return self._pred_fn(
+            pred,
+            h_ctx,
+            hidden,
+            ell,
+            times=self._times,
+            amp_bf16=self._amp_bf16,
         )
-        dim = pred.mask_token.shape[0]
-        grid = math.isqrt(hidden.shape[1] // self._times)
-        with ctx:
-            if ell is None:
-                table = sincos_3d(self._times, grid, dim).to(h_ctx)
-            else:
-                table = pred.st_positions(self._times, ell).to(h_ctx)
-            c = pred.embed(h_ctx)
-            x = torch.where(
-                hidden[..., None], pred.mask_token.to(c.dtype), c
-            ) + table.to(c.dtype)
-            for block in pred.blocks:
-                assert isinstance(block, Block)
-                x = attend(block, x, dim // HEAD_DIM)
-            out = pred.out(pred.norm(x))
-        return out.to(dt)
 
     @override
     def on_update(self, dt: float) -> None:
@@ -1082,6 +1128,7 @@ class VAEPAPC(mujou.Network):
         checkpoint_blocks: bool = False,
         beta: float = 1.0,
         amp_bf16: bool = False,
+        compile_model: bool = False,
         device: Device = "cpu",
     ) -> None:
         super().__init__()
@@ -1127,6 +1174,7 @@ class VAEPAPC(mujou.Network):
             lookahead=lookahead,
             beta=beta,
             amp_bf16=amp_bf16,
+            compile_model=compile_model,
             device=device,
         )
         self.pa_enc = PAEncoderNode(
@@ -1143,6 +1191,7 @@ class VAEPAPC(mujou.Network):
             lookahead=lookahead,
             checkpoint_blocks=checkpoint_blocks,
             amp_bf16=amp_bf16,
+            compile_model=compile_model,
             device=device,
         )
         self.pa_pred = PAPredictorNode(
@@ -1156,6 +1205,7 @@ class VAEPAPC(mujou.Network):
             vis_weight=vis_weight,
             lookahead=lookahead,
             amp_bf16=amp_bf16,
+            compile_model=compile_model,
             device=device,
         )
         self.inp.next.connect(self.vae.prev)
@@ -1201,6 +1251,7 @@ def train(
     enc_blocks: int | None = None,
     enc_mask_token: bool = False,
     precision: str = "fp32",
+    compile_model: bool = False,
 ) -> None:
     """Learn VAE + PA jointly via PC-ALM (``VAEPAPC`` + ``mujou.run_manually``)
     on i.i.d. 128 px stacks, writing the exact same checkpoint/log layout as
@@ -1274,6 +1325,7 @@ def train(
         "enc_blocks": total_blocks,
         "enc_mask_token": enc_mask_token,
         "precision": precision,
+        "compile": compile_model,
         "steps": steps,
         "batch": batch,
         "warmup": warmup,
@@ -1325,6 +1377,7 @@ def train(
         checkpoint_blocks=checkpoint_blocks,
         beta=beta,
         amp_bf16=precision == "bf16",
+        compile_model=compile_model,
         device=conf.device,
     )
     units = Units(data, root, "all", seed=seed + DRAW_SEED)
@@ -1513,6 +1566,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
     ap.add_argument("--enc-blocks", type=int)
     ap.add_argument("--enc-mask-token", action="store_true")
     ap.add_argument("--precision", choices=pa.PRECISIONS, default="fp32")
+    ap.add_argument("--compile", action="store_true")
     ap.add_argument("--steps", type=int, default=6000)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--warmup", type=int, default=1000)
@@ -1564,6 +1618,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
         enc_blocks=a.enc_blocks,
         enc_mask_token=a.enc_mask_token,
         precision=a.precision,
+        compile_model=a.compile,
     )
     return a.out
 
