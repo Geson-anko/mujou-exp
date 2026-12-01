@@ -1424,6 +1424,18 @@ def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
     )
 
 
+def _spec_for_code(code: str, specs: Sequence[TrainSpec]) -> TrainSpec | None:
+    """Resolve the owning ``TrainSpec`` of an evaluation ``code``."""
+    for spec in sorted(specs, key=lambda s: len(s.name), reverse=True):
+        if (
+            code == f"inith-at-vae-{spec.name}"
+            or code.startswith(f"pa-{spec.name}-")
+            or code.startswith(f"vae-{spec.name}-")
+        ):
+            return spec
+    return None
+
+
 def _eval_tasks(
     root: Path, specs: list[TrainSpec], role: str
 ) -> list[tuple[str, str, str, list[str]]]:
@@ -1667,6 +1679,14 @@ def run_worker(args: argparse.Namespace) -> None:
 
             # 2. Claim any ready evaluation task for this role.
             for code, fn, ckpt_arg, mirrors in _eval_tasks(root, specs, args.role):
+                if args.role == "big":
+                    owner = _spec_for_code(code, specs)
+                    if (
+                        owner is not None
+                        and owner.min_vram_gb > 0
+                        and vram_gb < owner.min_vram_gb
+                    ):
+                        continue
                 lock = state_dir / "eval-claims" / f"{code}.lock"
                 if _try_claim(
                     lock, {"worker": worker_id, "pid": os.getpid(), "ts": time.time()}

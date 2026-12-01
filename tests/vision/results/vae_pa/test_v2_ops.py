@@ -1156,3 +1156,91 @@ class TestV2S5Specs:
         )  # fmt: skip
         assert rc == 0
         assert seen_cmds[0].count("--micro-batch") == 1
+
+    def test_big_worker_skips_high_vram_eval_on_smaller_gpu(
+        self, tmp_path, monkeypatch
+    ):
+        specs = [
+            next(s for s in worker.v2s5_specs() if s.name == "v2s5-bp-g1b-b32mb16"),
+            next(s for s in worker.v2s5_specs() if s.name == "v2s5-bp-b87-b64"),
+        ]
+        root = tmp_path / "vram_eval"
+        root.mkdir()
+        (root / "spec.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "name": s.name,
+                        "shape": s.shape,
+                        "arm": s.arm,
+                        "lr": s.lr,
+                        "steps": s.steps,
+                        "batch": s.batch,
+                        "seed": s.seed,
+                        "extra_args": list(s.extra_args),
+                        "program": s.program,
+                        "eval_fn": s.eval_fn,
+                        "min_vram_gb": s.min_vram_gb,
+                    }
+                    for s in specs
+                ]
+            )
+        )
+        # Pretend both training runs finished and step-0/final checkpoints exist.
+        (root / "state" / "train-done").mkdir(parents=True)
+        for s in specs:
+            (root / "state" / "train-done" / f"{s.name}.json").write_text("{}")
+            ck = root / "runs" / s.name / "ckpt"
+            ck.mkdir(parents=True)
+            for st in (0, s.steps):
+                (ck / worker._ckpt_name(st, s.batch)).write_text("x")
+            (root / "runs" / s.name / "val.jsonl").write_text(
+                "\n".join(json.dumps({"step": st}) for st in (0, s.steps)) + "\n"
+            )
+
+        assert worker._spec_for_code("pa-v2s5-bp-g1b-b32mb16-6000", specs) == specs[0]
+        assert (
+            worker._spec_for_code("inith-at-vae-v2s5-bp-g1b-b32mb16", specs) == specs[0]
+        )
+
+        encoded: list[str] = []
+
+        def fake_eval_gpu(code, fn, ckpt_arg, r, gpu, conf, sets, dv, dr):
+            encoded.append(code)
+            return 0
+
+        def fake_cpu_post(code, eval_dir, env, mirrors, keep_final, sp):
+            for c in (code, *mirrors):
+                for sub in ("lin", "content"):
+                    p = eval_dir / sub / f"{c}.json"
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("{}")
+            return code, 0
+
+        monkeypatch.setattr(worker, "_gpu_vram_gb", lambda gpu: 16.0)
+        monkeypatch.setattr(worker, "_run_eval_gpu", fake_eval_gpu)
+        monkeypatch.setattr(worker, "_run_cpu_post", fake_cpu_post)
+
+        # Write STOP once all b87 tasks are claimed (or on sleep after skipping g1b).
+        def stop_on_sleep(_sec):
+            (root / "STOP").write_text("")
+
+        monkeypatch.setattr(worker.time, "sleep", stop_on_sleep)
+        worker.main(
+            [
+                "run",
+                "--root",
+                str(root),
+                "--host",
+                "mini-00",
+                "--gpu",
+                "0",
+                "--role",
+                "big",
+                "--poll",
+                "0.01",
+            ]
+        )
+        assert encoded
+        assert all("v2s5-bp-g1b-b32mb16" not in c for c in encoded)
+        assert any("v2s5-bp-b87-b64" in c for c in encoded)
