@@ -39,12 +39,13 @@ from exp.lib.tours.walking_tours import videos
 from exp.lib.video_io import U8Reader
 from exp.vision import fnd_dyn, pa, tok_vae
 from exp.vision.dyn_eval import split_videos
-from exp.vision.eval import BATCH
+from exp.vision.eval import BATCH, PCA_SEED
 from exp.vision.fill_eval import FillConf
 from exp.vision.fnd_dyn import FndConf
 from exp.vision.fnd_guard import half_keep
 from exp.vision.geom_eval import GeomConf
 from exp.vision.jepa import JEPAModules
+from exp.vision.jepa_eval import PCACode
 from exp.vision.schema.run import RunConf
 from exp.vision.tok_vae import TubeletVAE
 from exp.vision.width_eval import WidthConf, sets_and_ref
@@ -1203,8 +1204,13 @@ def main(argv: Sequence[str] | None = None) -> Path:
     )
     bundle_vae = fit_horizon_bundle(wh_vae, sets_vae, gru_conf=gc, seed=0, dev=dev)
 
+    pa_raw_fn = pa.h_fn(str(a.ckpt), a.device)
+    pa_pca_gen = torch.Generator().manual_seed(conf.seed + PCA_SEED)
+    pa_fn = PCACode.fit(
+        pa_raw_fn, ref, gconf.pca_dim, gen=pa_pca_gen, device=a.device
+    ).mu
     wh_pa, sets_pa, _ = encode_codes_for_horizon(
-        pa.h_fn(str(a.ckpt), a.device),
+        pa_fn,
         conf,
         a.sets,
         hires=hires,
