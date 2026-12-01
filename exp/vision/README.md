@@ -6,7 +6,7 @@ V18d（時間に並んだ 4 つの stack の今・未来・過去を 1 つの予
 
 1 つの stack の中の時空間の補完から組み直す基礎（問い・原理・評価・段の順序 F0〜F3）は [plans/foundation.md](plans/foundation.md) に書き、図で読める 1 枚のページ [foundation.html](foundation.html)（ブラウザで開く）にまとめた。その回す前に決めたこと・実装・結果は [results/foundation/README.md](results/foundation/README.md) にある。
 
-128 px の tubelet VAE と第 2 段 Predictive Architecture（PA）の同時学習および PC-ALM（`mujou.pc`）での検証の計画は [plans/vae-pa.md](plans/vae-pa.md)（v1: P1〜P3・`P3-t16`）および [plans/vae-pa-v2.md](plans/vae-pa-v2.md)（v2: ヒューリスティック排除・`HybridNorm`・汎化 2-stack `G2`・`512×8` スケーリング・3 本柱評価・PC-ALM `512×8`）、結果と held-out Zurich の数値の正本は [results/vae_pa/README.md](results/vae_pa/README.md) にある。v1〜v2 の全 58 本の結果を構成図・学習曲線・再構成画像・3 本柱・固定ターゲット比較グラフで読める 1 枚のページにまとめたものが [report-vae-pa.html](report-vae-pa.html)（ブラウザで開く）。
+128 px の tubelet VAE と第 2 段 Predictive Architecture（PA）の同時学習および PC-ALM（`mujou.pc`）での検証の計画は [plans/vae-pa.md](plans/vae-pa.md)（v1: P1〜P3・`P3-t16`）および [plans/vae-pa-v2.md](plans/vae-pa-v2.md)（v2: ヒューリスティック排除・`HybridNorm`・汎化 2-stack `G2`・`512×8` スケーリング・3 本柱評価・PC-ALM `512×8`）、結果と held-out Zurich の数値の正本は [results/vae_pa/README.md](results/vae_pa/README.md) にある。v1〜v2 の全 58 本の結果を構成図・学習曲線・再構成画像・3 本柱・固定ターゲット比較グラフで読める 1 枚のページにまとめたものが [report-vae-pa.html](report-vae-pa.html)、その標準基盤のデータ生成・全層テンソル形状・マスク・モデル数式・PC-ALM・評価計算を体系的に解説した技術仕様ページが [spec-vae-pa.html](spec-vae-pa.html)（いずれもブラウザで開く）。
 
 ## 実行方法
 

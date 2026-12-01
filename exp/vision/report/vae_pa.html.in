@@ -222,6 +222,7 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
     <a href="#v2-g2">8. 第 III 部: v2 G2・512×8・PC-ALM</a>
     <a href="#verdict">9. 仮説の判定と課題</a>
     <a href="#repro">付録: 再現</a>
+    <a href="spec-vae-pa.html"><b>別ページ: 技術仕様・数式・形状詳細 →</b></a>
   </nav>
 </header>
 
@@ -337,6 +338,12 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
       <h3>128 px 半画面補完（<code>fnd_guard now</code>）</h3>
       <p>128×128 画像の半分ずつ（左→右・右→左・上→下・下→上の 4 ペア）を互いに情報が入らないよう独立にエンコードし、一方の半分の特徴からもう一方の半分の特徴を予測します。物体の連続性や場面の空間構造を捉えるほど値が下がります。</p>
     </article>
+  </div>
+
+  <div class="note-box">
+    <b>なぜ自然対数（<code>log R</code>）と対数時間軸（<code>d log Δ</code>）で評価するのか（数値の早見表）</b>
+    <p>評価値 <i>R</i> =（モデルの予測誤差）÷（<code>copy</code> または <code>clim</code> の誤差）は「比率」です。比率をそのまま算術平均すると「半分（0.5）と 2 倍（2.0）の平均が 1.25（悪化）」のように歪みますが、自然対数を取ると log 0.5 = −0.693、log 2.0 = +0.693 で平均がちょうど <b>0（引き分け）</b>になり、幾何平均を対称に扱えます。さらにモデル間の差 log <i>R</i><sub>A</sub> − log <i>R</i><sub>B</sub> = log(<i>R</i><sub>A</sub>/<i>R</i><sub>B</sub>) が「誤差の何%削減か」をどの水準でも同じ尺度で表し（<b>差 −0.01 ≈ 約 1% 改善</b>）、時間ラグ Δ（0.8〜25.6 秒の 2 倍刻み）も対数軸で平均することで短期・長期の各オクターブを平等に重みづけできます。</p>
+    <p class="small"><b>早見表</b>: <code>0.00</code> = 基準と同じ（1.00 倍） / <code>-0.25</code> ≈ 0.78 倍（22% 減） / <code>-0.50</code> ≈ 0.61 倍（39% 減） / <code>-0.69</code> ≈ 0.50 倍（誤差半減） / <code>-0.77</code> ≈ 0.46 倍（54% 減）。詳細は <a href="spec-vae-pa.html#eval">技術仕様ページ（評価計算の詳細）</a> を参照してください。</p>
   </div>
 
   <div class="note-box warn">
