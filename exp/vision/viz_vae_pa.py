@@ -242,14 +242,24 @@ def predict_pa_g2(
 
 
 def select_diverse_indices(
-    valid_mask: Tensor, count: int, *, edge_pad: int = 0
+    valid_mask: Tensor,
+    count: int,
+    *,
+    edge_pad: int = 0,
+    start_pad: int = 25,
 ) -> list[int]:
     """Deterministically pick ``count`` evenly-spaced indices where ``valid_mask``
-    is True and ``edge_pad <= idx < len - edge_pad``."""
+    is True and ``start_eff <= idx < len - edge_pad`` (skipping video intro
+    frames when enough length is available)."""
     n = len(valid_mask)
     idx = torch.arange(n)
-    ok = valid_mask.bool() & (idx >= edge_pad) & (idx < n - edge_pad)
+    lo = start_pad if n >= start_pad + edge_pad + count else edge_pad
+    lo = max(lo, edge_pad)
+    ok = valid_mask.bool() & (idx >= lo) & (idx < n - edge_pad)
     cand = idx[ok].tolist()
+    if not cand:
+        ok = valid_mask.bool() & (idx >= edge_pad) & (idx < n - edge_pad)
+        cand = idx[ok].tolist()
     if not cand:
         raise ValueError("no valid indices satisfy mask and edge_pad")
     if len(cand) <= count:
@@ -311,7 +321,7 @@ def extract_panel_a(
     keep_mask: Tensor,
     *,
     count: int = 24,
-    jpeg_cell: int = 76,
+    jpeg_cell: int = 64,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Extract frame-0 reconstructions of ``count`` diverse Zurich scenes."""
     picks = select_diverse_indices(keep_mask, count)
@@ -373,7 +383,7 @@ def extract_panel_a(
                 "index": s_idx,
                 "anchor": int(anc),
                 "t_sec": round(t_sec, 1),
-                "strip": _strip_to_b64(imgs_scene, cell=jpeg_cell, quality=58, pad=2),
+                "strip": _strip_to_b64(imgs_scene, cell=jpeg_cell, quality=50, pad=2),
             }
         )
 
@@ -408,7 +418,7 @@ def extract_panel_b(
     keep_mask: Tensor,
     *,
     scene_count: int = 4,
-    jpeg_cell: int = 72,
+    jpeg_cell: int = 60,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Decode ``PAPredictor`` predictions across future, past, and spatial tube."""
     anchors = select_diverse_indices(keep_mask, scene_count, edge_pad=max(PANEL_B_LAGS))
@@ -464,7 +474,7 @@ def extract_panel_b(
             if delta == 0:
                 enc_hid = tube_mask
                 pm = tube_mask
-                inp_img = mask_overlay(gt_ctx_vis[None], enc_hid, times=1)[0]
+                inp_img = mask_overlay(gt_ctx_vis[None], enc_hid, times=model.times)[0]
             else:
                 enc_hid = all_false
                 pm = all_true
@@ -486,7 +496,7 @@ def extract_panel_b(
             agg[key]["token_mse"].append(tok_mse)
             agg[key]["psnr"].append(psnr_val)
             strip_b64 = _strip_to_b64(
-                [inp_img, pred_img, gt_img, diff_img], cell=jpeg_cell, quality=58
+                [inp_img, pred_img, gt_img, diff_img], cell=jpeg_cell, quality=50
             )
             scene_items.append(
                 {
@@ -725,12 +735,14 @@ def _draw_curve_chart(
     draw.rectangle(box, fill=(24, 28, 36), outline=(55, 65, 82))
     draw.text((x0 + 8, y0 + 4), title, fill=(225, 232, 245))
     px0, py0, px1, py1 = x0 + 36, y0 + 24, x1 - 14, y1 - 24
-    # Horizontal reference at y=1.0
-    for ref_y in (0.5, 1.0):
+    # Horizontal reference lines and y-axis labels
+    refs = (0.5, 1.0) if y_max <= 2.0 else (y_min, 0.5 * (y_min + y_max), y_max)
+    for ref_y in refs:
         if y_min <= ref_y <= y_max:
             ry = py1 - (ref_y - y_min) / (y_max - y_min) * (py1 - py0)
             draw.line([(px0, ry), (px1, ry)], fill=(65, 74, 90), width=1)
-            draw.text((x0 + 6, ry - 6), f"{ref_y:.1f}", fill=(140, 152, 170))
+            fmt = f"{ref_y:.1f}" if y_max <= 2.0 else f"{ref_y:.0f}"
+            draw.text((x0 + 6, ry - 6), fmt, fill=(140, 152, 170))
     # Vertical zero line
     xmin, xmax = min(xs), max(xs)
     if xmin < 0 < xmax:
@@ -761,7 +773,7 @@ def extract_panel_c(
     starts: Tensor,
     *,
     anchor_count: int = 3,
-    jpeg_cell: int = 62,
+    jpeg_cell: int = 54,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Extract +/-10.4 s decoded timeline strips + error curves + PC1-4 trajectories."""
     zur_seq = vae_bundle.sets["zurich"]
@@ -929,10 +941,10 @@ def extract_panel_c(
                 "scene": s_idx,
                 "anchor": anc,
                 "t_sec": round(t0 * 0.1, 1),
-                "gt_strip": _strip_to_b64(row_gt, cell=jpeg_cell, quality=54, pad=2),
-                "pa_strip": _strip_to_b64(row_pa, cell=jpeg_cell, quality=54, pad=2),
-                "lin_strip": _strip_to_b64(row_lin, cell=jpeg_cell, quality=54, pad=2),
-                "gru_strip": _strip_to_b64(row_gru, cell=jpeg_cell, quality=54, pad=2),
+                "gt_strip": _strip_to_b64(row_gt, cell=jpeg_cell, quality=48, pad=2),
+                "pa_strip": _strip_to_b64(row_pa, cell=jpeg_cell, quality=48, pad=2),
+                "lin_strip": _strip_to_b64(row_lin, cell=jpeg_cell, quality=48, pad=2),
+                "gru_strip": _strip_to_b64(row_gru, cell=jpeg_cell, quality=48, pad=2),
                 "pc_gt": pc_gt,
                 "pc_lin": pc_lin,
                 "pc_gru": pc_gru,
@@ -1043,7 +1055,7 @@ def extract_panel_d(
     keep_mask: Tensor,
     *,
     scene_count: int = 4,
-    jpeg_cell: int = 76,
+    jpeg_cell: int = 62,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Decode zero-leakage half-screen completion (left->right, top->bottom)."""
     picks = select_diverse_indices(keep_mask, scene_count)
@@ -1083,7 +1095,7 @@ def extract_panel_d(
                 pred_mask=hid,
                 composite=True,
             )
-            masked_in = mask_overlay(gt_f0[None], hid, times=1)[0]
+            masked_in = mask_overlay(gt_f0[None], hid, times=model.times)[0]
             comp_img = res["pred_frames"][0, 0]
             gt_img = res["gt_frames"][0, 0]
             diff_img = _abs_diff_vis(comp_img, gt_img)
@@ -1103,7 +1115,7 @@ def extract_panel_d(
                     "strip": _strip_to_b64(
                         [masked_in, comp_img, gt_img, diff_img],
                         cell=jpeg_cell,
-                        quality=60,
+                        quality=52,
                     ),
                 }
             )

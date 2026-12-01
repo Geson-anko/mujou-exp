@@ -95,6 +95,16 @@ class TestVizVaePa:
         assert torch.equal(out0["pred_frames"], out1["pred_frames"])
         assert torch.isfinite(out0["psnr"]).all()
 
+        # Centered (4, 4) spatial tube mask_overlay must ONLY modify [32:96, 32:96].
+        tube = viz_vae_pa._centered_spatial_tube(4, (4, 4))
+        img_f0 = (x[0, 0:1].float() + 0.5) / 256.0
+        overlaid = viz_vae_pa.mask_overlay(img_f0, tube, times=4)
+        assert torch.equal(overlaid[:, :, :32, :], img_f0[:, :, :32, :])
+        assert torch.equal(overlaid[:, :, 96:, :], img_f0[:, :, 96:, :])
+        assert torch.equal(overlaid[:, :, :, :32], img_f0[:, :, :, :32])
+        assert torch.equal(overlaid[:, :, :, 96:], img_f0[:, :, :, 96:])
+        assert not torch.equal(overlaid[:, :, 32:96, 32:96], img_f0[:, :, 32:96, 32:96])
+
     def test_horizon_bundle_past_reversal_and_all_panels_smoke(self, tmp_path):
         m_t8 = _make_loaded("t8c8", "t8c8", seed=1)
         m_t16 = _make_loaded("t16c32", "t16c32", seed=2)
