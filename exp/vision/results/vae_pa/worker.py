@@ -1082,6 +1082,7 @@ def _clean_env(gpu: str, tag: str, data_root: str) -> dict[str, str]:
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     env["PYTHONPYCACHEPREFIX"] = f"/tmp/pycache-vp-{tag}"
     return env
 

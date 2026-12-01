@@ -1079,3 +1079,5 @@ class TestV2S4Specs:
         assert worker._step0_key(by_name["v2s4-bp-mt-fp32"], "pa") != worker._step0_key(
             by_name["v2s4-bp-tf32"], "pa"
         )
+        env = worker._clean_env("0", "t", "/tmp/data")
+        assert env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
