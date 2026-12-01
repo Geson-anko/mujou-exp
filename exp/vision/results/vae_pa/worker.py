@@ -889,6 +889,120 @@ def v2s2_specs() -> list[TrainSpec]:
     ]
 
 
+def v2s3_specs() -> list[TrainSpec]:
+    """VAE -> PA v2 Stage 3 final verification wave (5 runs across all 5 hosts,
+    LPT order): PC-ALM at 512x8 flagship scale, seed-2 replication at 512x8,
+    beta=2.0 x 512x8, t16c32 under G2, and --pullback ablation under G2."""
+    return [
+        TrainSpec(
+            "v2g2-pc-hyb-pb1-s512",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--enc-width",
+                "512",
+                "--enc-blocks",
+                "8",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2g2-hyb-pb1-s512-s2",
+            "t8c8",
+            "G2",
+            "1e-3",
+            seed=2,
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--enc-width",
+                "512",
+                "--enc-blocks",
+                "8",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2g2-hyb-pb1-s512-b2",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--enc-width",
+                "512",
+                "--enc-blocks",
+                "8",
+                "--beta",
+                "2.0",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2g2-hyb-pb1-t16",
+            "t16c32",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2g2-hyb-pb1-pb",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(
+                "--norm",
+                "hybrid",
+                "--s-max",
+                "8",
+                "--pred-blocks",
+                "1",
+                "--pullback",
+                "--pa-lr",
+                "3e-4",
+            ),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+    ]
+
+
 def _ckpt_name(step: int, batch: int = 128) -> str:
     return f"{step * batch * 0.1:07.1f}.pt"
 
@@ -1432,6 +1546,7 @@ def main(argv: list[str] | None = None) -> None:
             "v2s1a",
             "v2s1b",
             "v2s2",
+            "v2s3",
         ),
         default="p1",
     )
@@ -1471,6 +1586,7 @@ def main(argv: list[str] | None = None) -> None:
             "v2s1a": v2s1a_specs,
             "v2s1b": v2s1b_specs,
             "v2s2": v2s2_specs,
+            "v2s3": v2s3_specs,
         }
         chosen = presets[args.preset]()
         spec_data = [
