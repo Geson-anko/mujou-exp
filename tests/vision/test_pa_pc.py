@@ -50,6 +50,7 @@ def _make_pair(
     pred_width: int = pa.PRED_WIDTH,
     pred_blocks: int = pa.PRED_BLOCKS,
     conf_width: int | None = None,
+    enc_mask_token: bool = False,
 ):
     d = small_conf()
     if conf_width is not None:
@@ -67,6 +68,7 @@ def _make_pair(
         norm=norm,
         enc_width=enc_width,
         enc_blocks=enc_blocks,
+        enc_mask_token=enc_mask_token,
     )
     for m in mods_bp.modules().values():
         m.to(dtype)
@@ -2104,3 +2106,150 @@ class TestG2PCALM:
         assert pa.vae_halves(str(ck), "cpu")(x, "left").shape == (1, 128 * 32)
         assert pa.h_halves(str(ck), "cpu")(x, "left").shape == (1, 128 * 128)
         assert pa.h_halves(f"{first},{ck}", "cpu")(x, "left").shape == (1, 128 * 128)
+
+
+class TestPCEncMaskTokenAndBF16:
+    def test_pc_alm_enc_mask_token_matches_bp_float64(self):
+        conf, shape, (vae_bp, mods_bp), (vae_pc, mods_pc) = _make_pair(
+            "t8c8",
+            dtype=torch.float64,
+            norm="hybrid",
+            enc_width=128,
+            enc_blocks=2,
+            pred_width=64,
+            pred_blocks=1,
+            enc_mask_token=True,
+        )
+        b, lr, warmup, steps = 2, 1e-3, 2, 4
+        heads, times, g = conf.model.head_count, 4, 128 // shape.patch
+        tau = pa_pc.default_tau()
+        opts = pa_pc.make_optimizers(
+            vae_pc, mods_pc, conf, lr=lr, warmup=warmup, steps=steps, enc_width=128
+        )
+        net = pa_pc.VAEPAPC(
+            vae_pc,
+            mods_pc,
+            batch=b,
+            frames=8,
+            size=128,
+            heads=heads,
+            times=times,
+            tau=tau,
+            optimizers=opts,
+            learn_interval=pa_pc.STEPS_PER_BATCH * tau.period,
+            two_stack=True,
+            scaled=True,
+        )
+        opt_bp = pa._optimizer(vae_bp, mods_bp, conf, lr, enc_width=128)
+        gen = torch.Generator().manual_seed(21)
+        x = stacks(b, 8, 128, seed=9)
+        x_target = stacks(b, 8, 128, seed=10)
+        u = torch.rand(x.shape, generator=gen, dtype=torch.float64)
+        eps = torch.randn(
+            b, 4, g, g, shape.channels, generator=gen, dtype=torch.float64
+        )
+        _, _, ell, hidden, pred_mask = pa.draw_g2_masks(b, 4, 8, 4, gen)
+        ones = torch.ones(b, dtype=torch.bool)
+
+        opt_bp.zero_grad(set_to_none=True)
+        pa.joint_backward(
+            vae_bp, mods_bp, x, u, eps, hidden, heads=heads, times=times,
+            ell=ell, x_target=x_target, pred_mask=pred_mask,
+        )  # fmt: skip
+        for group in opt_bp.param_groups:
+            group["lr"] = lr_at(0, lr=lr, warmup=warmup, steps=steps) * group["mult"]
+        opt_bp.step()
+
+        with mujou.run_manually(net) as run:
+            run.step(tau.period)
+            run.write(
+                {
+                    net.prev: {
+                        "x": x,
+                        "x_target": x_target,
+                        "u": u,
+                        "eps": eps,
+                        "hidden": hidden,
+                        "pred_mask": pred_mask,
+                        "ell": ell,
+                        "mask": ones,
+                        "reset": ones,
+                    }
+                }
+            )
+            for _ in range(pa_pc.STEPS_PER_BATCH):
+                run.step(tau.period)
+
+        for p_bp, p_pc in zip(vae_bp.parameters(), vae_pc.parameters(), strict=True):
+            torch.testing.assert_close(p_pc, p_bp, rtol=1e-10, atol=1e-10)
+        for name in ("encoder", "predictor"):
+            m_bp = mods_bp.modules()[name]
+            m_pc = mods_pc.modules()[name]
+            for p_bp, p_pc in zip(m_bp.parameters(), m_pc.parameters(), strict=True):
+                torch.testing.assert_close(p_pc, p_bp, rtol=1e-10, atol=1e-10)
+
+    def test_pc_alm_bf16_keeps_state_fp32_and_matches_fp32_step(self):
+        conf, shape, (vae_fp, mods_fp), (vae_bf, mods_bf) = _make_pair(
+            "t8c8",
+            dtype=torch.float32,
+            norm="hybrid",
+            enc_width=128,
+            enc_blocks=2,
+            pred_width=64,
+            pred_blocks=1,
+            enc_mask_token=True,
+        )
+        b, lr, warmup, steps = 2, 1e-3, 2, 4
+        heads, times, g = conf.model.head_count, 4, 128 // shape.patch
+        tau = pa_pc.default_tau()
+        opts_fp = pa_pc.make_optimizers(
+            vae_fp, mods_fp, conf, lr=lr, warmup=warmup, steps=steps, enc_width=128
+        )
+        opts_bf = pa_pc.make_optimizers(
+            vae_bf, mods_bf, conf, lr=lr, warmup=warmup, steps=steps, enc_width=128
+        )
+        net_fp = pa_pc.VAEPAPC(
+            vae_fp, mods_fp, batch=b, frames=8, size=128, heads=heads, times=times,
+            tau=tau, optimizers=opts_fp, learn_interval=pa_pc.STEPS_PER_BATCH * tau.period,
+            amp_bf16=False,
+        )  # fmt: skip
+        net_bf = pa_pc.VAEPAPC(
+            vae_bf, mods_bf, batch=b, frames=8, size=128, heads=heads, times=times,
+            tau=tau, optimizers=opts_bf, learn_interval=pa_pc.STEPS_PER_BATCH * tau.period,
+            amp_bf16=True,
+        )  # fmt: skip
+        gen = torch.Generator().manual_seed(33)
+        x = stacks(b, 8, 128, seed=11)
+        u = torch.rand(x.shape, generator=gen, dtype=torch.float32)
+        eps = torch.randn(
+            b, 4, g, g, shape.channels, generator=gen, dtype=torch.float32
+        )
+        hidden = fnd_jepa.draw_masks(b, 4, 8, True, gen)[0]
+        ones = torch.ones(b, dtype=torch.bool)
+        payload = {
+            "x": x,
+            "u": u,
+            "eps": eps,
+            "hidden": hidden,
+            "ell": torch.zeros(b, dtype=torch.float64),
+            "mask": ones,
+            "reset": ones,
+        }
+        with mujou.run_manually(net_fp) as r_fp, mujou.run_manually(net_bf) as r_bf:
+            r_fp.step(tau.period)
+            r_bf.step(tau.period)
+            r_fp.write({net_fp.prev: payload})
+            r_bf.write({net_bf.prev: payload})
+            for _ in range(pa_pc.STEPS_PER_BATCH):
+                r_fp.step(tau.period)
+                r_bf.step(tau.period)
+
+        assert net_bf.pa_enc.r.dtype == torch.float32
+        assert net_bf.pa_enc.lam.dtype == torch.float32
+        assert vae_bf.log_sigma.dtype == torch.float32
+        torch.testing.assert_close(
+            net_bf.pa_enc.r, net_fp.pa_enc.r, rtol=5e-2, atol=5e-2
+        )
+        torch.testing.assert_close(
+            net_bf.pa_enc.lam, net_fp.pa_enc.lam, rtol=5e-2, atol=5e-2
+        )

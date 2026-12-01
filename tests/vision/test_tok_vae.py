@@ -17,6 +17,7 @@ from exp.vision.tok_vae import (
     merge,
     neg_elbo,
     to_tubelets,
+    unmerge,
 )
 
 WIDTH = 8  # the small VAE's convs
@@ -64,6 +65,21 @@ class TestMerge:
                                 :, j, f * row + a, f * col + b
                             ]
         assert torch.equal(m, want)
+
+    @pytest.mark.parametrize("grid,channels", [(8, 32), (16, 8)])
+    def test_unmerge_inverts_merge(self, grid, channels):
+        tok = torch.randn(2, 4, grid, grid, channels, dtype=torch.float64)
+        merged = merge(tok)
+        assert torch.equal(unmerge(merged, grid), tok)
+        assert torch.equal(merge(unmerge(merged, grid)), merged)
+
+    def test_unmerge_rejects_bad_shapes(self):
+        with pytest.raises(ValueError, match="grid"):
+            unmerge(torch.zeros(1, 256, 32), 7)
+        with pytest.raises(ValueError, match="token count"):
+            unmerge(torch.zeros(1, 250, 32), 8)
+        with pytest.raises(ValueError, match="token dim"):
+            unmerge(torch.zeros(1, 256, 30), 16)
 
 
 class TestClosed:
@@ -208,3 +224,25 @@ class TestElbo:
         eps = torch.zeros(1, 2, 2, 2, shape.channels)
         with pytest.raises(ValueError, match="beta"):
             neg_elbo(vae, x, u, eps, beta=bad)
+
+    def test_neg_elbo_amp_bf16_keeps_outputs_and_grads_fp32_near_ref(self):
+        shape = SHAPES["t8c8"]
+        vae_fp = build(shape, seed=1, device="cpu", width=WIDTH)
+        vae_bf = build(shape, seed=1, device="cpu", width=WIDTH)
+        x = stacks(2, 4, 16, seed=9)
+        gen = torch.Generator().manual_seed(11)
+        u = torch.rand(x.shape, generator=gen, dtype=torch.float32)
+        eps = torch.randn(
+            2, 2, 2, 2, shape.channels, generator=gen, dtype=torch.float32
+        )
+        out_fp = neg_elbo(vae_fp, x, u, eps, amp_bf16=False)
+        out_bf = neg_elbo(vae_bf, x, u, eps, amp_bf16=True)
+        for k in ("loss", "nll", "kl", "sq", "mu", "kl_channels"):
+            assert out_bf[k].dtype == torch.float32
+            torch.testing.assert_close(out_bf[k], out_fp[k], rtol=5e-2, atol=5e-2)
+        g_fp = torch.autograd.grad(out_fp["loss"], list(vae_fp.parameters()))
+        g_bf = torch.autograd.grad(out_bf["loss"], list(vae_bf.parameters()))
+        for a, b_g in zip(g_fp, g_bf, strict=True):
+            assert b_g.dtype == torch.float32
+            assert torch.isfinite(b_g).all()
+            torch.testing.assert_close(b_g, a, rtol=1.5e-1, atol=1.5e-1)

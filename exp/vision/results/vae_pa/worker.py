@@ -1003,6 +1003,72 @@ def v2s3_specs() -> list[TrainSpec]:
     ]
 
 
+def v2s4_specs() -> list[TrainSpec]:
+    """Wave 4 (G2 reference `t8c8`, `HybridNorm`, `pred_blocks=1`, 512x8):
+    fixed-length encoder mask tokens and TF32 / BF16 precision across PC-ALM and BP."""
+    base = (
+        "--norm",
+        "hybrid",
+        "--s-max",
+        "8",
+        "--pred-blocks",
+        "1",
+        "--enc-width",
+        "512",
+        "--enc-blocks",
+        "8",
+        "--pa-lr",
+        "3e-4",
+    )
+    return [
+        TrainSpec(
+            "v2s4-pc-mt-bf16",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(*base, "--enc-mask-token", "--precision", "bf16"),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s4-pc-tf32",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(*base, "--precision", "tf32"),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s4-bp-mt-fp32",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(*base, "--enc-mask-token"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s4-bp-mt-bf16",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(*base, "--enc-mask-token", "--precision", "bf16"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s4-bp-tf32",
+            "t8c8",
+            "G2",
+            "1e-3",
+            extra_args=(*base, "--precision", "tf32"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+    ]
+
+
 def _ckpt_name(step: int, batch: int = 128) -> str:
     return f"{step * batch * 0.1:07.1f}.pt"
 
@@ -1172,6 +1238,7 @@ def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
     enc_width = _opt_arg(ea, "--enc-width")
     enc_blocks = _opt_arg(ea, "--enc-blocks")
     pred_blocks = _opt_arg(ea, "--pred-blocks", "4")
+    enc_mt = "--enc-mask-token" in ea
     beta_raw = _opt_arg(ea, "--beta", "1.0")
     beta = float(beta_raw) if beta_raw is not None else 1.0
     return (
@@ -1185,6 +1252,7 @@ def _step0_key(spec: TrainSpec, pref: str) -> tuple[Any, ...]:
         enc_width,
         enc_blocks,
         pred_blocks,
+        enc_mt,
         beta,
         spec.program,
         spec.arm,
@@ -1547,6 +1615,7 @@ def main(argv: list[str] | None = None) -> None:
             "v2s1b",
             "v2s2",
             "v2s3",
+            "v2s4",
         ),
         default="p1",
     )
@@ -1587,6 +1656,7 @@ def main(argv: list[str] | None = None) -> None:
             "v2s1b": v2s1b_specs,
             "v2s2": v2s2_specs,
             "v2s3": v2s3_specs,
+            "v2s4": v2s4_specs,
         }
         chosen = presets[args.preset]()
         spec_data = [

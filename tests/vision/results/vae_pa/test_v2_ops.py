@@ -1055,3 +1055,27 @@ class TestEvalV2Pillars:
         )
         assert recorded == []
         assert (root / "state" / "workers" / "std-01-gpu0-pillars.json").exists()
+
+
+class TestV2S4Specs:
+    def test_v2s4_specs_and_step0_key(self):
+        specs = worker.v2s4_specs()
+        assert [s.name for s in specs] == [
+            "v2s4-pc-mt-bf16",
+            "v2s4-pc-tf32",
+            "v2s4-bp-mt-fp32",
+            "v2s4-bp-mt-bf16",
+            "v2s4-bp-tf32",
+        ]
+        assert all(s.shape == "t8c8" and s.arm == "G2" for s in specs)
+        by_name = {s.name: s for s in specs}
+        # Pure precision change shares step-0 key; --enc-mask-token creates distinct key.
+        assert worker._step0_key(by_name["v2s4-pc-mt-bf16"], "pa") != worker._step0_key(
+            by_name["v2s4-pc-tf32"], "pa"
+        )
+        assert worker._step0_key(by_name["v2s4-bp-mt-fp32"], "pa") == worker._step0_key(
+            by_name["v2s4-bp-mt-bf16"], "pa"
+        )
+        assert worker._step0_key(by_name["v2s4-bp-mt-fp32"], "pa") != worker._step0_key(
+            by_name["v2s4-bp-tf32"], "pa"
+        )

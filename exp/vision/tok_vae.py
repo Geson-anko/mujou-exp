@@ -32,6 +32,7 @@ x 32 of both shapes, PA's input and target, and the code ``vae``
 """
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -55,6 +56,7 @@ __all__ = [
     "picture",
     "to_tubelets",
     "tokens",
+    "unmerge",
 ]
 
 TUBELET = 2  # frames of a tubelet
@@ -107,6 +109,23 @@ def merge(tokens: Tensor) -> Tensor:
     f = g // PA_GRID
     x = tokens.reshape(b, t, PA_GRID, f, PA_GRID, f, c).permute(0, 1, 2, 4, 3, 5, 6)
     return x.reshape(b, t * PA_GRID * PA_GRID, f * f * c)
+
+
+def unmerge(merged: Tensor, grid: int) -> Tensor:
+    """The inverse of ``merge``: PA's ``(B, T 8 8, f^2 C)`` back to ``(B, T,
+    G, G, C)`` for $G =$ ``grid`` and $f = G / 8$."""
+    if grid <= 0 or grid % PA_GRID != 0:
+        raise ValueError(f"grid must be a positive multiple of {PA_GRID}, got {grid}")
+    b, n, d = merged.shape
+    per_t = PA_GRID * PA_GRID
+    f = grid // PA_GRID
+    if n % per_t != 0:
+        raise ValueError(f"token count {n} must be a multiple of {per_t}")
+    if d % (f * f) != 0:
+        raise ValueError(f"token dim {d} must be a multiple of {f * f}")
+    t, c = n // per_t, d // (f * f)
+    x = merged.reshape(b, t, PA_GRID, PA_GRID, f, f, c).permute(0, 1, 2, 4, 3, 5, 6)
+    return x.reshape(b, t, grid, grid, c)
 
 
 # -- the VAE --------------------------------------------------------------------
@@ -189,7 +208,13 @@ def build(shape: Shape, *, seed: int, device: str, width: int = WIDTH) -> Tubele
 
 
 def neg_elbo(
-    vae: TubeletVAE, x: Tensor, u: Tensor, eps: Tensor, *, beta: float = 1.0
+    vae: TubeletVAE,
+    x: Tensor,
+    u: Tensor,
+    eps: Tensor,
+    *,
+    beta: float = 1.0,
+    amp_bf16: bool = False,
 ) -> dict[str, Tensor]:
     r"""The mean over the stacks ``x`` u8 ``(B, n, 3, S, S)`` of $-\log N(y;
     \hat y, \sigma^2 I)$ (``nll``), KL (``kl``), their $\beta$-weighted sum
@@ -197,16 +222,29 @@ def neg_elbo(
     (``sq``), with $y$ = ``dequantize(x, u)`` and $z = \mu + e^{\ell/2} \odot$
     ``eps`` ``(B, T, G, G, C)``; $\mu$ ``mu`` ``(B, T, G, G, C)`` (attached:
     the caller detaches it); and detached each channel's raw (unweighted) KL
-    summed over the batch's tokens ``kl_channels`` ``(C,)``.
+    summed over the batch's tokens ``kl_channels`` ``(C,)``. With
+    ``amp_bf16=True``, ``vae.posterior`` and ``vae.decode`` run in bfloat16
+    autocast while ``mu``, ``logvar``, ``y_hat``, and the ELBO scalars remain in
+    ``vae.log_sigma.dtype`` (fp32).
 
     Raises:
         ValueError: ``beta`` is negative or not finite.
     """
     if not (0.0 <= beta < math.inf):
         raise ValueError(f"beta must be finite and >= 0, got {beta!r}")
-    mu, logvar = vae.posterior(x)
+    dt = vae.log_sigma.dtype
+    dev_type = vae.log_sigma.device.type
+    ctx = (
+        torch.autocast(device_type=dev_type, dtype=torch.bfloat16)
+        if amp_bf16
+        else nullcontext()
+    )
+    with ctx:
+        mu_raw, logvar_raw = vae.posterior(x)
+    mu, logvar = mu_raw.to(dt), logvar_raw.to(dt)
     z = mu + (0.5 * logvar).exp() * eps
-    y_hat = vae.decode(z)
+    with ctx:
+        y_hat = vae.decode(z).to(dt)
     y = dequantize(x, u)
     nll = gauss_nll(y, y_hat, vae.log_sigma).mean()
     kl_el = gauss_kl(mu, logvar)

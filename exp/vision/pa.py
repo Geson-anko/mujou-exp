@@ -73,6 +73,7 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, override
@@ -94,7 +95,7 @@ from exp.lib.video_io import U8Reader
 from exp.vision import fnd_jepa, tok_vae
 from exp.vision.compose import from_dict, to_dict
 from exp.vision.dyn_eval import DynConf, split_videos
-from exp.vision.fnd_jepa import complete, context_index
+from exp.vision.fnd_jepa import attend, context_index
 from exp.vision.hi128 import hires_conf
 from exp.vision.iid import DRAW_SEED, NOISE_SEED, Units, draw_lags, lr_at
 from exp.vision.jepa import (
@@ -122,6 +123,7 @@ __all__ = [
     "ARMS",
     "NORMS",
     "PATCH",
+    "PRECISIONS",
     "RMS_EPS",
     "SIZE",
     "S_MAX",
@@ -133,6 +135,7 @@ __all__ = [
     "PAVal",
     "PAViTPart",
     "build",
+    "configure_precision",
     "draw_extrap_masks",
     "draw_future_masks",
     "draw_g2_masks",
@@ -145,6 +148,7 @@ __all__ = [
     "encoder_width",
     "h_fn",
     "h_halves",
+    "has_enc_mask_token",
     "joint_backward",
     "joint_terms",
     "load",
@@ -167,7 +171,35 @@ PATCH = 8  # the anchor's patch (job_recipe.sh --patch 8): its grid, its blocks'
 TOKEN_DIM = 32  # a token of PA (tok_vae: 8192 a stack over 256 tokens)
 ARMS = ("T0", "S1", "E1", "Es", "F1", "Fs", "D1", "Ds", "Ls", "G", "Gs", "G2")
 NORMS = ("pre", "peri", "hybrid", "pre-qk")
+PRECISIONS = ("fp32", "tf32", "bf16")
 RMS_EPS = 1e-6
+
+
+def configure_precision(device: str, precision: str = "fp32") -> dict[str, Any]:
+    """Configure determinism and matmul/autocast precision for ``device``.
+
+    Raises:
+        ValueError: ``precision`` is not of ``PRECISIONS``.
+    """
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision is one of {list(PRECISIONS)}, not {precision!r}")
+    det = configure_determinism(device)
+    if precision in ("tf32", "bf16") and device.startswith("cuda"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        det["matmul_tf32"] = True
+        det["cudnn_tf32"] = True
+    return {**det, "precision": precision}
+
+
+def _autocast(device: torch.device, precision: str) -> Any:
+    return (
+        torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+        if precision == "bf16"
+        else nullcontext()
+    )
+
+
 S_MAX = (
     64  # largest tubelet spacing of Es (2*s frames between tubelets -> up to 25.6 s)
 )
@@ -478,12 +510,26 @@ def draw_stack_pairs(units: Units, deltas: Tensor) -> tuple[Tensor, Tensor]:
     return torch.stack(xs), torch.stack(targets)
 
 
+def _apply_norm(norm: nn.Module | None, x: Tensor) -> Tensor:
+    """Apply ``norm`` to ``x``, casting ``nn.RMSNorm`` inputs to weight dtype under autocast."""
+    if norm is None:
+        return x
+    if (
+        isinstance(norm, nn.RMSNorm)
+        and norm.weight is not None
+        and x.dtype != norm.weight.dtype
+    ):
+        return norm(x.to(norm.weight.dtype)).to(x.dtype)
+    return norm(x)
+
+
 class MuEmbed(PatchEmbed):
     """PA's embedding (module docstring): the tokens ``(B, T P, d)`` to
     ``(B, T P, w)``, ``proj`` (``PatchEmbed``'s ``Linear(d, w)`` of a patch
     of 1 x 1 of ``d`` channels: muP's input) plus ``sincos_3d(times, grid,
-    w)``, optionally followed by a token-wise ``norm`` (e.g. ``RMSNorm`` for
-    ``norm='peri'``)."""
+    w)``, optionally substituting masked positions with a learned
+    ``mask_token`` before adding positions and an optional token-wise ``norm``
+    (e.g. ``RMSNorm`` for ``norm='peri'``)."""
 
     def __init__(
         self,
@@ -493,15 +539,36 @@ class MuEmbed(PatchEmbed):
         grid: int,
         dim: int,
         norm: nn.Module | None = None,
+        mask_token: bool = False,
     ) -> None:
         super().__init__(channels=dim_in, patch=1, size=grid, dim=dim)
         self.pos = sincos_3d(times, grid, dim)
         self.norm = norm
+        self.mask_token: nn.Parameter | None = (
+            nn.Parameter(torch.empty(dim)) if mask_token else None
+        )
 
     @override
-    def forward(self, x: Tensor) -> Tensor:
-        y = self.proj(x) + self.pos
-        return y if self.norm is None else self.norm(y)
+    def forward(self, x: Tensor, hidden: Tensor | None = None) -> Tensor:
+        if self.mask_token is not None and hidden is not None:
+            # Zero masked input tokens before proj so NaNs in masked rows never poison grads.
+            x_vis = torch.where(hidden[..., None], 0.0, x)
+            proj_vis = self.proj(x_vis)
+            tok = torch.where(
+                hidden[..., None], self.mask_token.to(proj_vis.dtype), proj_vis
+            )
+        else:
+            tok = self.proj(x)
+        y = tok + self.pos.to(tok.dtype)
+        return _apply_norm(self.norm, y)
+
+
+def has_enc_mask_token(encoder: nn.Module) -> bool:
+    """Whether ``encoder`` replaces masked inputs with a learnable ``MuEmbed.mask_token``."""
+    if not isinstance(encoder, (TokenEncoder, PAEncoder)):
+        return False
+    embed = encoder.vit[0].embed
+    return isinstance(embed, MuEmbed) and embed.mask_token is not None
 
 
 class PANormBlock(nn.Module):
@@ -567,31 +634,26 @@ class PANormBlock(nn.Module):
         """Apply the block to ``x`` ``(B, L, dim)`` with optional boolean
         ``attn_mask`` ``(B or 1, 1, L or 1, L)`` -> ``(B, L, dim)``."""
         n, length, d = x.shape
-        h1 = x if self.norm1 is None else self.norm1(x)
+        h1 = _apply_norm(self.norm1, x)
         q, k, v = (
             self.qkv(h1)
             .reshape(n, length, 3, self._heads, d // self._heads)
             .permute(2, 0, 3, 1, 4)
         )  # each (n, heads, L, d_head)
-        if self.q_norm is not None:
-            q = self.q_norm(q)
-        if self.k_norm is not None:
-            k = self.k_norm(k)
-        if self.v_norm is not None:
-            v = self.v_norm(v)
+        q = _apply_norm(self.q_norm, q)
+        k = _apply_norm(self.k_norm, k)
+        v = _apply_norm(self.v_norm, v)
         a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
-        attn_out = self.proj(a.transpose(1, 2).reshape(n, length, d))
-        if self.post1 is not None:
-            attn_out = self.post1(attn_out)
+        attn_out = _apply_norm(
+            self.post1, self.proj(a.transpose(1, 2).reshape(n, length, d))
+        )
         ls1 = getattr(self, "ls1", None)
         x = x + (attn_out * ls1 if ls1 is not None else attn_out)
-        h2 = x if self.norm2 is None else self.norm2(x)
-        mlp_out = self.fc2(F.gelu(self.fc1(h2)))
-        if self.post2 is not None:
-            mlp_out = self.post2(mlp_out)
+        h2 = _apply_norm(self.norm2, x)
+        mlp_out = _apply_norm(self.post2, self.fc2(F.gelu(self.fc1(h2))))
         ls2 = getattr(self, "ls2", None)
         x = x + (mlp_out * ls2 if ls2 is not None else mlp_out)
-        return x if self.ffn_norm is None else self.ffn_norm(x)
+        return _apply_norm(self.ffn_norm, x)
 
     @override
     def forward(self, x: Tensor) -> Tensor:
@@ -782,6 +844,7 @@ def build(
     norm: str = "pre",
     enc_width: int | None = None,
     enc_blocks: int | None = None,
+    enc_mask_token: bool = False,
 ) -> JEPAModules:
     """PA of ``conf`` (the anchor's config) on ``conf.device``: with
     ``norm='pre'`` and default block count ``4 * conf.model.blocks``, wraps
@@ -812,11 +875,20 @@ def build(
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed + fnd_jepa.EMBED_SEED)
         embed = MuEmbed(
-            dim_in=TOKEN_DIM, times=times, grid=grid, dim=m.width, norm=embed_norm
+            dim_in=TOKEN_DIM,
+            times=times,
+            grid=grid,
+            dim=m.width,
+            norm=embed_norm,
+            mask_token=enc_mask_token,
         )
         std = 1 / math.sqrt(TOKEN_DIM)
         nn.init.trunc_normal_(embed.proj.weight, std=std, a=-2 * std, b=2 * std)
         nn.init.zeros_(embed.proj.bias)
+        if embed.mask_token is not None:
+            nn.init.trunc_normal_(
+                embed.mask_token, std=INIT_STD, a=-2 * INIT_STD, b=2 * INIT_STD
+            )
     if norm == "pre" and total_blocks == 4 * m.blocks:
         mods = build_jepa(eff, seed=seed, token_dim=TOKEN_DIM, proj="fixed",
                           pred_width=pred_width, pred_blocks=pred_blocks)  # fmt: skip
@@ -911,14 +983,24 @@ def encode_encoder(
     causal: bool = False,
     final_ln: bool = True,
     again: bool = False,
+    hidden: Tensor | None = None,
 ) -> Tensor:
     """Forward pass of ``encoder`` (``TokenEncoder`` or ``PAEncoder``) on
-    ``tokens`` ``(B, |Ω|, 32)`` with optional ``keep`` ``(B, V)`` long and
-    ``valid`` ``(B, V)`` bool -> ``(B, |Ω| or V, enc_width)``."""
+    ``tokens`` ``(B, |Ω|, 32)`` with optional ``keep`` ``(B, V)`` long,
+    ``valid`` ``(B, V)`` bool, and ``hidden`` ``(B, |Ω|)`` bool (used when
+    ``has_enc_mask_token(encoder)``) -> ``(B, |Ω| or V, enc_width)``."""
     parts = encoder.vit
     embed, norm = parts[0].embed, parts[-1].norm
     assert embed is not None
-    x = embed(tokens)
+    if hidden is not None and has_enc_mask_token(encoder):
+        if keep is not None:
+            raise ValueError(
+                "keep must be None when hidden is passed to enc_mask_token encoder"
+            )
+        assert isinstance(embed, MuEmbed)
+        x = embed(tokens, hidden)
+    else:
+        x = embed(tokens)
     total = x.shape[1]
     if keep is not None:
         x = take(x, keep)
@@ -963,11 +1045,13 @@ def encode_pa(
     causal: bool = False,
     final_ln: bool = True,
     again: bool = False,
+    hidden: Tensor | None = None,
 ) -> Tensor:
     """PA encoder forward pass matching ``fnd_jepa.encode`` when ``causal=False``,
     ``final_ln=True``, and no LayerScale is attached; adding causal temporal
-    masking ($t_q \\ge t_k$) when ``causal=True`` and omitting the final
-    token-wise norm when ``final_ln=False``."""
+    masking ($t_q \\ge t_k$) when ``causal=True``, substituting masked positions
+    when ``has_enc_mask_token(mods.encoder)``, and omitting the final token-wise
+    norm when ``final_ln=False``."""
     encoder = mods.encoder
     assert isinstance(encoder, (TokenEncoder, PAEncoder))
     return encode_encoder(
@@ -980,7 +1064,43 @@ def encode_pa(
         causal=causal,
         final_ln=final_ln,
         again=again,
+        hidden=hidden,
     )
+
+
+def _complete_pa(
+    mods: JEPAModules,
+    context: Tensor,
+    slot: Tensor | None,
+    hidden: Tensor,
+    times: int,
+    ell: Tensor | None = None,
+    *,
+    enc_mask_token: bool = False,
+) -> Tensor:
+    """PA's completion head matching ``fnd_jepa.complete`` with explicit dtype
+    casts for bf16 autocast and direct zeroed context support when
+    ``enc_mask_token=True``."""
+    pred = mods.predictor
+    assert isinstance(pred, Predictor)
+    dim = pred.mask_token.shape[0]
+    grid = math.isqrt(hidden.shape[1] // times)
+    if ell is None:
+        table = sincos_3d(times, grid, dim).to(context)
+    else:
+        table = pred.st_positions(times, ell).to(context)
+    if enc_mask_token:
+        c = pred.embed(torch.where(hidden[..., None], 0.0, context))
+    else:
+        assert slot is not None
+        c = pred.embed(take(context, slot))
+    x = torch.where(hidden[..., None], pred.mask_token.to(c.dtype), c) + table.to(
+        c.dtype
+    )
+    for block in pred.blocks:
+        assert isinstance(block, Block)
+        x = attend(block, x, dim // HEAD_DIM)
+    return pred.out(pred.norm(x))
 
 
 def pa_terms(
@@ -998,6 +1118,7 @@ def pa_terms(
     y_fut: Tensor | None = None,
     pred_mask: Tensor | None = None,
     again: bool = False,
+    precision: str = "fp32",
 ) -> dict[str, Tensor]:
     r"""PA's loss (module docstring) of the input tokens ``x`` ``(B, |Ω|,
     d)`` and their targets ``y`` (the same of a run) under the masks
@@ -1012,34 +1133,41 @@ def pa_terms(
     - Without ``y_fut`` (arms ``D1``/``Ds``): the encoder runs causally over all
       tokens and predicts every causal future pair $(i < j)$ linearly.
     """
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision is one of {list(PRECISIONS)}, not {precision!r}")
+    out_dtype = y.dtype
+    ctx = _autocast(x.device, precision)
     if isinstance(mods.predictor, LinearKoopmanPredictor):
         pred = mods.predictor
         if y_fut is not None:
-            h = encode_pa(
-                mods, x, heads, times=times, causal=causal, final_ln=final_ln,
-                again=again,
-            )  # fmt: skip
-            b, total, _ = h.shape
-            per_t = total // times
-            h4 = h.reshape(b, times, per_t, -1)
-            y4 = y.reshape(b, times, per_t, -1)
-            h_last = h4[:, -1]  # (B, P, w)
-            tau = (
-                torch.zeros(b, device=x.device, dtype=torch.float64)
-                if ell is None
-                else ell.double()
-            )
-            y_hat = pred.predict(h_last, tau)  # (B, P, 32)
+            with ctx:
+                h = encode_pa(
+                    mods, x, heads, times=times, causal=causal, final_ln=final_ln,
+                    again=again,
+                )  # fmt: skip
+                b, total, _ = h.shape
+                per_t = total // times
+                h4 = h.reshape(b, times, per_t, -1)
+                y4 = y.reshape(b, times, per_t, -1)
+                h_last = h4[:, -1]  # (B, P, w)
+                tau = (
+                    torch.zeros(b, device=x.device, dtype=torch.float64)
+                    if ell is None
+                    else ell.double()
+                )
+                y_hat = pred.predict(h_last, tau).to(out_dtype)  # (B, P, 32)
             per = (y_hat - y_fut).square().mean((-2, -1))  # (B,)
             loss = per.mean()
             if vis_weight > 0.0:
-                vis_hat = pred.reconstruct(h_last)
+                with ctx:
+                    vis_hat = pred.reconstruct(h_last).to(out_dtype)
                 vis_err = (vis_hat - y4[:, -1]).square().mean((-2, -1))
                 loss = loss + vis_weight * vis_err.mean()
             return {"loss": loss, "per": per.detach(), "predictions": y_hat.detach()}
-        h = encode_pa(
-            mods, x, heads, times=times, causal=True, final_ln=final_ln, again=again
-        )
+        with ctx:
+            h = encode_pa(
+                mods, x, heads, times=times, causal=True, final_ln=final_ln, again=again
+            )
         b, total, _ = h.shape
         per_t = total // times
         h4 = h.reshape(b, times, per_t, -1)
@@ -1054,14 +1182,16 @@ def pa_terms(
         for i in range(times - 1):
             for j in range(i + 1, times):
                 tau = base_ell + math.log2(j - i)
-                y_hat = pred.predict(h4[:, i], tau)  # (B, P, 32)
+                with ctx:
+                    y_hat = pred.predict(h4[:, i], tau).to(out_dtype)  # (B, P, 32)
                 pair_losses.append((y_hat - y4[:, j]).square().mean((-2, -1)))
                 if j == i + 1:
                     preds[:, j] = y_hat.detach()
         per = torch.stack(pair_losses, dim=0).mean(0)  # (B,)
         loss = per.mean()
         if vis_weight > 0.0:
-            vis_hat = pred.reconstruct(h)
+            with ctx:
+                vis_hat = pred.reconstruct(h).to(out_dtype)
             vis_err = (vis_hat - y).square().mean((-2, -1))
             loss = loss + vis_weight * vis_err.mean()
         return {
@@ -1070,12 +1200,25 @@ def pa_terms(
             "predictions": preds.reshape(b, total, -1),
         }
     score_mask = hidden if pred_mask is None else pred_mask
-    keep, valid, slot = context_index(hidden)
-    context = encode_pa(
-        mods, x, heads, keep, valid, times=times, causal=causal,
-        final_ln=final_ln, again=again,
-    )  # fmt: skip
-    y_hat = complete(mods, context, slot, hidden, times, ell)
+    assert isinstance(mods.encoder, (TokenEncoder, PAEncoder))
+    enc_mt = has_enc_mask_token(mods.encoder)
+    if enc_mt:
+        with ctx:
+            context = encode_pa(
+                mods, x, heads, times=times, causal=causal, final_ln=final_ln,
+                again=again, hidden=hidden,
+            )  # fmt: skip
+            y_hat = _complete_pa(
+                mods, context, None, hidden, times, ell, enc_mask_token=True
+            ).to(out_dtype)
+    else:
+        keep, valid, slot = context_index(hidden)
+        with ctx:
+            context = encode_pa(
+                mods, x, heads, keep, valid, times=times, causal=causal,
+                final_ln=final_ln, again=again,
+            )  # fmt: skip
+            y_hat = _complete_pa(mods, context, slot, hidden, times, ell).to(out_dtype)
     err = (y_hat - y).square().mean(-1)  # (B, |Ω|)
     per = (err * score_mask).sum(1) / score_mask.sum(1)
     loss = per.mean()
@@ -1108,6 +1251,7 @@ def joint_terms(
     pred_mask: Tensor | None = None,
     again: bool = False,
     beta: float = 1.0,
+    precision: str = "fp32",
 ) -> dict[str, Tensor]:
     r"""One step's loss (module docstring) of the stacks ``x`` u8 ``(B, 8, 3,
     S, S)`` with the dequantization ``u`` (as ``x``) and the VAE's noise
@@ -1119,24 +1263,30 @@ def joint_terms(
     32)`` (and ``tokens_target`` when ``x_target`` is given, computed under
     ``torch.no_grad()`` so no gradient enters the VAE); of ``pa_terms`` ``per``
     and ``predictions`` (``again`` its)."""
-    v = tok_vae.neg_elbo(vae, x, u, eps, beta=beta)
+    amp_bf16 = precision == "bf16"
+    dt = vae.log_sigma.dtype
+    ctx = _autocast(x.device, precision)
+    v = tok_vae.neg_elbo(vae, x, u, eps, beta=beta, amp_bf16=amp_bf16)
     mu = v["mu"].detach()
     w = pullback_scale(vae) if pullback else None
     y = tok_vae.merge(mu * w if w is not None else mu)
     y_fut: Tensor | None = None
     if x_fut is not None:
         with torch.no_grad():
-            mu_fut = vae.posterior(x_fut)[0].detach()
+            with ctx:
+                mu_fut = vae.posterior(x_fut)[0].detach().to(dt)
             y_fut = tok_vae.merge(mu_fut * w if w is not None else mu_fut)
     y_target: Tensor | None = None
     if x_target is not None:
         with torch.no_grad():
-            mu_t = vae.posterior(x_target)[0].detach()
+            with ctx:
+                mu_t = vae.posterior(x_target)[0].detach().to(dt)
             y_target = tok_vae.merge(mu_t * w if w is not None else mu_t)
     p = pa_terms(
         mods, y, y if y_target is None else y_target, hidden, heads=heads,
         times=times, ell=ell, vis_weight=vis_weight, causal=causal,
         final_ln=final_ln, y_fut=y_fut, pred_mask=pred_mask, again=again,
+        precision=precision,
     )  # fmt: skip
     elbo = v["loss"] / x[0].numel()
     out = {"loss": elbo + p["loss"], "elbo": elbo, "pa": p["loss"],
@@ -1174,6 +1324,7 @@ def joint_backward(
     again: bool = False,
     micro_batch: int | None = None,
     beta: float = 1.0,
+    precision: str = "fp32",
 ) -> dict[str, Tensor]:
     """Compute ``joint_terms`` and call ``backward()``, accumulating gradients
     over ``micro_batch``-sized chunks when ``micro_batch`` < ``len(x)``.
@@ -1199,7 +1350,7 @@ def joint_backward(
             vae, mods, x, u, eps, hidden, heads=heads, times=times,
             ell=ell, vis_weight=vis_weight, pullback=pullback, causal=causal,
             final_ln=final_ln, x_fut=x_fut, x_target=x_target,
-            pred_mask=pred_mask, again=again, beta=beta,
+            pred_mask=pred_mask, again=again, beta=beta, precision=precision,
         )  # fmt: skip
         terms["loss"].backward()
         return {k: terms[k].detach() for k in _STEP_KEYS}
@@ -1227,7 +1378,7 @@ def joint_backward(
             x_fut=None if x_fut is None else x_fut[s],
             x_target=None if x_target is None else x_target[s],
             pred_mask=None if pred_mask is None else pred_mask[s],
-            again=again, beta=beta,
+            again=again, beta=beta, precision=precision,
         )  # fmt: skip
         (terms["loss"] / chunks).backward()
         for k in _STEP_KEYS:
@@ -1361,10 +1512,12 @@ def val_rows(
     causal: bool = False,
     final_ln: bool = True,
     beta: float = 1.0,
+    precision: str = "fp32",
 ) -> dict[str, Any]:
     """The numbers of ``val`` (module docstring), ``fnd_jepa.EVAL_BATCH``
     stacks at a time."""
     dev = vae.log_sigma.device
+    ctx = _autocast(dev, precision)
     gen = torch.Generator().manual_seed(VAE_VAL_SEED)
     c = vae.shape.channels
     sums = torch.zeros(4, dtype=torch.float64)
@@ -1391,6 +1544,7 @@ def val_rows(
             vae, mods, x, u, eps, hidden, heads=heads, times=times,
             ell=ell, pullback=pullback, causal=causal, final_ln=final_ln,
             x_fut=x_fut, x_target=x_target, pred_mask=pred_mask, beta=beta,
+            precision=precision,
         )  # fmt: skip
         y = (
             out["tokens_target"]
@@ -1401,7 +1555,9 @@ def val_rows(
         )
         score_mask = hidden if pred_mask is None else pred_mask
         n = len(x)
-        mse = (vae.decode(out["mu"]) - (x.float() + 0.5) / 256).square().mean()
+        with ctx:
+            dec = vae.decode(out["mu"]).float()
+        mse = (dec - (x.float() + 0.5) / 256).square().mean()
         nll_d, kl_d = out["nll"].double(), out["kl"].double()
         val_loss = (
             nll_d
@@ -1422,8 +1578,13 @@ def val_rows(
     dev2 = (y_all - y_all.mean(0)).square().sum(-1) * all_score_mask
     pooled = []
     for chunk in val.held.split(fnd_jepa.EVAL_BATCH):
-        toks = _vae_tokens(vae, chunk.to(dev), pullback=pullback)
-        h = encode_pa(mods, toks, heads, times=times, causal=causal, final_ln=final_ln)
+        with ctx:
+            toks = _vae_tokens(vae, chunk.to(dev), pullback=pullback).to(
+                vae.log_sigma.dtype
+            )
+            h = encode_pa(
+                mods, toks, heads, times=times, causal=causal, final_ln=final_ln
+            )
         pooled.append(h.mean(1).double())
     return {
         "val_loss": means[0],
@@ -1556,6 +1717,8 @@ def train(
     norm: str = "pre",
     enc_width: int | None = None,
     enc_blocks: int | None = None,
+    enc_mask_token: bool = False,
+    precision: str = "fp32",
 ) -> None:
     """Learn the VAE of ``shape`` and PA together (module docstring) on the
     128 px data ``hires_data`` at ``root`` into ``out``: ``config.yaml``
@@ -1637,6 +1800,8 @@ def train(
         "norm": norm,
         "enc_width": m.width,
         "enc_blocks": total_blocks,
+        "enc_mask_token": enc_mask_token,
+        "precision": precision,
         "steps": steps,
         "batch": batch,
         "micro_batch": mb,
@@ -1653,7 +1818,7 @@ def train(
         },  # fmt: skip
         "val": {"video": val.video, "count": len(val.stacks), "held": len(val.held)},
         "checkpoint_blocks": checkpoint_blocks,
-        "determinism": configure_determinism(conf.device),
+        "determinism": configure_precision(conf.device, precision),
     }
     prov = of_diagnosis({})
     settings["provenance"] = {k: v for k, v in prov.items() if k != "settings"}
@@ -1664,7 +1829,7 @@ def train(
     mods = build(
         conf, seed=seed, pred_width=pred_width, pred_blocks=pred_blocks,
         layer_scale=layer_scale, linear_pred=linear_pred, norm=norm,
-        enc_width=m.width, enc_blocks=total_blocks,
+        enc_width=m.width, enc_blocks=total_blocks, enc_mask_token=enc_mask_token,
     )  # fmt: skip
     lr_pa = lr if pa_lr is None else pa_lr
     opt = _optimizer(vae, mods, conf, lr, pa_lr=lr_pa, enc_width=m.width)
@@ -1730,6 +1895,7 @@ def train(
         row = val_rows(
             vae, mods, val, heads=heads, times=times, scaled=scaled,
             pullback=pullback, causal=causal_eff, final_ln=final_ln, beta=beta,
+            precision=precision,
         )  # fmt: skip
         val_log.write(
             json.dumps({"step": step, **row, "sec": time.monotonic() - start}) + "\n"
@@ -1772,6 +1938,7 @@ def train(
                 causal=causal_eff, final_ln=final_ln, x_fut=x_fut_dev,
                 x_target=x_target_dev, pred_mask=pred_mask_dev,
                 again=checkpoint_blocks, micro_batch=mb, beta=beta,
+                precision=precision,
             )  # fmt: skip
             norms = [_grad_norm(vae_params), _grad_norm(pa_params)]
             opt.step()
@@ -1822,6 +1989,7 @@ def load(
         layer_scale=settings.get("layer_scale"),
         linear_pred=bool(settings.get("linear_pred", False)),
         norm=norm, enc_width=enc_width, enc_blocks=enc_blocks,
+        enc_mask_token=bool(settings.get("enc_mask_token", False)),
     )  # fmt: skip
     ckpt.load_eval(path, {"vae": vae, **mods.modules()})
     for mod in mods.modules().values():
@@ -1957,10 +2125,9 @@ def h_halves(arg: str, device: str) -> HalfFn:
     pullback = bool(settings.get("pullback", False))
     causal = bool(settings.get("causal", False))
     final_ln = bool(settings.get("final_ln", True))
-    keeps = {
-        h: half_keep(h, (times, grid, grid)).flatten().nonzero().squeeze(1).to(device)
-        for h in HALVES
-    }
+    enc_mt = has_enc_mask_token(mods.encoder)
+    half_masks = {h: ~half_keep(h, (times, grid, grid)).flatten() for h in HALVES}
+    keeps = {h: (~half_masks[h]).nonzero().squeeze(1).to(device) for h in HALVES}
 
     @torch.no_grad()
     def fn(x: Tensor, half: str) -> Tensor:
@@ -1971,10 +2138,19 @@ def h_halves(arg: str, device: str) -> HalfFn:
         out: list[Tensor] = []
         for c in x.split(fnd_jepa.EVAL_BATCH):
             toks = _vae_tokens(vae, c.to(device), pullback=pullback)
-            keep = idx.expand(len(c), -1)
-            h = encode_pa(
-                mods, toks, heads, keep, times=times, causal=causal, final_ln=final_ln
-            )
+            if enc_mt:
+                hidden = half_masks[half].to(device).expand(len(c), -1)
+                toks_vis = torch.where(hidden[..., None], 0.0, toks)
+                h = encode_pa(
+                    mods, toks_vis, heads, times=times, causal=causal,
+                    final_ln=final_ln, hidden=hidden,
+                )[:, idx]  # fmt: skip
+            else:
+                keep = idx.expand(len(c), -1)
+                h = encode_pa(
+                    mods, toks, heads, keep, times=times, causal=causal,
+                    final_ln=final_ln,
+                )  # fmt: skip
             out.append(h.flatten(1))
         return torch.cat(out).float()
 
@@ -2060,6 +2236,10 @@ def main(argv: Sequence[str] | None = None) -> Path:
                     help="PA encoder width (overrides config model.width)")  # fmt: skip
     ap.add_argument("--enc-blocks", type=int,
                     help="total PA encoder blocks (overrides 4 * model.blocks)")  # fmt: skip
+    ap.add_argument("--enc-mask-token", action="store_true",
+                    help="replace masked PA encoder tokens with learned mask_token (fixed seq len)")  # fmt: skip
+    ap.add_argument("--precision", choices=PRECISIONS, default="fp32",
+                    help="training precision (fp32, tf32, or bf16 autocast)")  # fmt: skip
     ap.add_argument("--steps", type=int, default=6000)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--micro-batch", type=int, help="gradient accumulation chunk size")
@@ -2091,7 +2271,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
           pa_lr=a.pa_lr, s_max=a.s_max, vis_weight=a.vis_weight,
           pullback=a.pullback, causal=a.causal, layer_scale=a.layer_scale,
           final_ln=not a.no_final_ln, beta=a.beta, norm=a.norm,
-          enc_width=a.enc_width, enc_blocks=a.enc_blocks)  # fmt: skip
+          enc_width=a.enc_width, enc_blocks=a.enc_blocks,
+          enc_mask_token=a.enc_mask_token, precision=a.precision)  # fmt: skip
     return a.out
 
 

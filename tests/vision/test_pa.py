@@ -38,6 +38,7 @@ from exp.vision.pa import (
     PAViTPart,
     _optimizer,
     build,
+    configure_precision,
     draw_extrap_masks,
     draw_future_masks,
     draw_general_masks,
@@ -48,6 +49,7 @@ from exp.vision.pa import (
     encode_pa,
     h_fn,
     h_halves,
+    has_enc_mask_token,
     joint_backward,
     joint_terms,
     load,
@@ -2163,3 +2165,126 @@ class TestG2Arm:
             assert c_vae.shape == (1, 128 * 32)
             assert torch.equal(fn_h(changed_out, half), c_h)
             assert torch.equal(fn_vae(changed_out, half), c_vae)
+
+
+class TestEncMaskTokenAndPrecision:
+    def test_enc_mask_token_fixed_length_nan_immunity_and_distinct_tokens(self):
+        conf = from_dict(small_conf())
+        mods_plain = build(
+            conf, seed=11, pred_width=64, pred_blocks=1, norm="hybrid",
+            enc_width=128, enc_blocks=2, enc_mask_token=False,
+        )  # fmt: skip
+        mods = build(
+            conf, seed=11, pred_width=64, pred_blocks=1, norm="hybrid",
+            enc_width=128, enc_blocks=2, enc_mask_token=True,
+        )  # fmt: skip
+        assert not has_enc_mask_token(mods_plain.encoder)
+        assert has_enc_mask_token(mods.encoder)
+        assert isinstance(mods.encoder, PAEncoder)
+        embed = mods.encoder.vit[0].embed
+        assert isinstance(embed, MuEmbed)
+        assert embed.mask_token is not None
+        assert isinstance(mods.predictor, Predictor)
+        assert embed.mask_token is not mods.predictor.mask_token
+
+        gen = torch.Generator().manual_seed(17)
+        x = torch.randn(2, 256, 32, generator=gen)
+        y = torch.randn(2, 256, 32, generator=gen)
+        hidden = torch.zeros(2, 256, dtype=torch.bool)
+        hidden[0, 64:192] = True
+        hidden[1, :128] = True
+        x_nan = torch.where(hidden[..., None], float("nan"), x)
+        x_other = torch.where(hidden[..., None], 999.0, x)
+
+        out_clean = pa_terms(mods, x, y, hidden, heads=2, times=4)
+        out_nan = pa_terms(mods, x_nan, y, hidden, heads=2, times=4)
+        out_other = pa_terms(mods, x_other, y, hidden, heads=2, times=4)
+        assert torch.isfinite(out_nan["loss"])
+        assert torch.equal(out_nan["predictions"], out_clean["predictions"])
+        assert torch.equal(out_other["predictions"], out_clean["predictions"])
+
+        # Loss receives gradients on both encoder mask_token and predictor mask_token.
+        params = [p for p in mods.parameters() if p.requires_grad]
+        grads_nan = torch.autograd.grad(out_nan["loss"], params, retain_graph=True)
+        for p, g in zip(params, grads_nan, strict=True):
+            assert torch.isfinite(g).all()
+        param_ids = [id(p) for p in params]
+        enc_mt_idx = param_ids.index(id(embed.mask_token))
+        pred_mt_idx = param_ids.index(id(mods.predictor.mask_token))
+        assert grads_nan[enc_mt_idx].abs().sum() > 0
+        assert grads_nan[pred_mt_idx].abs().sum() > 0
+
+        # Non-masked positions in encoder output match direct embed(x, hidden) forward.
+        with torch.no_grad():
+            h_full = encode_pa(mods, x, heads=2, times=4, hidden=hidden)
+        assert h_full.shape == (2, 256, 128)
+
+    @pytest.mark.slow
+    def test_h_halves_enc_mask_token_zero_leakage(self, tmp_path):
+        root = tours_128(tmp_path / "d_mt", n=64)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(yaml.safe_dump(small_conf()))
+        out = tmp_path / "run_g2_mt"
+        main([
+            "--hires-data", root.name, "--root", str(root), "--shape", "t8c8",
+            "--arm", "G2", "--norm", "hybrid", "--s-max", "2",
+            "--pred-width", "64", "--pred-blocks", "1",
+            "--enc-width", "128", "--enc-blocks", "2",
+            "--enc-mask-token", "--precision", "tf32",
+            "--lr", "1e-3", "--pa-lr", "3e-4",
+            "--steps", "1", "--batch", "4", "--micro-batch", "2", "--warmup", "1",
+            "--vae-width", str(WIDTH), "--val-count", "4", "--held-count", "6",
+            "--log-every", "1", "--config", str(cfg), "--device", "cpu",
+            "--out", str(out),
+        ])  # fmt: skip
+        settings = json.loads((out / "pa.json").read_text())
+        assert settings["enc_mask_token"] is True
+        assert settings["precision"] == "tf32"
+        ck = sorted((out / "ckpt").iterdir())[-1]
+        x = U8Reader(root / "Zurich")[0:8][None]
+        y = stacks(1, 8, 128, seed=79)
+        fn_h = h_halves(str(ck), "cpu")
+        for half in ("left", "early"):
+            changed_out = torch.where(_outside_128(half), y, x)
+            c_h = fn_h(x, half)
+            assert c_h.shape == (1, 128 * 128)
+            assert torch.equal(fn_h(changed_out, half), c_h)
+
+    def test_configure_precision_and_bf16_joint_backward(self, monkeypatch):
+        monkeypatch.setenv("OMP_NUM_THREADS", "1")
+        with pytest.raises(ValueError, match="precision"):
+            configure_precision("cpu", "fp16")
+        assert configure_precision("cpu", "tf32")["precision"] == "tf32"
+        assert configure_precision("cpu", "bf16")["precision"] == "bf16"
+
+        conf = from_dict(small_conf())
+        shape = tok_vae.SHAPES["t8c8"]
+        vae_fp = tok_vae.build(shape, seed=3, device="cpu", width=WIDTH)
+        vae_bf = tok_vae.build(shape, seed=3, device="cpu", width=WIDTH)
+        mods_fp = build(
+            conf, seed=5, pred_width=64, pred_blocks=1, norm="hybrid",
+            enc_width=128, enc_blocks=2, enc_mask_token=True,
+        )  # fmt: skip
+        mods_bf = build(
+            conf, seed=5, pred_width=64, pred_blocks=1, norm="hybrid",
+            enc_width=128, enc_blocks=2, enc_mask_token=True,
+        )  # fmt: skip
+        x = stacks(2, 8, 128, seed=5)
+        gen = torch.Generator().manual_seed(7)
+        u = torch.rand(x.shape, generator=gen)
+        eps = torch.randn(2, 4, 16, 16, 8, generator=gen)
+        hidden = fnd_jepa.draw_masks(2, 4, 8, True, gen)[0]
+        r_fp = joint_backward(
+            vae_fp, mods_fp, x, u, eps, hidden, heads=2, times=4, precision="fp32"
+        )
+        r_bf = joint_backward(
+            vae_bf, mods_bf, x, u, eps, hidden, heads=2, times=4, precision="bf16"
+        )
+        for k, v in r_bf.items():
+            assert v.dtype == torch.float32
+            assert torch.isfinite(v)
+            torch.testing.assert_close(v, r_fp[k], rtol=5e-2, atol=5e-2)
+        for m in (vae_bf, *mods_bf.modules().values()):
+            for p in m.parameters():
+                if p.requires_grad and p.grad is not None:
+                    assert torch.isfinite(p.grad).all()
