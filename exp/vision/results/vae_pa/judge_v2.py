@@ -26,6 +26,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from exp.vision.jepa_iid import ckpt_steps
+
 STEPS = (0, 1000, 2000, 4000, 6000)
 TOL = 0.01
 SCREEN_METRICS = ("fut_copy", "fut_clim", "past_copy", "past_clim")
@@ -364,7 +366,7 @@ def judge(
     for sp in specs:
         name = sp["name"]
         final_step = int(sp.get("steps", 6000))
-        steps = tuple(sorted({*STEPS, final_step}))
+        steps = tuple(sorted({*STEPS, *ckpt_steps(final_step)}))
 
         pa_steps = {
             k: _screen_score(eval_dir, f"pa-{name}-{k}", eval_set, pca_ref)

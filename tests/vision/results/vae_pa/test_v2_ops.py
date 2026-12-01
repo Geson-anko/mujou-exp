@@ -1244,3 +1244,81 @@ class TestV2S5Specs:
         assert encoded
         assert all("v2s5-bp-g1b-b32mb16" not in c for c in encoded)
         assert any("v2s5-bp-b87-b64" in c for c in encoded)
+
+
+class TestV2S6Specs:
+    def test_v2s6_specs_and_judge_intermediate_long_ckpt(self, tmp_path):
+        specs = worker.v2s6_specs()
+        assert [s.name for s in specs] == [
+            "v2s6-bp-h631-30k",
+            "v2s6-bp-l304-50k",
+            "v2s6-bp-b87-60k",
+            "v2s6-bp-s512-60k",
+            "v2s6-pc-s512-30k",
+        ]
+        for s in specs:
+            assert s.shape == "t8c8" and s.arm == "G2"
+            assert 30000 <= s.steps <= 60000
+            assert "--compile" in s.extra_args
+            assert "--enc-mask-token" in s.extra_args
+            assert worker._opt_arg(s.extra_args, "--precision") == "bf16"
+        assert len({worker._step0_key(s, "pa") for s in specs}) == 5
+
+        # judge_v2 extracts intermediate LONG_CKPT steps for 60k-step runs.
+        root = tmp_path / "j6"
+        eval_dir = root / "eval"
+        sp = specs[3]  # 60k
+        _write_json(
+            root / "spec.json",
+            [
+                {
+                    "name": sp.name,
+                    "shape": sp.shape,
+                    "arm": sp.arm,
+                    "lr": sp.lr,
+                    "steps": sp.steps,
+                    "batch": sp.batch,
+                    "seed": sp.seed,
+                    "extra_args": list(sp.extra_args),
+                    "program": sp.program,
+                    "eval_fn": sp.eval_fn,
+                }
+            ],
+        )
+        ref_dir = tmp_path / "ref"
+        _write_json(ref_dir / "content" / "pca.json", _content_rows(1.0))
+
+        def _write_lin_cnt(code: str, fut_clim: float) -> None:
+            _write_json(
+                eval_dir / "lin" / f"{code}.json",
+                _lin_rows(fut_clim - 0.1, fut_clim, fut_clim - 0.1, fut_clim),
+            )
+            _write_json(eval_dir / "content" / f"{code}.json", _content_rows(1.5))
+
+        for k, sc in (
+            (0, -0.32),
+            (2000, -0.45),
+            (6000, -0.51),
+            (10000, -0.54),
+            (20000, -0.57),
+            (40000, -0.59),
+            (60000, -0.61),
+        ):
+            _write_lin_cnt(f"pa-{sp.name}-{k}", sc)
+            _write_lin_cnt(f"vae-{sp.name}-{k}", -0.31)
+        _write_lin_cnt(f"inith-at-vae-{sp.name}", -0.30)
+
+        val_lines = "\n".join(
+            json.dumps({"step": k, "used": 8, "rank": 15.0})
+            for k in (0, 2000, 6000, 10000, 20000, 40000, 60000)
+        )
+        rdir = root / "runs" / sp.name
+        rdir.mkdir(parents=True)
+        (rdir / "val.jsonl").write_text(val_lines + "\n")
+
+        res = judge_v2.judge(root, ref_dir, eval_set="zurich", gru_layers=2)
+        pa_scores = res["runs"][0]["pa"]
+        for expected_step in (0, 2000, 6000, 10000, 20000, 40000, 60000):
+            assert pa_scores[expected_step] is not None
+        assert math.isclose(pa_scores[10000]["fut_clim"], -0.54, rel_tol=1e-6)
+        assert math.isclose(pa_scores[60000]["fut_clim"], -0.61, rel_tol=1e-6)

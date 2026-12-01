@@ -1200,6 +1200,92 @@ def v2s5_specs() -> list[TrainSpec]:
     ]
 
 
+def v2s6_specs() -> list[TrainSpec]:
+    """Wave 6 (G2 `t8c8`, `HybridNorm`, `pred_blocks=1`, `--enc-mask-token`,
+    `--precision bf16`, `--compile`): long-run horizon scaling (30k-60k steps)
+    across 631M, 304M, 87M, and 26.5M (BP + PC-ALM)."""
+    base = (
+        "--norm",
+        "hybrid",
+        "--s-max",
+        "8",
+        "--pred-blocks",
+        "1",
+        "--pred-width",
+        "256",
+        "--enc-mask-token",
+        "--precision",
+        "bf16",
+        "--compile",
+        "--pa-lr",
+        "3e-4",
+        "--warmup",
+        "2000",
+    )
+    return [
+        TrainSpec(
+            "v2s6-bp-h631-30k",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=30000,
+            batch=32,
+            min_vram_gb=14,
+            extra_args=(*base, "--enc-width", "1280", "--enc-blocks", "32"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s6-bp-l304-50k",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=50000,
+            batch=32,
+            min_vram_gb=12,
+            extra_args=(*base, "--enc-width", "1024", "--enc-blocks", "24"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s6-bp-b87-60k",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=60000,
+            batch=64,
+            min_vram_gb=12,
+            extra_args=(*base, "--enc-width", "768", "--enc-blocks", "12"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s6-bp-s512-60k",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=60000,
+            batch=128,
+            min_vram_gb=12,
+            extra_args=(*base, "--enc-width", "512", "--enc-blocks", "8"),
+            program="exp.vision.pa",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+        TrainSpec(
+            "v2s6-pc-s512-30k",
+            "t8c8",
+            "G2",
+            "1e-3",
+            steps=30000,
+            batch=128,
+            min_vram_gb=12,
+            extra_args=(*base, "--enc-width", "512", "--enc-blocks", "8"),
+            program="exp.vision.pa_pc",
+            eval_fn="exp.vision.pa:h_fn",
+        ),
+    ]
+
+
 def _ckpt_name(step: int, batch: int = 128) -> str:
     return f"{step * batch * 0.1:07.1f}.pt"
 
@@ -1814,6 +1900,7 @@ def main(argv: list[str] | None = None) -> None:
             "v2s3",
             "v2s4",
             "v2s5",
+            "v2s6",
         ),
         default="p1",
     )
@@ -1856,6 +1943,7 @@ def main(argv: list[str] | None = None) -> None:
             "v2s3": v2s3_specs,
             "v2s4": v2s4_specs,
             "v2s5": v2s5_specs,
+            "v2s6": v2s6_specs,
         }
         chosen = presets[args.preset]()
         spec_data = [
