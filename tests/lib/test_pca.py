@@ -37,3 +37,13 @@ class TestFitPCA:
         assert torch.equal(a[1], b[1])
         with pytest.raises(ValueError, match="d must"):
             fit_pca(x, 0, gen=torch.Generator())
+
+    def test_inplace_matches_out_of_place_exactly(self):
+        x = _data(3)
+        m1, c1 = fit_pca(x, 4, gen=torch.Generator().manual_seed(11), niter=4)
+        x_copy = x.clone()
+        m2, c2 = fit_pca(
+            x_copy, 4, gen=torch.Generator().manual_seed(11), niter=4, inplace=True
+        )
+        assert torch.equal(m1, m2)
+        assert torch.equal(c1, c2)

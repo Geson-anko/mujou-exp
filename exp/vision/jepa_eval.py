@@ -306,7 +306,7 @@ class PCACode:
         """The PCA of ``d`` components (``pca.fit_pca``) of ``features`` of
         the stacks u8 ``(m, n, 3, H, W)``, on ``device``."""
         f = _encode(features, stacks, torch.device(device))
-        return cls(features, *pca.fit_pca(f, d, gen=gen))
+        return cls(features, *pca.fit_pca(f, d, gen=gen, inplace=True))
 
     def modules(self) -> Mapping[str, nn.Module]:
         return {}
@@ -317,7 +317,21 @@ class PCACode:
 
 def _encode(fn: Callable[[Tensor], Tensor], x: Tensor, dev: torch.device) -> Tensor:
     """``fn`` of the stacks u8 ``x`` (CPU), ``BATCH`` at a time on ``dev``."""
-    return torch.cat([fn(c.to(dev)).float() for c in x.split(BATCH)])
+    n = len(x)
+    if n == 0:
+        return torch.empty(0, device=dev)
+    out: Tensor | None = None
+    offset = 0
+    for c in x.split(BATCH):
+        y = fn(c.to(dev)).float()
+        if out is None:
+            if len(c) == n:
+                return y
+            out = torch.empty((n, *y.shape[1:]), dtype=y.dtype, device=y.device)
+        out[offset : offset + len(y)] = y
+        offset += len(y)
+    assert out is not None
+    return out
 
 
 def participation(z: Tensor) -> Tensor:

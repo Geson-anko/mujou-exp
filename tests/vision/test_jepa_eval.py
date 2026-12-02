@@ -22,7 +22,7 @@ from torch import Tensor, nn
 from exp.lib import ckpt, pca
 from exp.lib.png import read_png
 from exp.lib.randproj import gaussian_projection
-from exp.vision import jepa_iid
+from exp.vision import jepa_eval, jepa_iid
 from exp.vision.compose import from_dict, to_dict
 from exp.vision.eval import PCA_SEED
 from exp.vision.jepa import (
@@ -40,6 +40,7 @@ from exp.vision.jepa_eval import (
     W_SEED,
     CodeStats,
     ColorCode,
+    PCACode,
     RandProjCode,
     TokenCode,
     arm_codes,
@@ -48,6 +49,7 @@ from exp.vision.jepa_eval import (
     evaluate_run,
     evaluate_yardsticks,
     participation,
+    pixels,
     token_r2,
 )
 from exp.vision.models import Block, PatchEmbed, ViTPart, build_vae, early_fusion
@@ -690,3 +692,21 @@ class TestV18c:
         assert first["step"] == 0
         for k in ("sigreg_heldin", "sigreg_zurich", "token_r2", "participation"):
             assert rows["init_c"][k] == pytest.approx(first[k], rel=1e-6), k
+
+
+def test_pca_code_fit_multi_chunk_matches_full_batch(monkeypatch):
+    g = torch.Generator().manual_seed(9)
+    stacks = torch.randint(0, 256, (10, 2, 3, 8, 8), dtype=torch.uint8, generator=g)
+    full = PCACode.fit(
+        pixels, stacks, 4, gen=torch.Generator().manual_seed(3), device="cpu"
+    )
+    monkeypatch.setattr(jepa_eval, "BATCH", 3)
+    chunked = PCACode.fit(
+        pixels, stacks, 4, gen=torch.Generator().manual_seed(3), device="cpu"
+    )
+    assert torch.equal(chunked._mean, full._mean)
+    assert torch.equal(chunked._comps, full._comps)
+    assert torch.equal(chunked.mu(stacks), full.mu(stacks))
+    # Empty batch edge case in _encode
+    empty = jepa_eval._encode(pixels, stacks[:0], torch.device("cpu"))
+    assert len(empty) == 0
