@@ -1250,7 +1250,7 @@ class TestV2S6Specs:
     def test_v2s6_specs_and_judge_intermediate_long_ckpt(self, tmp_path):
         specs = worker.v2s6_specs()
         assert [s.name for s in specs] == [
-            "v2s6-bp-h631-30k",
+            "v2s6-bp-g1b-20k",
             "v2s6-bp-l304-50k",
             "v2s6-bp-b87-60k",
             "v2s6-bp-s512-60k",
@@ -1258,10 +1258,13 @@ class TestV2S6Specs:
         ]
         for s in specs:
             assert s.shape == "t8c8" and s.arm == "G2"
-            assert 30000 <= s.steps <= 60000
+            assert 20000 <= s.steps <= 60000
             assert "--compile" in s.extra_args
             assert "--enc-mask-token" in s.extra_args
             assert worker._opt_arg(s.extra_args, "--precision") == "bf16"
+        assert specs[0].batch == 32
+        assert specs[0].min_vram_gb == 20
+        assert worker._opt_arg(specs[0].extra_args, "--micro-batch") == "16"
         assert len({worker._step0_key(s, "pa") for s in specs}) == 5
 
         # judge_v2 extracts intermediate LONG_CKPT steps for 60k-step runs.

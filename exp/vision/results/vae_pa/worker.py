@@ -1202,8 +1202,8 @@ def v2s5_specs() -> list[TrainSpec]:
 
 def v2s6_specs() -> list[TrainSpec]:
     """Wave 6 (G2 `t8c8`, `HybridNorm`, `pred_blocks=1`, `--enc-mask-token`,
-    `--precision bf16`, `--compile`): long-run horizon scaling (30k-60k steps)
-    across 631M, 304M, 87M, and 26.5M (BP + PC-ALM)."""
+    `--precision bf16`, `--compile`): long-run horizon scaling (20k-60k steps)
+    across 1.02B, 304M, 87M, and 26.5M (BP + PC-ALM)."""
     base = (
         "--norm",
         "hybrid",
@@ -1224,14 +1224,22 @@ def v2s6_specs() -> list[TrainSpec]:
     )
     return [
         TrainSpec(
-            "v2s6-bp-h631-30k",
+            "v2s6-bp-g1b-20k",
             "t8c8",
             "G2",
             "1e-3",
-            steps=30000,
+            steps=20000,
             batch=32,
-            min_vram_gb=14,
-            extra_args=(*base, "--enc-width", "1280", "--enc-blocks", "32"),
+            min_vram_gb=20,
+            extra_args=(
+                *base,
+                "--enc-width",
+                "1536",
+                "--enc-blocks",
+                "36",
+                "--micro-batch",
+                "16",
+            ),
             program="exp.vision.pa",
             eval_fn="exp.vision.pa:h_fn",
         ),
