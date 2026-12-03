@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VAE → PA 予測・再構成・±10.4 秒ホライズン可視化 (Panels A–D)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700;900&display=swap">
+<style>
+:root {
+  --bg: #f3f5f8; --panel: #ffffff; --ink: #13171e; --ink-2: #4b5462; --ink-3: #6f7886;
+  --rule: #d7dce4; --grid: #e6e9ee; --accent: #2a78d6;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #6250d6; --s5: #c98114;
+  --good: #0a7d0a; --bad: #c03434;
+  --font-display: "Zen Kaku Gothic New", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  --font-body: "Zen Kaku Gothic New", "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111418; --panel: #181c22; --ink: #e8ebef; --ink-2: #b3bac5; --ink-3: #8b94a1;
+    --rule: #2b313a; --grid: #232830; --accent: #3987e5;
+    --s1: #4b96f0; --s2: #eb7342; --s3: #28b985; --s4: #9587f5; --s5: #e6a83a;
+    --good: #4cc24c; --bad: #ec6b6b; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111418; --panel: #181c22; --ink: #e8ebef; --ink-2: #b3bac5; --ink-3: #8b94a1;
+  --rule: #2b313a; --grid: #232830; --accent: #3987e5;
+  --s1: #4b96f0; --s2: #eb7342; --s3: #28b985; --s4: #9587f5; --s5: #e6a83a;
+  --good: #4cc24c; --bad: #ec6b6b; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink); font-family: var(--font-body);
+  font-size: 15.5px; line-height: 1.82; margin: 0; padding: 0 18px 72px;
+  -webkit-font-smoothing: antialiased;
+}
+main { max-width: 66rem; margin: 0 auto; display: flex; flex-direction: column; gap: 52px; }
+h1, h2, h3 { font-family: var(--font-display); line-height: 1.36; margin: 0; }
+h1 { font-weight: 900; font-size: clamp(1.65rem, 4vw, 2.4rem); }
+h2 { font-weight: 900; font-size: 1.4rem; }
+h3 { font-weight: 700; font-size: 1.04rem; }
+p { margin: 0; }
+code, .mono, .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+code { background: var(--grid); padding: 0.05em 0.35em; border-radius: 3px; font-size: 0.86em; }
+section { display: flex; flex-direction: column; gap: 16px; }
+.eyebrow { font-family: var(--font-mono); font-size: 0.77rem; letter-spacing: 0.08em; color: var(--ink-3); text-transform: uppercase; }
+.sec-head { display: flex; flex-direction: column; gap: 5px; border-top: 2px solid var(--ink); padding-top: 14px; }
+.prose { display: flex; flex-direction: column; gap: 10px; max-width: 50rem; color: var(--ink-2); }
+.small { font-size: 0.86rem; }
+.muted { color: var(--ink-2); }
+
+header.hero { padding-top: 38px; display: flex; flex-direction: column; gap: 14px; }
+.nav-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.nav-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill {
+  font: inherit; font-size: 0.82rem; background: var(--panel); color: var(--ink-2);
+  border: 1px solid var(--rule); border-radius: 999px; padding: 3px 13px; cursor: pointer; text-decoration: none;
+}
+.pill.link { color: var(--accent); font-weight: 700; }
+.pill.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 700; }
+nav.toc { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.9rem; }
+nav.toc a { color: var(--accent); text-decoration: none; }
+nav.toc a:hover { text-decoration: underline; }
+
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; }
+.card .k { font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink-3); }
+.card .v { font-family: var(--font-mono); font-size: 1.25rem; font-weight: 700; margin-top: 2px; }
+
+.grid-a { display: grid; grid-template-columns: repeat(auto-fill, minmax(14.8rem, 1fr)); gap: 10px; }
+.tile-card {
+  background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 9px 10px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.tile-card img, .strip-box img { width: 100%; height: auto; display: block; border-radius: 3px; image-rendering: auto; }
+.tile-meta { display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--ink-2); }
+
+.grid-bd { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: 12px; }
+.strip-box {
+  background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.strip-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 0.82rem; gap: 8px; }
+.col-legend { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-3); padding: 0 4px; }
+
+.horizon-wrap { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; overflow-x: auto; }
+.horizon-grid { min-width: 780px; display: flex; flex-direction: column; gap: 6px; }
+.horizon-row { display: grid; grid-template-columns: 6.6rem 1fr; gap: 10px; align-items: center; }
+.horizon-row img { width: 100%; height: auto; display: block; border-radius: 3px; }
+.horizon-ticks { display: grid; grid-template-columns: repeat(13, 1fr); gap: 2px; text-align: center; font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-3); }
+.horizon-ticks span.extrap { color: var(--s5); font-weight: 700; }
+
+.chart-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(26rem, 1fr)); gap: 14px; }
+.chart-box { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px; }
+svg.plot { width: 100%; height: auto; display: block; }
+svg text { font-family: var(--font-mono); font-size: 10px; fill: var(--ink-3); }
+</style>
+<body>
+<main>
+<header class="hero">
+  <div class="nav-bar">
+    <div class="nav-links">
+      <a class="pill link" href="report-vae-pa.html">← 実験レポート</a>
+      <a class="pill link" href="spec-vae-pa.html">技術仕様・数式リファレンス</a>
+    </div>
+    <button class="pill" id="themeBtn" type="button">テーマ切替</button>
+  </div>
+  <h1>VAE → PA 予測・再構成・±10.4 秒ホライズン可視化</h1>
+  <p class="lead">未見の評価動画（Zurich）に対する 4 種の視覚検証として、冒頭フレーム 24 場面の再構成比較（Panel A）、<code>PAPredictor</code> の直接予測を <code>tok_vae.unmerge</code> → <code>vae.decode</code> で復元した画素予測（Panel B）、±10.4 秒にわたる <code>PAPredictor</code> / 線形 / <code>minGRU</code> のホライズン比較（Panel C）、および第 3 の柱「左右・上下半画面のゼロリーク補完」（Panel D）を収録しています。</p>
+  <nav class="toc">
+    <a href="#panel-a">Panel A: 24 場面再構成</a>
+    <a href="#panel-b">Panel B: PAPredictor デコード</a>
+    <a href="#panel-c">Panel C: ±10.4s ホライズン</a>
+    <a href="#panel-d">Panel D: 半画面空間補完</a>
+  </nav>
+</header>
+
+<section id="panel-a">
+  <div class="sec-head">
+    <span class="eyebrow">PANEL A / MULTI-SCENE RECONSTRUCTION</span>
+    <h2>24 場面の冒頭フレーム再構成（<code>t8c8</code> vs <code>t16c32</code>）</h2>
+  </div>
+  <div class="prose">
+    <p>Zurich 全編からカットを跨がない 24 箇所のスタック（各 0.8 秒）を等間隔に抽出し、第 0 フレームの原画像（GT）と各モデルによる VAE 再構成画像を並べて比較しました。<code>t8c8</code> は高周波の境界を保つ一方、8 次元ボトルネックにより彩度がわずかに低下する場合があります。</p>
+  </div>
+  <div class="cards" id="cardsA"></div>
+  <div class="controls" id="ctrlA"></div>
+  <div class="grid-a" id="gridA"></div>
+</section>
+
+<section id="panel-b">
+  <div class="sec-head">
+    <span class="eyebrow">PANEL B / PAPREDICTOR VAE DECODE</span>
+    <h2><code>PAPredictor</code> 予測トークンの画素デコード（未来・過去・空間補完）</h2>
+  </div>
+  <div class="prose">
+    <p><code>PAPredictor</code> が出力したトークン予測（形状 <code>(B, 256, 32)</code>）に <code>tok_vae.unmerge</code> と <code>vae.decode</code> を適用し、画素空間へ直接復元しました。各タイルでは左から「マスク入力」「<code>PAPredictor</code> 予測復元」「Ground Truth」「絶対誤差 ×4」の順に表示しています。</p>
+  </div>
+  <div class="controls" id="ctrlB"></div>
+  <div class="cards" id="summaryB"></div>
+  <div class="grid-bd" id="gridB"></div>
+</section>
+
+<section id="panel-c">
+  <div class="sec-head">
+    <span class="eyebrow">PANEL C / +-10.4S HORIZON</span>
+    <h2>±10.4 秒ホライズン予測（Ground Truth vs <code>PAPredictor</code> vs 線形 vs <code>minGRU</code>）</h2>
+  </div>
+  <div class="prose">
+    <p>アンカー時刻 <i>t</i> = 0.0 s を基準に、過去 -10.4 s（Δ = -13）から未来 +10.4 s（Δ = +13）までの予測を並べています。2 層 <code>minGRU</code> とリッジ線形モデルは参照 64 次元白色化空間で学習し、直交逆射影によって VAE トークンへ戻して画素化しています。<code>PAPredictor</code> は学習範囲（±6.4 s、白字）と外挿範囲（±8.0 s, ±10.4 s、橙字）の両方を直接出力しました。</p>
+  </div>
+  <div class="controls" id="ctrlC"></div>
+  <div class="horizon-wrap" id="horizonWrap"></div>
+  <div class="chart-row" id="chartsC"></div>
+</section>
+
+<section id="panel-d">
+  <div class="sec-head">
+    <span class="eyebrow">PANEL D / ZERO-LEAK SPATIAL COMPLETION</span>
+    <h2>第 3 の柱：半画面ゼロリーク空間補完（left → right / top → bottom）</h2>
+  </div>
+  <div class="prose">
+    <p>エンコーダへ入力する反対側半面のトークンを明示的にマスクしてゼロ化し、情報を遮断したうえで、未知領域を <code>PAPredictor</code>（スケール <i>ℓ</i> = 0.0）で予測して可視領域と合成し、画素へデコードしています。</p>
+  </div>
+  <div class="controls" id="ctrlD"></div>
+  <div class="cards" id="summaryD"></div>
+  <div class="grid-bd" id="gridD"></div>
+</section>
+</main>
+
+<script>
+const D = /*__DATA__*/;
+
+const rootEl = document.documentElement;
+const themeBtn = document.getElementById("themeBtn");
+themeBtn.onclick = () => {
+  const cur = rootEl.getAttribute("data-theme");
+  const next = cur === "dark" ? "light" : cur === "light" ? "" : "dark";
+  if (next) rootEl.setAttribute("data-theme", next); else rootEl.removeAttribute("data-theme");
+};
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = String(text);
+  return n;
+}
+
+// --- Panel A ---
+(function renderA() {
+  const a = D.panel_a;
+  const cards = document.getElementById("cardsA");
+  a.labels.forEach((lbl) => {
+    const m = a.metrics[lbl];
+    const c = el("div", "card");
+    c.appendChild(el("div", "k", lbl));
+    c.appendChild(el("div", "v", `${m.mean_psnr.toFixed(2)} dB`));
+    c.appendChild(el("div", "small muted num", `MSE ${m.mean_mse.toFixed(5)} (${a.count} 場面平均)`));
+    cards.appendChild(c);
+  });
+
+  let filterMode = "all";
+  const ctrl = document.getElementById("ctrlA");
+  const grid = document.getElementById("gridA");
+  const modes = [
+    ["all", "全 24 場面"],
+    ["diff", "モデル間の PSNR 差が大きい 8 場面"],
+    ["hard", "高周波・高誤差の上位 8 場面"],
+  ];
+  function drawGrid() {
+    ctrl.innerHTML = "";
+    modes.forEach(([k, label]) => {
+      const b = el("button", "pill" + (filterMode === k ? " active" : ""), label);
+      b.onclick = () => { filterMode = k; drawGrid(); };
+      ctrl.appendChild(b);
+    });
+    grid.innerHTML = "";
+    const l0 = a.labels[0];
+    const l1 = a.labels[1] || a.labels[0];
+    let list = a.scenes.map((s, idx) => ({
+      ...s,
+      p0: a.metrics[l0].per_scene_psnr[idx],
+      p1: a.metrics[l1].per_scene_psnr[idx],
+    }));
+    if (filterMode === "diff") {
+      list = [...list].sort((x, y) => Math.abs(x.p0 - x.p1) < Math.abs(y.p0 - y.p1) ? 1 : -1).slice(0, 8);
+    } else if (filterMode === "hard") {
+      list = [...list].sort((x, y) => x.p0 - y.p0).slice(0, 8);
+    }
+    list.forEach((sc) => {
+      const box = el("div", "tile-card");
+      const top = el("div", "tile-meta num");
+      top.appendChild(el("span", "", `#${sc.index + 1} (${sc.t_sec}s)`));
+      top.appendChild(el("span", "", a.labels.length > 1 ? `${sc.p0} vs ${sc.p1} dB` : `${sc.p0} dB`));
+      box.appendChild(top);
+      const img = el("img");
+      img.src = sc.strip;
+      img.alt = `Scene ${sc.index + 1}`;
+      box.appendChild(img);
+      const leg = el("div", "col-legend");
+      ["GT", ...a.labels].forEach((t) => leg.appendChild(el("span", "", t)));
+      box.appendChild(leg);
+      grid.appendChild(box);
+    });
+  }
+  drawGrid();
+})();
+
+// --- Panel B ---
+(function renderB() {
+  const hasExtra = Boolean(D.panel_b_extra || (D.v2s4_extra && D.v2s4_extra.panel_b));
+  const extraB = D.panel_b_extra || (D.v2s4_extra && D.v2s4_extra.panel_b) || null;
+  let useExtra = false;
+  let sceneIdx = 0;
+  let kindFilter = "all";
+  const ctrl = document.getElementById("ctrlB");
+  const summaryEl = document.getElementById("summaryB");
+  const gridEl = document.getElementById("gridB");
+
+  function draw() {
+    const pb = useExtra && extraB ? extraB : D.panel_b;
+    ctrl.innerHTML = "";
+    pb.scenes.forEach((sc, idx) => {
+      const b = el("button", "pill" + (sceneIdx === idx ? " active" : ""), `場面 #${idx + 1} (${sc.t_sec}s)`);
+      b.onclick = () => { sceneIdx = idx; draw(); };
+      ctrl.appendChild(b);
+    });
+    [
+      ["all", "すべて (9 条件)"],
+      ["fut", "未来 (+0.8..+6.4s)"],
+      ["past", "過去 (-0.8..-6.4s)"],
+      ["spatial", "空間チューブ"],
+    ].forEach(([fk, label]) => {
+      const b = el("button", "pill" + (kindFilter === fk ? " active" : ""), label);
+      b.onclick = () => { kindFilter = fk; draw(); };
+      ctrl.appendChild(b);
+    });
+    if (hasExtra) {
+      const b = el("button", "pill" + (useExtra ? " active" : ""), useExtra ? `表示中: ${extraB.model}` : `比較切替: ${extraB.model}`);
+      b.onclick = () => { useExtra = !useExtra; draw(); };
+      ctrl.appendChild(b);
+    }
+
+    summaryEl.innerHTML = "";
+    const sc = pb.scenes[sceneIdx];
+    const sFut = pb.summary.fut_1;
+    const sFut8 = pb.summary.fut_8;
+    const sPast = pb.summary.past_1;
+    const sSp = pb.summary.spatial_tube;
+    [
+      ["+0.8s (未来最小)", `${sFut.mean_psnr.toFixed(2)} dB`, `tok MSE ${sFut.mean_token_mse}`],
+      ["+6.4s (未来最長)", `${sFut8.mean_psnr.toFixed(2)} dB`, `tok MSE ${sFut8.mean_token_mse}`],
+      ["-0.8s (過去最小)", `${sPast.mean_psnr.toFixed(2)} dB`, `tok MSE ${sPast.mean_token_mse}`],
+      ["50% 空間チューブ", `${sSp.mean_psnr.toFixed(2)} dB`, `tok MSE ${sSp.mean_token_mse}`],
+    ].forEach(([k, v, sub]) => {
+      const c = el("div", "card");
+      c.appendChild(el("div", "k", `${pb.model} / ${k}`));
+      c.appendChild(el("div", "v", v));
+      c.appendChild(el("div", "small muted num", sub));
+      summaryEl.appendChild(c);
+    });
+
+    gridEl.innerHTML = "";
+    sc.items.filter((it) => {
+      if (kindFilter === "fut") return it.delta > 0;
+      if (kindFilter === "past") return it.delta < 0;
+      if (kindFilter === "spatial") return it.delta === 0;
+      return true;
+    }).forEach((it) => {
+      const box = el("div", "strip-box");
+      const h = el("div", "strip-head");
+      h.appendChild(el("strong", "", it.title));
+      h.appendChild(el("span", "num muted", `PSNR ${it.psnr.toFixed(2)} dB / MSE ${it.token_mse}`));
+      box.appendChild(h);
+      const img = el("img");
+      img.src = it.strip;
+      box.appendChild(img);
+      const leg = el("div", "col-legend");
+      ["Input (mask)", "PAPred + VAE", "Ground Truth", "|Diff| x4"].forEach((t) => leg.appendChild(el("span", "", t)));
+      box.appendChild(leg);
+      gridEl.appendChild(box);
+    });
+  }
+  draw();
+})();
+
+// --- SVG Line Chart Helper ---
+function makeSvgPlot(title, xs, series, { yMin = 0, yMax = 1.25, refLines = [0.5, 1.0], xLabel = "Delta t (s)" } = {}) {
+  const W = 460, H = 225, pl = 42, pr = 14, pt = 28, pb = 34;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.classList.add("plot");
+  const tx = (x) => pl + (x - Math.min(...xs)) / Math.max(Math.max(...xs) - Math.min(...xs), 1e-6) * (W - pl - pr);
+  const ty = (y) => (H - pb) - (Math.max(yMin, Math.min(yMax, y)) - yMin) / Math.max(yMax - yMin, 1e-6) * (H - pt - pb);
+
+  const ttl = document.createElementNS(ns, "text");
+  ttl.setAttribute("x", pl); ttl.setAttribute("y", 16); ttl.style.fontWeight = "700"; ttl.style.fill = "var(--ink)";
+  ttl.textContent = title;
+  svg.appendChild(ttl);
+
+  refLines.forEach((rv) => {
+    if (rv < yMin || rv > yMax) return;
+    const ln = document.createElementNS(ns, "line");
+    ln.setAttribute("x1", pl); ln.setAttribute("x2", W - pr);
+    ln.setAttribute("y1", ty(rv)); ln.setAttribute("y2", ty(rv));
+    ln.setAttribute("stroke", "var(--rule)"); ln.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(ln);
+    const lb = document.createElementNS(ns, "text");
+    lb.setAttribute("x", 4); lb.setAttribute("y", ty(rv) + 3); lb.textContent = rv.toFixed(1);
+    svg.appendChild(lb);
+  });
+
+  if (Math.min(...xs) < 0 && Math.max(...xs) > 0) {
+    const zl = document.createElementNS(ns, "line");
+    zl.setAttribute("x1", tx(0)); zl.setAttribute("x2", tx(0));
+    zl.setAttribute("y1", pt); zl.setAttribute("y2", H - pb);
+    zl.setAttribute("stroke", "var(--ink-3)"); zl.setAttribute("stroke-dasharray", "2 2");
+    svg.appendChild(zl);
+  }
+
+  let lx = pl;
+  series.forEach(({ label, ys, color, dash }) => {
+    const pathD = xs.map((x, i) => `${i === 0 ? "M" : "L"}${tx(x).toFixed(1)},${ty(ys[i]).toFixed(1)}`).join(" ");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", pathD); p.setAttribute("fill", "none"); p.setAttribute("stroke", color); p.setAttribute("stroke-width", "2");
+    if (dash) p.setAttribute("stroke-dasharray", dash);
+    svg.appendChild(p);
+    const leg = document.createElementNS(ns, "text");
+    leg.setAttribute("x", lx); leg.setAttribute("y", H - 8); leg.style.fill = color; leg.textContent = label;
+    svg.appendChild(leg);
+    lx += label.length * 6.5 + 18;
+  });
+
+  [-10.4, -6.4, 0, 6.4, 10.4].forEach((xt) => {
+    if (xt < Math.min(...xs) - 0.1 || xt > Math.max(...xs) + 0.1) return;
+    const t = document.createElementNS(ns, "text");
+    t.setAttribute("x", tx(xt) - 12); t.setAttribute("y", H - pb + 12); t.textContent = `${xt > 0 ? "+" : ""}${xt}s`;
+    svg.appendChild(t);
+  });
+  return svg;
+}
+
+// --- Panel C ---
+(function renderC() {
+  const pc = D.panel_c;
+  let ancIdx = 0;
+  let pcDim = 0;
+  const ctrl = document.getElementById("ctrlC");
+  const wrap = document.getElementById("horizonWrap");
+  const charts = document.getElementById("chartsC");
+
+  function draw() {
+    ctrl.innerHTML = "";
+    pc.scenes.forEach((sc, idx) => {
+      const b = el("button", "pill" + (ancIdx === idx ? " active" : ""), `アンカー #${idx + 1} (t=${sc.t_sec}s)`);
+      b.onclick = () => { ancIdx = idx; draw(); };
+      ctrl.appendChild(b);
+    });
+    [0, 1, 2, 3].forEach((k) => {
+      const b = el("button", "pill" + (pcDim === k ? " active" : ""), `軌道 PC${k + 1}`);
+      b.onclick = () => { pcDim = k; draw(); };
+      ctrl.appendChild(b);
+    });
+
+    const sc = pc.scenes[ancIdx];
+    wrap.innerHTML = "";
+    const grid = el("div", "horizon-grid");
+    const hdr = el("div", "horizon-row");
+    hdr.appendChild(el("div", "small muted num", `Delta t`));
+    const ticks = el("div", "horizon-ticks");
+    pc.deltas.forEach((d, idx) => {
+      const sp = el("span", Math.abs(d) > 8 ? "extrap" : "", `${pc.dt_secs[idx] > 0 ? "+" : ""}${pc.dt_secs[idx]}s`);
+      ticks.appendChild(sp);
+    });
+    hdr.appendChild(ticks);
+    grid.appendChild(hdr);
+
+    [
+      ["Ground Truth", sc.gt_strip],
+      ["PAPredictor", sc.pa_strip],
+      ["Ridge Linear", sc.lin_strip],
+      ["2-Layer minGRU", sc.gru_strip],
+    ].forEach(([lbl, src]) => {
+      const r = el("div", "horizon-row");
+      r.appendChild(el("div", "small num", lbl));
+      const img = el("img");
+      img.src = src;
+      r.appendChild(img);
+      grid.appendChild(r);
+    });
+    wrap.appendChild(grid);
+
+    charts.innerHTML = "";
+    const rows = pc.vae_curves.rows;
+    const xsR = rows.map((r) => r.dt_sec);
+    const sR = [
+      { label: "VAE minGRU", ys: rows.map((r) => r.r_copy_gru), color: "var(--s1)" },
+      { label: "VAE Linear", ys: rows.map((r) => r.r_copy_lin), color: "var(--ink-3)", dash: "4 3" },
+    ];
+    if (pc.pa_curves) {
+      sR.push({ label: "PA (h) minGRU", ys: pc.pa_curves.rows.map((r) => r.r_copy_gru), color: "var(--s3)" });
+    }
+    const b1 = el("div", "chart-box");
+    b1.appendChild(makeSvgPlot("R_copy(Δt) [-10.4s .. +10.4s] (1.0 = Copy 基準)", xsR, sR, { yMin: 0.2, yMax: 1.2, refLines: [0.5, 1.0] }));
+    charts.appendChild(b1);
+
+    const b2 = el("div", "chart-box");
+    const dtsP = pc.dt_secs;
+    const sPC = [
+      { label: `GT PC${pcDim + 1}`, ys: sc.pc_gt.map((v) => v[pcDim]), color: "var(--ink)" },
+      { label: `minGRU PC${pcDim + 1}`, ys: sc.pc_gru.map((v) => v[pcDim]), color: "var(--s1)" },
+      { label: `Linear PC${pcDim + 1}`, ys: sc.pc_lin.map((v) => v[pcDim]), color: "var(--s2)", dash: "4 3" },
+    ];
+    const allV = sPC.flatMap((s) => s.ys);
+    const lo = Math.min(-1.5, Math.floor(Math.min(...allV) * 2) / 2);
+    const hi = Math.max(1.5, Math.ceil(Math.max(...allV) * 2) / 2);
+    b2.appendChild(makeSvgPlot(`白色化座標 PC${pcDim + 1} 軌道 (Anchor #${ancIdx + 1})`, dtsP, sPC, { yMin: lo, yMax: hi, refLines: [0.0] }));
+    charts.appendChild(b2);
+  }
+  draw();
+})();
+
+// --- Panel D ---
+(function renderPanelD() {
+  const hasExtra = Boolean(D.panel_d_extra || (D.v2s4_extra && D.v2s4_extra.panel_d));
+  const extraD = D.panel_d_extra || (D.v2s4_extra && D.v2s4_extra.panel_d) || null;
+  let useExtra = false;
+  let halfFilter = "all";
+  const ctrl = document.getElementById("ctrlD");
+  const summaryEl = document.getElementById("summaryD");
+  const gridEl = document.getElementById("gridD");
+
+  function draw() {
+    const pd = useExtra && extraD ? extraD : D.panel_d;
+    ctrl.innerHTML = "";
+    [["all", "両方 (8 件)"], ["left", "left → right"], ["top", "top → bottom"]].forEach(([hk, lbl]) => {
+      const b = el("button", "pill" + (halfFilter === hk ? " active" : ""), lbl);
+      b.onclick = () => { halfFilter = hk; draw(); };
+      ctrl.appendChild(b);
+    });
+    if (hasExtra) {
+      const b = el("button", "pill" + (useExtra ? " active" : ""), useExtra ? `表示中: ${extraD.model}` : `比較切替: ${extraD.model}`);
+      b.onclick = () => { useExtra = !useExtra; draw(); };
+      ctrl.appendChild(b);
+    }
+    summaryEl.innerHTML = "";
+    [["left", "left → right 補完"], ["top", "top → bottom 補完"]].forEach(([hk, lbl]) => {
+      const s = pd.summary[hk];
+      const c = el("div", "card");
+      c.appendChild(el("div", "k", `${pd.model} / ${lbl}`));
+      c.appendChild(el("div", "v", `${s.mean_psnr.toFixed(2)} dB`));
+      c.appendChild(el("div", "small muted num", `マスク側 token MSE ${s.mean_token_mse}`));
+      summaryEl.appendChild(c);
+    });
+    gridEl.innerHTML = "";
+    pd.rows.filter((r) => halfFilter === "all" || r.half === halfFilter).forEach((r) => {
+      const box = el("div", "strip-box");
+      const h = el("div", "strip-head");
+      h.appendChild(el("strong", "", `場面 #${r.scene + 1} (${r.t_sec}s) / ${r.title}`));
+      h.appendChild(el("span", "num muted", `PSNR ${r.psnr.toFixed(2)} dB / MSE ${r.token_mse}`));
+      box.appendChild(h);
+      const img = el("img");
+      img.src = r.strip;
+      box.appendChild(img);
+      const leg = el("div", "col-legend");
+      ["Masked Input", "Zero-Leak Pred", "Ground Truth", "|Diff| x4"].forEach((t) => leg.appendChild(el("span", "", t)));
+      box.appendChild(leg);
+      gridEl.appendChild(box);
+    });
+  }
+  draw();
+})();
+</script>
+</body>
+</html>

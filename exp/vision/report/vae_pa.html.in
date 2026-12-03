@@ -1,0 +1,1779 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VAE → PA（2 段構成）と PC-ALM の実験報告（v1・t16c32・v2 統合版）</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700;900&display=swap">
+<style>
+/* Layout: reading column 48rem; wide figures 62rem. */
+:root {
+  --bg: #f3f5f8;
+  --panel: #ffffff;
+  --ink: #13171e;
+  --ink-2: #4b5462;
+  --ink-3: #6f7886;
+  --rule: #d7dce4;
+  --grid: #e6e9ee;
+  --accent: #2a78d6;
+  --s1: #2a78d6;   /* PC-ALM (mujou.pc) */
+  --s2: #eb6834;   /* BP */
+  --s3: #1baf7a;   /* VAE@6000 */
+  --s4: #6250d6;   /* init-h@vae / 512x8 highlight */
+  --s5: #c98114;   /* ablation (beta=2, t16, pullback) */
+  --neutral: #8e97a4; /* pca / mean8 (reference only) */
+  --good: #0a7d0a;
+  --bad: #c03434;
+  --warn: #9a6400;
+  --good-bg: #e3f3e3;
+  --bad-bg: #fbe5e5;
+  --warn-bg: #fbf0d9;
+  --n-in: #eef1f5;
+  --n-vae: #e2f4ec;
+  --n-enc: #e3eefb;
+  --n-pred: #fbeedd;
+  --n-out: #eeeafc;
+  --font-display: "Zen Kaku Gothic New", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  --font-body: "Zen Kaku Gothic New", "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111418; --panel: #181c22; --ink: #e8ebef; --ink-2: #b3bac5; --ink-3: #8b94a1;
+    --rule: #2b313a; --grid: #232830; --accent: #3987e5;
+    --s1: #4b96f0; --s2: #eb7342; --s3: #28b985; --s4: #9587f5; --s5: #e6a83a; --neutral: #7d8694;
+    --good: #4cc24c; --bad: #ec6b6b; --warn: #e0a23a;
+    --good-bg: #16301a; --bad-bg: #3a1c1c; --warn-bg: #3a2c12;
+    --n-in: #20252c; --n-vae: #17332a; --n-enc: #1b2a3d; --n-pred: #3a2c18; --n-out: #272242;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111418; --panel: #181c22; --ink: #e8ebef; --ink-2: #b3bac5; --ink-3: #8b94a1;
+  --rule: #2b313a; --grid: #232830; --accent: #3987e5;
+  --s1: #4b96f0; --s2: #eb7342; --s3: #28b985; --s4: #9587f5; --s5: #e6a83a; --neutral: #7d8694;
+  --good: #4cc24c; --bad: #ec6b6b; --warn: #e0a23a;
+  --good-bg: #16301a; --bad-bg: #3a1c1c; --warn-bg: #3a2c12;
+  --n-in: #20252c; --n-vae: #17332a; --n-enc: #1b2a3d; --n-pred: #3a2c18; --n-out: #272242;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: 16px; line-height: 1.88;
+  margin: 0;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 0 76px;
+  -webkit-font-smoothing: antialiased;
+}
+main { max-width: 62rem; margin: 0 auto; display: flex; flex-direction: column; gap: 60px; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; line-height: 1.38; margin: 0; }
+h1 { font-weight: 900; font-size: clamp(1.75rem, 4.3vw, 2.55rem); letter-spacing: 0.01em; }
+h2 { font-weight: 900; font-size: 1.46rem; }
+h3 { font-weight: 700; font-size: 1.08rem; }
+p { margin: 0; }
+code, .mono { font-family: var(--font-mono); font-size: 0.87em; }
+code { background: var(--grid); padding: 0.05em 0.35em; border-radius: 3px; }
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+section { display: flex; flex-direction: column; gap: 20px; }
+.eyebrow { font-family: var(--font-mono); font-size: 0.78rem; letter-spacing: 0.08em; color: var(--ink-3); text-transform: uppercase; }
+.sec-head { display: flex; flex-direction: column; gap: 6px; border-top: 2px solid var(--ink); padding-top: 14px; }
+.prose { display: flex; flex-direction: column; gap: 14px; max-width: 48rem; }
+.prose ul, .prose ol { margin: 0; padding-left: 1.35em; display: flex; flex-direction: column; gap: 8px; }
+.muted { color: var(--ink-2); }
+.small { font-size: 0.88rem; }
+
+header.hero { padding-top: 42px; display: flex; flex-direction: column; gap: 18px; }
+.hero .lead { font-size: 1.06rem; max-width: 50rem; color: var(--ink-2); }
+.meta { display: flex; flex-wrap: wrap; gap: 6px 22px; font-family: var(--font-mono); font-size: 0.8rem; color: var(--ink-3); }
+.meta span b { color: var(--ink-2); font-weight: 500; }
+.theme-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.theme-btn { font: inherit; font-size: 0.8rem; background: var(--panel); color: var(--ink-2); border: 1px solid var(--rule); border-radius: 999px; padding: 3px 12px; cursor: pointer; }
+nav.toc { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.9rem; }
+nav.toc a { color: var(--accent); text-decoration: none; }
+nav.toc a:hover, nav.toc a:focus-visible { text-decoration: underline; }
+
+.findings { display: grid; grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr)); gap: 14px; }
+.finding { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.finding .k { font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink-3); letter-spacing: 0.06em; }
+
+.cards3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(16.5rem, 1fr)); gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 16px 18px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.card .tag { font-family: var(--font-mono); font-size: 0.74rem; color: var(--accent); letter-spacing: 0.05em; }
+.formula { background: var(--panel); border: 1px solid var(--rule); border-radius: 5px; padding: 10px 14px; font-family: var(--font-mono); font-size: 0.87rem; overflow-x: auto; max-width: 48rem; }
+
+figure { margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+figcaption { font-size: 0.86rem; color: var(--ink-2); line-height: 1.72; max-width: 50rem; }
+.fig-title { font-weight: 700; font-size: 0.96rem; }
+.chart { width: 100%; overflow-x: auto; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { font-family: var(--font-mono); fill: var(--ink-2); }
+.chart text.lbl { font-family: var(--font-body); fill: var(--ink-3); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.82rem; color: var(--ink-2); margin-bottom: 6px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend svg { width: 22px; height: 10px; flex: none; overflow: visible; }
+.duo { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 18px; }
+.duo > * { min-width: 0; }
+
+.diagram { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 16px; overflow-x: auto; }
+.diagram svg { display: block; width: 100%; height: auto; min-width: 660px; }
+.diagram text { font-family: var(--font-body); fill: var(--ink); }
+.diagram text.m { font-family: var(--font-mono); fill: var(--ink-3); }
+.diagram text.sub { font-family: var(--font-body); fill: var(--ink-2); }
+
+dl.terms { display: grid; grid-template-columns: minmax(9.5rem, 13rem) 1fr; gap: 12px 18px; margin: 0; max-width: 50rem; }
+dl.terms dt { font-family: var(--font-mono); font-size: 0.85rem; font-weight: 500; padding-top: 2px; color: var(--ink); }
+dl.terms dd { margin: 0; min-width: 0; color: var(--ink-2); }
+
+ol.timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; max-width: 50rem; }
+ol.timeline li { display: grid; grid-template-columns: 8rem 1fr; gap: 14px; padding: 11px 0; border-top: 1px solid var(--rule); }
+ol.timeline li:last-child { border-bottom: 1px solid var(--rule); }
+ol.timeline .when { font-family: var(--font-mono); font-size: 0.81rem; color: var(--ink-3); padding-top: 3px; }
+ol.timeline .what { min-width: 0; }
+
+.tablewrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; }
+table { border-collapse: collapse; font-size: 0.85rem; width: 100%; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-weight: 700; color: var(--ink-2); font-size: 0.78rem; background: var(--bg); }
+th + th, td + td { border-left: 1px solid var(--rule); }
+tbody tr:last-child td { border-bottom: none; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+tr.hl td { background: rgba(42, 120, 214, 0.08); }
+tr.ref-row td { color: var(--ink-2); background: rgba(142, 151, 164, 0.06); }
+.chip { display: inline-block; font-size: 0.75rem; font-weight: 700; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.chip.ok { background: var(--good-bg); color: var(--good); }
+.chip.ng { background: var(--bad-bg); color: var(--bad); }
+.chip.mid { background: var(--warn-bg); color: var(--warn); }
+
+.seg { display: flex; flex-wrap: wrap; gap: 6px; }
+.seg button { font: inherit; font-size: 0.82rem; background: var(--panel); color: var(--ink-2); border: 1px solid var(--rule); border-radius: 999px; padding: 4px 12px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.seg button:focus-visible, .theme-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.panel-tab[hidden] { display: none; }
+
+.recon-card { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.recon-wrap { display: grid; grid-template-columns: 6.8rem 1fr; gap: 10px; align-items: stretch; }
+.recon-labels { display: grid; grid-template-rows: repeat(8, 1fr); font-size: 0.74rem; color: var(--ink-2); line-height: 1.25; }
+.recon-labels span { display: flex; align-items: center; border-top: 1px solid var(--grid); padding-left: 2px; }
+.recon-labels span:first-child { border-top: none; }
+.recon-labels span.rec { color: var(--accent); font-weight: 700; }
+.recon-wrap img { width: 100%; max-width: 680px; height: auto; display: block; border-radius: 4px; border: 1px solid var(--rule); }
+
+.dots { overflow-x: auto; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; }
+.dots .row { display: grid; grid-template-columns: minmax(11.5rem, 15rem) repeat(3, 1fr); gap: 10px; align-items: center; min-height: 30px; border-bottom: 1px solid var(--grid); min-width: 44rem; }
+.dots .row.two { grid-template-columns: minmax(12.5rem, 16rem) repeat(2, 1fr); min-width: 38rem; }
+.dots .row.head { border-bottom: 1px solid var(--rule); min-height: 0; padding-bottom: 6px; align-items: end; }
+.dots .row.group { border-bottom: none; padding-top: 12px; min-height: 0; }
+.dots .row.group span { font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-3); letter-spacing: 0.06em; }
+.dots .name { font-size: 0.82rem; line-height: 1.35; min-width: 0; }
+.dots .track { position: relative; height: 26px; margin: 0 10px; }
+.dots .track .ref { position: absolute; top: 2px; bottom: 2px; border-left: 1.5px dashed var(--ink-3); }
+.dots .track .ref2 { position: absolute; top: 2px; bottom: 2px; border-left: 1.5px dotted var(--s3); }
+.dots .dot { position: absolute; top: 50%; width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; border-radius: 50%; background: var(--c); border: 2px solid var(--c); cursor: default; }
+.dots .dot.hollow { background: var(--panel); }
+.dots .dot.sq { border-radius: 2px; }
+.dots .ci-bar { position: absolute; top: 50%; height: 4px; margin-top: -2px; border-radius: 2px; background: var(--c); opacity: 0.85; }
+.dots .ci-mid { position: absolute; top: 50%; width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%; background: var(--c); border: 2px solid var(--panel); }
+.dots .axis { position: relative; height: 34px; margin: 0 10px; font-family: var(--font-mono); font-size: 0.69rem; color: var(--ink-3); }
+.dots .axis span { position: absolute; bottom: 0; transform: translateX(-50%); white-space: nowrap; }
+.dots .axis .t { bottom: 16px; font-family: var(--font-body); font-size: 0.78rem; color: var(--ink-2); font-weight: 700; transform: none; left: 0; }
+
+.note-box { background: var(--panel); border-left: 3px solid var(--accent); border-top: 1px solid var(--rule); border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); border-radius: 0 6px 6px 0; padding: 14px 16px; max-width: 50rem; font-size: 0.92rem; display: flex; flex-direction: column; gap: 8px; }
+.note-box.warn { border-left-color: var(--warn); }
+pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px; overflow-x: auto; font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.7; margin: 0; }
+#tip { position: fixed; pointer-events: none; z-index: 20; background: var(--panel); color: var(--ink); border: 1px solid var(--rule); border-radius: 4px; padding: 6px 9px; font-family: var(--font-mono); font-size: 0.74rem; line-height: 1.55; box-shadow: 0 4px 14px rgba(0,0,0,0.14); max-width: 21rem; }
+
+@media (max-width: 560px) {
+  ol.timeline li { grid-template-columns: 1fr; gap: 2px; }
+  dl.terms { grid-template-columns: 1fr; gap: 2px 0; }
+  dl.terms dd { margin-bottom: 10px; }
+  .recon-wrap { grid-template-columns: 4.5rem 1fr; gap: 6px; }
+  .recon-labels { font-size: 0.64rem; }
+  .chart svg { min-width: 500px; }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+
+<main>
+<header class="hero">
+  <div class="theme-row">
+    <div class="eyebrow">mujou-exp · exp/vision · 2026-11-29〜12-03</div>
+    <button type="button" class="theme-btn" id="theme-toggle">表示テーマ切替</button>
+  </div>
+  <h1>動画から滑らかな潜在空間と予測表現を同時に学び、PC-ALM で誤差逆伝播と並ぶか</h1>
+  <p class="lead">本レポートは街歩きの動画から「1 段目 VAE（ピクセル空間の細かなノイズを避けて滑らかな潜在空間を作る）」と「2 段目予測アーキテクチャ（PA）」を同時に学習し、さらにネットワーク全体をまたぐ誤差逆伝播（BP）を使わない局所学習則（PC-ALM）でも同じ表現を再現できるかを検証した記録です。v1（P1〜P3・<code>t16c32</code>）から、原則に基づく正規化と汎化 2-stack 予測、<code>--enc-mask-token</code> と <code>bf16</code> 化（<code>v2s4</code>）、<code>--compile</code> による <code>1.02B</code> 規模拡大（<code>v2s5</code>）、20k〜60k step の長距離学習（<code>v2s6</code>）まで、全 73 本の実験結果をまとめました。</p>
+  <div class="meta">
+    <span><b>学習則</b> BP・PC-ALM（<code>mujou.pc</code>）</span>
+    <span><b>mujou</b> 2590bc13b5e6（本体変更なし）</span>
+    <span><b>run 数</b> 計 73 本（全波確定: v1 33 本 + t16 5 本 + v2 s1a〜s6 35 本、6k〜60k step）</span>
+    <span><b>計算</b> RTX 4090 × 4、RTX 4060 × 4、RTX 5070 Ti × 1</span>
+  </div>
+  <nav class="toc" aria-label="目次">
+    <a href="#findings">結論</a>
+    <a href="#bg">1. 背景と目的</a>
+    <a href="#method">2. 手法と構造</a>
+    <a href="#metrics">3. 指標の見方と用語集</a>
+    <a href="#recon">4. 入力と再構成</a>
+    <a href="#path">5. 全 73 本の道筋</a>
+    <a href="#v1">6. 第 I 部: v1 と t16c32</a>
+    <a href="#v2-diag">7. 第 II 部: v2 基礎と診断</a>
+    <a href="#v2-g2">8. 第 III 部: v2 G2・512×8・PC-ALM</a>
+    <a href="#curves">9. 学習曲線エクスプローラ</a>
+    <a href="#v2-s45">10. 第 IV 部: v2s4 精度・マスク / v2s5 規模拡大</a>
+    <a href="#v2-s6">11. 第 V 部: v2s6 長距離学習（20k〜60k step）</a>
+    <a href="#verdict">12. 仮説の判定と課題</a>
+    <a href="#repro">付録: 再現</a>
+    <a href="spec-vae-pa.html"><b>別ページ: 技術仕様・数式・形状詳細 →</b></a>
+    <a href="viz-vae-pa.html"><b>別ページ: 予測デコード・±10.4s 可視化 →</b></a>
+  </nav>
+</header>
+
+<section id="findings" aria-labelledby="h-findings">
+  <div class="sec-head"><div class="eyebrow">結論</div><h2 id="h-findings">分かったこと（6 つの要点）</h2></div>
+  <div class="findings">
+    <article class="finding">
+      <div class="k">1 · 原則に基づく構造 (v2s1a)</div>
+      <h3><code>HybridNorm</code>＋標準 ViT 予測器＋素出力 <code>h_fn</code> で安定学習</h3>
+      <p>v1 で使った <code>LayerScale</code>・<code>LinearKoopmanPredictor</code>・<code>state_fn</code> 直交連結をすべて外しました。<code>HybridNorm</code>（NeurIPS 2025）と薄い標準 ViT 予測器（<code>--pred-blocks 1</code>）、エンコーダ素出力 <code>h_fn</code> だけで、スパイクを起こさず 6,000 step 学習できます。</p>
+    </article>
+    <article class="finding">
+      <div class="k">2 · 汎化 2-stack 予測 <code>G2</code> と <code>512×8</code> (v2s2〜s3)</div>
+      <h3><code>G2</code>＋<code>512×8</code> で 3 本柱と固定ターゲットの両方を上回る</h3>
+      <p>未来外挿・過去外挿・全時刻空間穴埋めを 1/3 ずつ解くアーム <code>G2</code> により、自己予測和を <code>-0.868/-0.877</code>（<code>seed=2</code> で <code>-0.881/-0.893</code>）まで改善しました。128 px 空間穴埋めは <code>-0.764/-0.254</code>（<code>seed=2</code> で <code>-0.775/-0.257</code>）に達し、固定ターゲット予測（<code>X → VAE@6000</code>）でも全対照を上回りました。</p>
+    </article>
+    <article class="finding">
+      <div class="k">3 · 局所学習則 PC-ALM の等価性 (v1〜v2s4)</div>
+      <h3>ノード間 <code>.backward()</code> ゼロで最大規模・BF16 まで BP と一致</h3>
+      <p>3 ノード局所 PC-ALM（<code>VAENode → PAEncoderNode ⇄ PAPredictorNode</code>）は、<code>v2s3 512×8</code> の柱 3 で <code>-0.763/-0.253</code>（BP <code>-0.764/-0.254</code>、<code>0.001</code> 差）を記録しました。<code>v2s4</code> の <code>MT+BF16</code> でも柱 3 <code>-0.795/-0.260</code>、固定ターゲット <code>-0.5229/-0.5281</code>（BP <code>-0.5218/-0.5282</code>）と BP に並びます。</p>
+    </article>
+    <article class="finding">
+      <div class="k">4 · <code>--enc-mask-token</code> と <code>bf16</code> 化 (v2s4)</div>
+      <h3>固定長マスク入力で精度向上、<code>bf16</code> で <code>2.49×</code> 高速化</h3>
+      <p>エンコーダへの固定長マスク入力（<code>--enc-mask-token</code>）により、柱 3 が <code>-0.756/-0.250 → -0.812/-0.268</code>、固定ターゲット未来が <code>-0.5119 → -0.5218〜-0.5229</code> へ向上しました。さらに <code>bf16</code> 化により、<code>fp32</code> と同等の精度を保ったまま BP で <code>2.49×</code>（PC-ALM で <code>1.90×</code>）の高速化と VRAM 約 40% の削減を達成しました。</p>
+    </article>
+    <article class="finding">
+      <div class="k">5 · 単一 GPU <code>1.02B</code> 到達と規模拡大 (v2s5)</div>
+      <h3>4090 単体 <code>20.14 GiB</code> で <code>1.02B</code> 学習、<code>304M@12k</code> で柱 3 更新</h3>
+      <p><code>--compile + bf16</code> により、24 GiB の RTX 4090 単体で <code>1.02B</code> モデル（<code>B=32/mb=16</code>、<code>20.14 GiB</code>）を学習できました。<code>B=32</code> の 6k step では総サンプル数が 1/4 と少なく学習途上でしたが、12k step へ延ばすと <code>304M@12k</code> が柱 3 で <code>-0.859/-0.342</code>（<code>val_rel = 0.837</code>）、<code>87M@12k</code> が <code>val_rel = 0.822</code>・自己予測和 <code>-0.951/-0.955</code> を達成しました。</p>
+    </article>
+    <article class="finding">
+      <div class="k">6 · 長距離学習と規模スケーリング則 (v2s6)</div>
+      <h3>和 <code>-1.003</code>（304M@50k）・空間 <code>-0.929</code>・固定ターゲット <code>-0.5732</code>（1.02B）</h3>
+      <p><code>304M@50k</code> が自己予測和 <code>-1.003</code>（<code>clim = -0.625 / -0.622</code>）で初の <code>-1.00</code> 切りを達成し、<code>26.5M@60k</code> が柱 3 で <code>-0.929 / -0.501</code> に到達しました。さらに固定ターゲット（<code>X → VAE@6000</code>）と同一 stack <i>R</i><sup>2</sup> は、<code>26.5M@60k</code>（<code>-0.5199, R²=0.399</code>）→ <code>87M@60k</code>（<code>-0.5375, R²=0.433</code>）→ <code>304M@50k</code>（<code>-0.5547, R²=0.538</code>）→ <code>1.02B@20k</code>（<code>-0.5732, R²=0.597</code>）へとモデル規模に応じて単調に向上しました。</p>
+    </article>
+  </div>
+</section>
+
+<section id="bg" aria-labelledby="h-bg">
+  <div class="sec-head"><div class="eyebrow">1 · 背景と目的</div><h2 id="h-bg">なぜ VAE → PA の 2 段構成と v2 への見直しを行ったのか</h2></div>
+  <div class="prose">
+    <p>深層学習ライブラリ <code>mujou</code> が目指すのは、カメラ映像のように途切れなく流れ続けるデータから、<b>局所的な計算だけで推論と学習を同時に動かし続けるシステム</b>を作ることです。一般的な深層学習（誤差逆伝播: BP）では、ネットワーク全体の順伝播が終わるのを待ち、出力から入力まで計算グラフ全体を逆にたどって勾配を計算します。この仕組みでは、部品ごとに独立して非同期に動く継続学習が困難です。そこで <code>mujou</code> は、隣り合うモジュール（ノード）どうしが「活動値」と「局所的な予測誤差」だけをやり取りする <b>PC-ALM</b>（Predictive Coding with Augmented Lagrangian Method）を採用しています。</p>
+    <p>動画から自己教師あり学習で良い表現を学ぶとき、よく使われる「未来の特徴を直接予測する方式（JEPA 型）」には 2 つの難しさがあります。1 つは、入力によらず定数を出すと誤差が 0 になる<b>表現崩壊</b>（防ぐには EMA や SIGReg などの複雑な仕組みが要ります）です。もう 1 つは、ピクセル空間で直接 L2 誤差を取ると、葉の揺れや路面ノイズのような<b>予測できない高周波の画素ノイズ</b>に学習が引きずられる点です。</p>
+  </div>
+
+  <div class="note-box">
+    <b>1 段目に VAE を置く本来の目的（再構成画質の追求ではない）</b>
+    <p>本実験で 1 段目に tubelet VAE を置く主な目的は、<b>「ピクセル空間で直接誤差を取らないこと」</b>です。VAE には KL 正則化によって<b>滑らかな潜在空間</b>を作る性質があり、2 段目の予測器（PA）はピクセル単位の細かなノイズに振り回されず、物体の輪郭や動きといった大局構造の学習に集中できます。元の場面をよく復元できるかどうかは情報が落ちすぎていない目安にはなりますが、再構成画像の精細さ自体は主な目標にしません。また、2 段目から 1 段目への勾配を完全に遮断するため、EMA や SIGReg を使わずに表現崩壊を防げます。</p>
+  </div>
+
+  <div class="prose">
+    <p>この考え方は大きく 2 つの段階で検証しました。</p>
+    <ul>
+      <li><b>第 I 部（v1: P1〜P3 および <code>P3-t16</code>）</b>: まずは「2 段同時学習と PC-ALM の組み合わせが実際に機能するか」を確かめる段階です。時間外挿・引き戻し計量（<code>--pullback</code>）・<code>LayerScale</code>・線型 Koopman 予測器・直交状態連結（<code>state_fn</code>）を順に導入し、BP・PC-ALM の両方で事前登録基準と未知動画 Zurich の検定を通過しました。</li>
+      <li><b>第 II〜III 部（v2: Stage 1a〜3）</b>: v1 の成功を振り返り、<b>「<code>LayerScale</code> や <code>LinearKoopmanPredictor</code>・<code>state_fn</code> のような人手で入れたヒューリスティックに頼らず、原則に基づく構造とモデル規模の拡大だけで課題を解けるか」</b>を問い直した段階です。学習課題を「未来外挿＋過去外挿＋全時刻空間穴埋め」の汎化時空間予測へ広げ、評価も 3 本柱（未来・過去・128 px 空間穴埋め）へ拡張し、<code>pca</code> ではなく <b><code>VAE@6000</code>・<code>init-h</code>・<code>init-h@vae</code></b> を主な比較対象に据えて検証しました。</li>
+    </ul>
+  </div>
+</section>
+
+<section id="method" aria-labelledby="h-method">
+  <div class="sec-head"><div class="eyebrow">2 · 手法と構造</div><h2 id="h-method">3 ノード PC-ALM・原則に基づく正規化・汎化時空間マスク <code>G2</code></h2></div>
+
+  <figure>
+    <div class="fig-title">図 1: 3 ノード局所 PC-ALM アーキテクチャ（v2 標準構成）</div>
+    <div class="diagram">
+      <svg id="d-arch" viewBox="0 0 840 245" role="img" aria-label="VAENode、PAEncoderNode、PAPredictorNode の 3 ノード局所 PC-ALM 構成図"></svg>
+    </div>
+    <figcaption><code>VAENode</code>（1 段目）は ELBO のみで局所更新し、勾配を遮断した潜在トークン <code>detach(μ)</code> を前方へ渡します（2 段目からの credit は 0）。<code>PAEncoderNode</code>（<code>HybridNorm</code> ViT）と <code>PAPredictorNode</code>（薄い標準 ViT、<code>--pred-blocks 1</code>）の間だけを PC-ALM の活動値・双対変数 <code>(r, λ)</code> で双方向に結びます。ノードをまたぐ <code>.backward()</code> は一切ありません。評価では予測器を外したエンコーダの素出力 <code>h_fn</code>（柱 1・2）と半画面の素出力 <code>h_halves</code>（柱 3）を使います。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">図 2: 原則に基づく正規化（<code>HybridNorm</code>）と汎化時空間マスク（<code>Gs</code> vs <code>G2</code>）</div>
+    <div class="diagram">
+      <svg id="d-v2-design" viewBox="0 0 840 250" role="img" aria-label="Pre-LN・Peri-LN・HybridNorm の比較と、Gs 対 G2 2-stack マスクの比較図"></svg>
+    </div>
+    <figcaption>左: <code>LayerScale</code> の代わりに比較した Transformer 正規化。<code>HybridNorm</code>（NeurIPS 2025）は Attention 前に QK-Norm、FFN の後に Post-LN を配置し、残差ストリームの発散と学習後半の劣化をヒューリスティックなしで防ぎます。右: v2 のマスク設計。中間時刻だけを隠す補間は簡単すぎるため行いません。Stage 2 で導入した <b>アーム <code>G2</code></b> は、密な 0.8 秒 stack を 2 つ（現在と ±Δ 秒離れた stack）並べて 1/3 未来外挿・1/3 過去外挿・1/3 全時刻空間チューブ穴埋めを均等に学習します。</figcaption>
+  </figure>
+
+  <div class="prose">
+    <h3>v1 と v2 の設計の違い（v1 の 4 つの工夫を外した理由）</h3>
+    <p>第 I 部（v1）では最初の失敗（P1 全滅）を切り分けるために 4 つの仕組みを導入しました。v1 の中心だった<b>厳密にアフィンな線型予測器（<code>LinearKoopmanPredictor</code>）</b>とは、状態ベクトル <i>h<sub>t</sub></i> に対して ReLU や Attention のような非線型処理を一切使わず、時間幅 Δ だけに依存する一次式 ŷ(<i>t</i> + Δ) = <i>W</i>(Δ)<i>h<sub>t</sub></i> + <i>b</i>(Δ) だけで未来を予測する仕組みです。予測器が一次式しか計算できないため、予測器側で複雑な非線型変換を済ませることができず、エンコーダ <i>h<sub>t</sub></i> 側が線型に動きを表せる座標系を学ぶ狙いがありました。さらに v1 では残差加算 <i>H</i> = <i>E</i> + Δ<i>H</i> で高周波が打ち消される現象（cos(<i>E</i>, Δ<i>H</i>) = −0.55）を回避するため、現在トークン <i>y</i> と予測 ŷ を別々の軸に並べて連結する <code>state_fn</code>、VAE の各軸の感度を画素空間のヤコビアンで重みづけする <code>--pullback</code>、そして <code>LayerScale</code> を使いました。</p>
+    <p>しかし、これらはすべて評価指標に合わせて人手で設計した特殊な仕組みです。とくに <code>--pullback</code> には「画素変化が小さいが動きに重要な軸」を誤って縮める恐れがあり、<code>LayerScale</code> や <code>state_fn</code> の連結も汎用的な設計とは言えません。そこで v2 ではこれらをすべて取り除き、<b>標準的な構造・原則に基づく正規化・モデル規模の拡大（<code>512×8</code>）</b>だけでどこまで性能を出せるかを検証しました。</p>
+  </div>
+
+  <div class="tablewrap">
+    <table>
+      <thead>
+        <tr><th>設計軸</th><th>第 I 部（v1: P1〜P3・P3-t16）</th><th>第 II〜III 部（v2: Stage 1a〜3）</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Transformer 正規化</td><td>Pre-LN + <code>LayerScale (0.05〜0.1)</code> + <code>--no-final-ln</code></td><td><b><code>HybridNorm</code></b>（NeurIPS 2025、<code>LayerScale</code> なし）</td></tr>
+        <tr><td>マスク課題</td><td>未来外挿のみ（<code>Ds</code> / <code>Ls</code>）</td><td><b>未来外挿＋過去外挿＋全時刻空間穴埋め</b>（<code>Gs</code> → <b><code>G2</code></b>、中間時刻補間なし）</td></tr>
+        <tr><td>2 段目予測器</td><td><code>LinearKoopmanPredictor</code>（厳密アフィン一次式）</td><td><b>標準 ViT 予測器</b>（薄い <code>--pred-blocks 1</code>）</td></tr>
+        <tr><td>評価する表現</td><td><code>state_fn</code>（現在＋3 ホライズン予測の連結、14,336 次元）</td><td><b>エンコーダ素出力 <code>h_fn</code> / <code>h_halves</code></b>（連結なし）</td></tr>
+        <tr><td>VAE の計量と滑らかさ</td><td><code>--pullback</code> 必須、<code>β = 1.0</code> 固定</td><td>素の潜在 <i>μ</i> を標準とし、<b><code>β = 2.0</code></b> と <b><code>--pullback</code></b> のアブレーションを比較</td></tr>
+        <tr><td>モデル規模</td><td>エンコーダ <code>256×4</code> 固定</td><td><code>256×4</code> → <b><code>512×8</code></b> への純粋な規模拡大</td></tr>
+        <tr><td>合否の比較相手</td><td><code>pca</code>・<code>init-h</code>・<code>VAE@6000</code></td><td><b><code>VAE@6000</code>・<code>init-h</code>・<code>init-h@vae</code></b>（<code>pca</code> は参考表示のみ）</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="metrics" aria-labelledby="h-metrics">
+  <div class="sec-head"><div class="eyebrow">3 · 指標の見方と用語集</div><h2 id="h-metrics">3 本柱評価・AR(1) トレードオフ・固定ターゲット交差予測</h2></div>
+  <div class="prose">
+    <p>v2 では、学習した表現が「未来」「過去」「空間構造」のすべてを捉えているかを確かめるため、<b>3 本柱の評価</b>を行います。すべての指標は<b>値が小さいほど（負の方向に大きいほど）良好</b>です。たとえば <code>-0.52</code> は <code>-0.48</code> より優れています。また、学習にも条件選択にも一切使っていない別都市の動画（<b>Held-out Zurich</b>）で最終比較を行います。</p>
+  </div>
+
+  <div class="cards3">
+    <article class="card">
+      <div class="tag">柱 1 · 順方向ダイナミクス</div>
+      <h3>未来予測（<code>fnd_dyn</code>, 0.8〜25.6 秒先）</h3>
+      <p>過去の表現から未来の表現を予測した誤差を、「今の値をそのまま出力するコピー予測（<code>copy</code>）」と「動画全体の平均を出し続ける予測（<code>clim</code>）」の誤差で割った対数平均比（mean log <i>R</i><sub>copy</sub>, mean log <i>R</i><sub>clim</sub>）です。動きの方向や速度を捉えるほど下がります。</p>
+    </article>
+    <article class="card">
+      <div class="tag">柱 2 · 逆方向ダイナミクス</div>
+      <h3>過去予測（<code>fnd_dyn</code>, 0.8〜25.6 秒前）</h3>
+      <p>時間軸を逆転させ、現在の表現から過去の表現を予測します。未来予測だけに偏らず、時間方向の因果や運動の可逆的な構造を保持しているかを測ります。</p>
+    </article>
+    <article class="card">
+      <div class="tag">柱 3 · 空間欠損の穴埋め</div>
+      <h3>128 px 半画面補完（<code>fnd_guard now</code>）</h3>
+      <p>128×128 画像の半分ずつ（左→右・右→左・上→下・下→上の 4 ペア）を互いに情報が入らないよう独立にエンコードし、一方の半分の特徴からもう一方の半分の特徴を予測します。物体の連続性や場面の空間構造を捉えるほど値が下がります。</p>
+    </article>
+  </div>
+
+  <div class="note-box">
+    <b>なぜ自然対数（<code>log R</code>）と対数時間軸（<code>d log Δ</code>）で評価するのか（数値の早見表）</b>
+    <p>評価値 <i>R</i> =（モデルの予測誤差）÷（<code>copy</code> または <code>clim</code> の誤差）は「比率」です。比率をそのまま算術平均すると「半分（0.5）と 2 倍（2.0）の平均が 1.25（悪化）」のように歪みますが、自然対数を取ると log 0.5 = −0.693、log 2.0 = +0.693 で平均がちょうど <b>0（引き分け）</b>になり、幾何平均を対称に扱えます。さらにモデル間の差 log <i>R</i><sub>A</sub> − log <i>R</i><sub>B</sub> = log(<i>R</i><sub>A</sub>/<i>R</i><sub>B</sub>) が「誤差の何%削減か」をどの水準でも同じ尺度で表し（<b>差 −0.01 ≈ 約 1% 改善</b>）、時間ラグ Δ（0.8〜25.6 秒の 2 倍刻み）も対数軸で平均することで短期・長期の各オクターブを平等に重みづけできます。</p>
+    <p class="small"><b>早見表</b>: <code>0.00</code> = 基準と同じ（1.00 倍） / <code>-0.25</code> ≈ 0.78 倍（22% 減） / <code>-0.50</code> ≈ 0.61 倍（39% 減） / <code>-0.69</code> ≈ 0.50 倍（誤差半減） / <code>-0.77</code> ≈ 0.46 倍（54% 減）。詳細は <a href="spec-vae-pa.html#eval">技術仕様ページ（評価計算の詳細）</a> を参照してください。</p>
+  </div>
+
+  <div class="note-box warn">
+    <b>重要: 自己予測（<code>X → X</code>）の AR(1) トレードオフと「固定ターゲット交差予測」の必要性</b>
+    <p>ある表現 <i>X</i> で自分自身の未来 <i>X</i><sub><i>t</i>+Δ</sub> を予測する「自己予測（<code>X → X</code>）」では、比較相手（<code>VAE@6000</code> と <code>PA@6000</code>）ごとに<b>予測ターゲットと分母が変わります</b>。一次自己回帰過程 AR(1)（時間相関 <i>ρ</i>）では、理論上コピー誤差に対する最適線形予測の比は <i>R</i><sub>copy</sub> ≈ (1 + <i>ρ</i>)/2、気候平均に対する比は <i>R</i><sub>clim</sub> = 1 − <i>ρ</i><sup>2</sup> になります。つまり、PA がピクセル由来の時間無相関ノイズを除いて時間的に滑らかな信号（<i>ρ</i> が大きい信号）を出すほど、<b><code>log R_clim</code> は大きく下がる一方、<code>log R_copy</code> は理論下界 (1 + <i>ρ</i>)/2 に近づいて見かけ上悪化します</b>（逆に時間相関のないランダムノイズでは <i>R</i><sub>copy</sub> = 0.5 となり、見かけ上有利になります）。</p>
+    <p>この分母のすり替わりを防ぐため、v2 では通常の 3 本柱に加えて<b>「固定ターゲット交差予測（<code>X[:, :k] → VAE@6000[:, :64]</code>）」</b>を測ります。入力表現 <i>X</i> だけを変え、予測すべき未来・過去のターゲットと分母をどのモデルでも同じ <code>VAE@6000</code> に揃えることで、「PA の表現 <i>h</i> が元の VAE 表現そのものより未来・過去をよく予測できるか」を公平に判定できます。</p>
+  </div>
+
+  <dl class="terms">
+    <dt>VAE@6000（対照 ①）</dt>
+    <dd>同じ run の step 6000 における 1 段目 VAE 単体の表現です。2 段目 PA の学習によって 1 段目単体より表現が向上したかを測る基準となる対照です。</dd>
+    <dt>init-h（対照 ②）</dt>
+    <dd>同じ PA モデルを初期化した直後（step 0）の表現です。学習によって初期のランダムな重みから改善したかを確認します。</dd>
+    <dt>init-h@vae（対照 ③）</dt>
+    <dd>step 6000 まで学習した VAE の出力を、<b>学習前（step 0）の PA</b> に通した対照です。「PA のネットワークを通すこと自体の効果」と「PA を学習した効果」を切り分けます。</dd>
+    <dt>pca（参考表示のみ）</dt>
+    <dd>学習なしで画素に主成分分析（PCA）をかけた値です。画素値の線形統計は時間・空間の線形予測で有利になりやすい一方、物体の意味を捉えた表現とは別物であるため、v2 では<b>参考値として並べて示すにとどめ、合否の基準にはしません</b>。</dd>
+    <dt>自己予測和（copy + clim）</dt>
+    <dd>対数平均比の和（mean log <i>R</i><sub>copy</sub> + mean log <i>R</i><sub>clim</sub>）です。AR(1) では滑らかさを変えても和がほぼ一定線（本データでは <code>-0.80</code> 付近）に張り付くため、この線を大きく下回ることが「単なる平滑化にとどまらない予測力の向上」を示す指標になります。</dd>
+    <dt>minGRU（L1 / L2 / L3）</dt>
+    <dd>履歴を読む非線型予測器（1〜3 層 minGRU）です。ただし本データセットの検証用動画（1 本）では、線形初期化（エポック 0）の直後からエポック 1 以降で検証誤差がわずかに増えるため、L1・L2・L3 いずれも <code>best = 0</code>（最適 2 点線形初期化）へ自動で戻ります。</dd>
+    <dt>val_mse / used / rank</dt>
+    <dd><code>val_mse</code> は 1 段目 VAE の検証データに対する画素再構成 MSE、<code>used</code> は活性チャネル数（KL &gt; 0.01 nat、崩壊検出用）、<code>rank</code> は PA トークンの実効ランク（表現の多様さ）です。</dd>
+  </dl>
+</section>
+
+<section id="recon" aria-labelledby="h-recon">
+  <div class="sec-head"><div class="eyebrow">4 · 入力と再構成画像</div><h2 id="h-recon">1 段目 VAE の再構成と <code>t8c8</code> / <code>t16c32</code>・<code>β=2.0</code>・<code>--pullback</code></h2></div>
+  <div class="prose">
+    <p>入力は街歩きの 128×128 動画（10 fps）を 8 枚（0.8 秒）束ねた stack です。下のビューアでは、奇数段が入力画像、偶数段が step 6000 の 1 段目 VAE による再構成画像です。ボタンを切り替えて、形状（<code>t8c8</code> vs <code>t16c32</code>）・学習則（BP vs PC-ALM）・滑らかさ（<code>β=2.0</code>）・<code>--pullback</code> の違いを確認してください。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 3: 検証 4 シーンの step 6000 再構成画像（P1・P3・v2 <code>512×8</code> PC-ALM・<code>β=2.0</code>・<code>t16c32</code>・<code>--pullback</code>）</div>
+    <div class="recon-card">
+      <div class="seg" id="recon-seg" role="group" aria-label="再構成画像の切替">
+        <button type="button" data-key="p1_t8c8_1e4" aria-pressed="false">P1 t8c8 lr=1e-4</button>
+        <button type="button" data-key="p1_t8c8_1e3" aria-pressed="false">P1 t8c8 lr=1e-3</button>
+        <button type="button" data-key="p1_t16c32_1e3" aria-pressed="false">P1 t16c32 lr=1e-3</button>
+        <button type="button" data-key="p3_pc_ds8hi" aria-pressed="false">v1 P3 PC-ALM</button>
+        <button type="button" data-key="v2_pc_s512" aria-pressed="true">v2 PC-ALM 512×8</button>
+        <button type="button" data-key="v2_b2_s512" aria-pressed="false">v2 β=2.0 512×8</button>
+        <button type="button" data-key="v2_t16" aria-pressed="false">v2 t16c32 (G2)</button>
+        <button type="button" data-key="v2_pb" aria-pressed="false">v2 --pullback (G2)</button>
+      </div>
+      <div class="recon-wrap">
+        <div class="recon-labels">
+          <span>場面 1 入力</span><span class="rec">場面 1 再構成</span>
+          <span>場面 2 入力</span><span class="rec">場面 2 再構成</span>
+          <span>場面 3 入力</span><span class="rec">場面 3 再構成</span>
+          <span>場面 4 入力</span><span class="rec">場面 4 再構成</span>
+        </div>
+        <img id="recon-img" alt="step 6000 の検証 4 シーンの再構成画像">
+      </div>
+    </div>
+    <figcaption id="recon-cap"></figcaption>
+  </figure>
+
+  <div class="prose">
+    <ul>
+      <li><b>崩壊ゼロと BP / PC-ALM の一致</b>: <code>v2 PC-ALM 512×8</code> を含む全 run で、2 段目からの勾配遮断により VAE の表現崩壊は一度も起きていません（<code>t8c8</code>: <code>used = 8/8</code>、<code>val_mse = 0.0072〜0.0075</code>、<code>t16c32</code>: <code>used = 32/32</code>、<code>val_mse = 0.0065</code>）。PC-ALM 版と BP 版の再構成画像に視覚的な差はありません。</li>
+      <li><b><code>t16c32</code> vs <code>t8c8</code> の位置づけ</b>: 再構成の鮮明さ（背番号「23」や街路の細部）では <code>t16c32</code>（<code>val_mse = 0.0065</code>）が <code>t8c8</code>（<code>0.0073〜0.0075</code>）より優れます。一方、VAE の主な目的である「高周波を抑えた滑らかな潜在空間」という点では 8 チャネルの狭いボトルネックを持つ <code>t8c8</code> が長期予測（<code>clim</code>）と内容忠実度で有利であり、両者の違いは第 I 部（<code>P3-t16</code>）および第 III 部（<code>v2s3</code>）で比較しました。</li>
+    </ul>
+  </div>
+</section>
+
+<section id="path" aria-labelledby="h-path">
+  <div class="sec-head"><div class="eyebrow">5 · 実験の道筋</div><h2 id="h-path">P0 から v2 Stage 6 までの全 73 本の検証フロー</h2></div>
+  <ol class="timeline">
+    <li><div class="when">P0 · データ検証</div><div class="what"><b>128 px データの整合確認</b>: 既存の 64 px データと同一動画・同一フレーム番号であることを単体テスト（<code>test_hi128.py</code>）で検証。</div></li>
+    <li><div class="when">P1 · 8 本 (BP)</div><div class="what"><b>初期の同時学習</b>: <code>t8c8</code> / <code>t16c32</code> × マスク × 学習率の 8 本を実行。VAE は崩壊せず収束したが、PA は 0/8 不合格（<code>c/pca = 1.27〜1.44</code>）。</div></li>
+    <li><div class="when">P2〜P2d · 20 本</div><div class="what"><b>v1 の段階的改善（BP）</b>: 時間外挿・<code>--pullback</code>・<code>LayerScale</code>・<code>--no-final-ln</code>・<code>LinearKoopmanPredictor</code>・直交連結 <code>state_fn</code> を順に検証し、検証動画と Zurich で合格水準へ到達。</div></li>
+    <li><div class="when">P3 · 5 本 (PC)</div><div class="what"><b>v1 PC-ALM 実証</b>: 3 ノード局所 PC-ALM（<code>mujou.pc</code>）で BP と 0.000〜0.002 差で一致し、事前登録 PASS と Zurich 95% CI 検定 <code>a_better</code> を達成。</div></li>
+    <li><div class="when">P3-t16 · 5 本</div><div class="what"><b><code>t16c32</code> の PC-ALM 検証</b>: PC-ALM 4 本が全本 PASS（<code>val_mse = 0.0065</code>、Zurich 未来 <code>-0.528/-0.295</code>、過去 <code>-0.533/-0.296</code>）。短期 <code>copy</code> は <code>t16c32</code>、長期 <code>clim</code> は <code>t8c8</code> が有利と判明。</div></li>
+    <li><div class="when">v2 Stage 1a · 5 本</div><div class="what"><b>ヒューリスティック排除と正規化比較</b>: <code>LayerScale</code>・Koopman・<code>state_fn</code> を外し、汎化マスク <code>Gs</code> 上で <code>Pre-LN</code> / <code>Peri-LN</code> / <code>Pre-QK</code> / <b><code>HybridNorm</code></b> を比較。<code>HybridNorm</code> が全指標で最良。</div></li>
+    <li><div class="when">v2 Stage 1b · 5 本</div><div class="what"><b><code>512×8</code> スケーリングと <code>vis_weight</code></b>: 純粋スケーリング（<code>512×8</code>）が 128 px 空間穴埋め（柱 3）で <code>-0.742 / -0.233</code> を記録し、すべての対照と参考 <code>pca</code> を上回った一方、柱 1・2 は和 <code>-0.80</code> 付近で頭打ち。</div></li>
+    <li><div class="when">ゼロ学習診断</div><div class="what"><b>原因の特定とセカンドオピニオン</b>: 固定ターゲット交差予測（<code>X → VAE@6000</code>）により、<code>Gs</code> は間引いた単一 stack 内の補完しか解かず cross-stack 予測で <code>VAE@6000</code> に負けていたことを特定。</div></li>
+    <li><div class="when">v2 Stage 2 · 5 本</div><div class="what"><b>汎化 2-stack 予測アーム <code>G2</code> 導入</b>: 1/3 未来密 2-stack・1/3 過去密 2-stack・1/3 全時刻空間穴埋めと薄い標準 ViT 予測器（<code>--pred-blocks 1</code>）で、和の壁を下回る <code>-0.868/-0.877</code> と固定ターゲット全勝を達成。PC-ALM（<code>256×4</code>）も BP と一致。</div></li>
+    <li><div class="when">v2 Stage 3 · 5 本</div><div class="what"><b><code>512×8</code> 本検証（<code>v2s3</code>）</b>: <b>PC-ALM <code>512×8</code></b>・<code>seed=2</code> 再現・<code>β=2.0 × 512×8</code>・<code>t16c32 × G2</code>・<code>--pullback</code> アブレーションの 5 本を完走。</div></li>
+    <li><div class="when">v2 Stage 4 · 5 本</div><div class="what"><b><code>--enc-mask-token</code> と精度比較（<code>v2s4</code>）</b>: 固定長マスク入力で柱 3（<code>-0.812/-0.268</code>）と固定ターゲット（<code>-0.5218〜-0.5229</code>）を改善。<code>bf16</code> で精度を保ったまま BP <code>2.49×</code>・PC-ALM <code>1.90×</code> に高速化。</div></li>
+    <li><div class="when">v2 Stage 5 · 5 本</div><div class="what"><b><code>--compile</code> と <code>1.02B</code> 規模拡大（<code>v2s5</code>）</b>: 小バッチ＋<code>--compile + bf16</code> により、単一 RTX 4090 上で <b><code>1.02B</code>（<code>20.14 GiB</code>）</b> の学習に成功。<code>304M@12k</code> が柱 3 で <code>-0.859/-0.342</code>・固定ターゲットで <code>-0.5479</code>、<code>87M@12k</code> が和 <code>-0.951/-0.955</code> を達成。</div></li>
+    <li><div class="when">v2 Stage 6 · 5 本</div><div class="what"><b>20k〜60k 長距離学習（<code>v2s6</code>）</b>: <code>304M@50k</code> が自己予測和 <code>-1.003</code>、<code>26.5M@60k</code> が柱 3 <code>-0.929/-0.501</code>、<code>1.02B@20k</code> が固定ターゲット未来 <b><code>-0.5732</code></b>（<i>R</i><sup>2</sup> = <code>0.597</code>）に到達し、規模と長期訓練の相乗効果を実証。</div></li>
+  </ol>
+</section>
+
+<section id="v1" aria-labelledby="h-v1">
+  <div class="sec-head"><div class="eyebrow">6 · 第 I 部（v1 と P3-t16）</div><h2 id="h-v1">v1 の到達点（BP・PC-ALM・<code>t16c32</code>）と v2 へ進んだ理由</h2></div>
+  <div class="prose">
+    <p>第 I 部では <code>LinearKoopmanPredictor</code>・<code>state_fn</code>・<code>--pullback</code>・<code>LayerScale</code> を組み合わせた 2 段構成を使い、まず「局所学習則 PC-ALM が本当に BP と同じ表現を作れるか」を実証しました。下のタブを切り替えて、P1 から P3 までの改善推移、未知動画 Zurich の 95% 信頼区間検定、<code>P3-t16</code>（<code>t16c32</code>）の検証結果を確認できます。</p>
+  </div>
+
+  <div class="seg" id="v1-tab-seg" role="tablist" aria-label="第 I 部グラフ切替">
+    <button type="button" data-key="progress" aria-pressed="true">P1 → P3 改善推移 (val)</button>
+    <button type="button" data-key="zurich" aria-pressed="false">Zurich 95% CI 検定</button>
+    <button type="button" data-key="t16" aria-pressed="false">P3-t16 (t16c32) 結果</button>
+  </div>
+
+  <div id="v1-panel-progress" class="panel-tab">
+    <figure>
+      <div class="fig-title">図 4a: v1 の段階的改善（P1 → P2d → P3 PC-ALM、検証動画、左ほど良い）</div>
+      <div class="dots" id="c-v1-dots"></div>
+      <figcaption>白抜き丸は <code>raw h_fn</code>（残差加算のまま <code>c/pca = 1.05〜1.38</code> で頭打ち）、塗りつぶし丸は <code>state_fn</code> 直交連結です。PC-ALM の <code>p3-pc-ds8-lin-hi-s0</code>（<code>-0.543 / -0.263 / 0.940</code>）は BP 版（<code>-0.543 / -0.264 / 0.940</code>）とほぼ一致しました。</figcaption>
+    </figure>
+  </div>
+
+  <div id="v1-panel-zurich" class="panel-tab" hidden>
+    <figure>
+      <div class="fig-title">図 4b: Held-out Zurich 公式 <code>minGRU</code> 95% 信頼区間検定（<code>judge_fnd.pair</code>、0 より左が有意改善）</div>
+      <div class="dots" id="c-zur-ci"></div>
+      <figcaption>上段（vs 対照）: PC-ALM の <code>Ds</code>・<code>Ls</code>（s0・s2）はいずれも <code>VAE@6000</code>・<code>init-h@vae</code>・参考 <code>pca</code> を 95% CI 全体で下回り、<code>a_better</code> となりました。下段（PC-ALM vs BP）: 3 ペアすべてで 0 をまたぎ、統計的な差は認められませんでした。</figcaption>
+    </figure>
+  </div>
+
+  <div id="v1-panel-t16" class="panel-tab" hidden>
+    <figure>
+      <div class="fig-title">表 1: <code>P3-t16</code>（<code>t16c32</code>, <code>state_fn</code>, 6,000 step）の検証・Zurich 結果</div>
+      <div class="tablewrap"><table id="t-p3t16"></table></div>
+      <figcaption><code>t16c32</code> の PC-ALM 4 本はすべてスパイクなく収束し（<code>val_mse = 0.0065</code>、<code>used = 32/32</code>）、Held-out Zurich でも <code>t16-vae@6000</code>・<code>t16-init-h@vae</code>・<code>PA@0</code> を上回りました（未来 <code>-0.528/-0.295</code>、過去 <code>-0.533/-0.296</code>）。なお <code>mini-00</code>（<code>micro-batch 64</code>）で実行した BP 版 <code>t16-bp-ds8-lin-hi-s0</code> では学習途中にスパイクが起き、<code>val_mse = 0.0080</code> へ劣化しました。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section id="v2-diag" aria-labelledby="h-v2-diag">
+  <div class="sec-head"><div class="eyebrow">7 · 第 II 部（v2 基礎検証と診断）</div><h2 id="h-v2-diag"><code>HybridNorm</code> の優位・<code>512×8</code> による柱 3 改善・<code>Gs</code> の限界特定</h2></div>
+  <div class="prose">
+    <p>v2 Stage 1a（<code>v2s1a</code>）では <code>LayerScale</code>・<code>LinearKoopmanPredictor</code>・<code>state_fn</code>・<code>--pullback</code> をすべて外した素の 2 段構成で 4 種類の正規化を比較しました。続く Stage 1b（<code>v2s1b</code>）では最良だった <code>HybridNorm</code> に固定し、モデル規模の拡大（<code>256×4 → 512×8</code>）・可視トークン損失（<code>--vis-weight</code>）・<code>t16c32</code> を検証しました。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 5: v2 Stage 1a &amp; 1b の 3 本柱結果（Held-out Zurich、素出力 <code>h_fn</code> / <code>h_halves</code>、左ほど良い）</div>
+    <div class="dots" id="c-v2-s1-dots"></div>
+    <figcaption>破線は <code>VAE@6000</code>、点線は参考 <code>pca</code>。Stage 1a では <b><code>HybridNorm</code></b> が <code>Peri-LN</code>・<code>Pre-LN</code>・<code>Pre-QK</code> を全指標で上回りました。Stage 1b では純粋な規模拡大 <b><code>v2b-hyb-scale</code>（<code>512×8</code>, <code>vis=0</code>）</b> が柱 3（128 px 空間穴埋め）で <b><code>-0.742 / -0.233</code></b> へ大きく改善し、すべての対照条件と参考 <code>pca</code>（<code>-0.724 / -0.135</code>）を上回りました。</figcaption>
+  </figure>
+
+  <div class="note-box">
+    <b>ゼロ学習診断で突き止めた <code>Gs</code> が柱 1・2 で伸び悩んだ理由</b>
+    <p><code>v2s1a</code>・<code>v2s1b</code> の全 9 本で、柱 1・2 の自己予測は <code>clim</code> が大きく改善（<code>-0.310 → -0.407</code>）する一方で <code>copy</code> が悪化（<code>-0.488 → -0.396</code>）し、和 <code>log R_copy + log R_clim ≈ -0.80</code> の線に張り付きました。追加のゼロ学習診断とセカンドオピニオン（Claude Opus）により、次の 2 点が原因と分かりました。</p>
+    <ol>
+      <li><b>固定ターゲット交差予測（<code>X → VAE@6000</code>）で基準を下回った点</b>: 分母を <code>VAE@6000</code> に揃えても、<code>Gs</code> の <code>512×8</code>（Zurich 未来 <code>k=256</code>: <code>-0.4862</code>）は <code>VAE@6000</code>（<code>-0.4957</code>）と <code>init-h@vae</code>（<code>-0.4922</code>）を下回っていました。同時に 256 トークン全体平均の分散比率が <code>3.9% → 11.9%</code> へ 3 倍に増え、同じ stack の <code>VAE@6000</code> を線形復元した <i>R</i><sup>2</sup> が <code>0.893 → 0.642</code> へ下がっていました。</li>
+      <li><b>学習タスクの不一致と予測器への負荷の偏り</b>: <code>Gs</code> は「間引いた 1 つの stack 内の部分欠損」しか解いておらず、評価で問われる「密な 0.8 秒 stack 全体から離れた密な stack を予測する」課題を一度も学習していませんでした。また、4 層の深い予測器が時間変化の計算を受け持ってしまっていました。</li>
+    </ol>
+    <p>そこで Stage 2 ではヒューリスティックを一切足さず、<b>学習課題だけを評価 3 本柱と 1 対 1 に対応させたアーム <code>G2</code></b>（密 2-stack の前向き外挿・後ろ向き外挿・全時刻空間穴埋め）と、薄い標準 ViT 予測器（<code>--pred-blocks 1</code>）に切り替えました。</p>
+  </div>
+</section>
+
+<section id="v2-g2" aria-labelledby="h-v2-g2">
+  <div class="sec-head"><div class="eyebrow">8 · 第 III 部（v2 本検証: アーム <code>G2</code>・<code>512×8</code>・PC-ALM）</div><h2 id="h-v2-g2">アーム <code>G2</code> による改善・<code>512×8</code> PC-ALM の等価性・アブレーション結果</h2></div>
+  <div class="prose">
+    <p>Stage 2（<code>v2s2</code>: 5 本）と最終検証 Stage 3（<code>v2s3</code>: 5 本）の計 10 本を全 5 ホスト・9 GPU で完走しました。すべて <code>HybridNorm</code>・標準 ViT 予測器・エンコーダ素出力（<code>h_fn</code> / <code>h_halves</code>）のまま、3 本柱・固定ターゲット交差予測・PC-ALM 学習曲線の 3 つの観点から結果を示します。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 7: アーム <code>G2</code> 全 10 本（<code>v2s2</code> + <code>v2s3</code>）の 3 本柱比較（Held-out Zurich、左ほど良い）</div>
+    <div class="dots" id="c-v2-g2-dots"></div>
+    <figcaption>左列: 柱 1 未来の自己予測和（<code>copy + clim</code>、破線 <code>VAE@6000 = -0.797</code>）、中列: 柱 2 過去の自己予測和（破線 <code>-0.804</code>）、右列: 柱 3 128 px 空間穴埋め <code>copy</code>（破線 <code>VAE@6000 = -0.658</code>、点線 参考 <code>pca = -0.724</code>）。全 10 本が <code>Gs</code> で頭打ちになっていた <code>-0.80</code> を大きく下回り、<code>512×8</code> 群は柱 3 でもすべての対照条件と参考 <code>pca</code> を上回っています。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">図 8: 固定ターゲット交差予測（<code>X[:, :k] → VAE@6000[:, :64]</code>、同一分母・低いほど良い）</div>
+    <div class="seg" id="ft-seg" role="group" aria-label="固定ターゲット評価条件切替">
+      <button type="button" data-key="zurich_future" aria-pressed="true">Held-out Zurich · 未来</button>
+      <button type="button" data-key="zurich_past" aria-pressed="false">Held-out Zurich · 過去</button>
+      <button type="button" data-key="val_future" aria-pressed="false">Val · 未来</button>
+      <button type="button" data-key="val_past" aria-pressed="false">Val · 過去</button>
+    </div>
+    <div class="dots" id="c-ft-dots"></div>
+    <figcaption>同じ <code>VAE@6000</code>（64 次元）をターゲットに固定し、各モデルの素出力 <code>h_fn</code>（上位 <code>k = 256</code> 次元）から予測した <code>log R_copy</code> と <code>log R_clim</code>。<code>Gs</code>（未達）とは対照的に、<b>アーム <code>G2</code> の全モデルが未来・過去・Val・Zurich のすべてで <code>VAE@6000</code> と <code>init-h@vae</code> を上回りました</b>。<code>pb=2 (256×4) → pb=1 (256×4) → pb=1 (512×8)</code> の順に単調に改善しています。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">表 2: v2 Stage 2 &amp; Stage 3（アーム <code>G2</code> 全 10 本）Held-out Zurich 総合結果表</div>
+    <div class="tablewrap"><table id="t-v2-g2"></table></div>
+    <figcaption>上段は基準・対照行（<code>pca</code> は参考表示のみ）、中段は Stage 2（<code>v2s2</code>）、下段は Stage 3（<code>v2s3</code>）です。固定ターゲット欄は標準 <code>t8c8</code> <code>VAE@6000</code> に対する <code>k=256</code> の <code>copy</code>（未来 / 過去）、括弧内は各 run 自身の <code>VAE@6000</code> に対する値です。</figcaption>
+  </figure>
+
+  <div class="prose" id="v2s3-analysis">
+    <h3><code>v2s3</code> 最終検証（5 本）から分かったこと</h3>
+    <ul>
+      <li><b>PC-ALM <code>512×8</code> の等価性（H5 実証）</b>: <code>v2g2-pc-hyb-pb1-s512</code>（141.0 分、スパイクゼロ）は、対応する BP 版 <code>v2g2-hyb-pb1-s512</code> に対し、柱 3 空間穴埋め <b><code>-0.763 / -0.253</code></b>（BP <code>-0.764 / -0.254</code>、<code>0.001</code> 差）、固定ターゲット Zurich 未来 <code>-0.5115</code>（BP <code>-0.5139</code>）・過去 <b><code>-0.5260</code></b>（BP <code>-0.5265</code>、<code>0.0005</code> 差）、<code>val_mse = 0.0072</code>（BP <code>0.0073</code>）とすべての指標でほぼ一致しました。</li>
+      <li><b><code>seed=2</code> 再現で最良値を更新（H3 実証）</b>: <code>v2g2-hyb-pb1-s512-s2</code> は柱 3 <b><code>-0.775 / -0.257</code></b>、自己予測和 <b><code>-0.881</code>（過去 <code>-0.893</code>）</b>、固定ターゲット未来 <b><code>-0.5208</code>・過去 <code>-0.5335</code></b> を記録し、<code>512×8</code> スケーリングの効果が seed に依存しないことを示しました。</li>
+      <li><b><code>--beta 2.0 × 512×8</code>（滑らかな潜在空間の効果）</b>: <code>v2g2-hyb-pb1-s512-b2</code> は自己予測 <code>clim</code>（<code>-0.471 / -0.473</code>）と和（<code>-0.868 / -0.879</code>）では <code>β=1.0</code> と同等以上の値を示した一方、柱 3（<code>-0.744 / -0.246</code>）と固定ターゲット（<code>-0.5093 / -0.5219</code>）では <code>β=1.0</code> が上回り、<code>512×8</code> 規模では <code>β=1.0</code> が最も均衡のとれた設定でした。</li>
+      <li><b><code>t16c32 × G2</code>（形状比較）</b>: 同じ <code>256×4</code> 規模で比べると、<code>v2g2-hyb-pb1-t16</code> は時間予測和（<code>-0.842 / -0.853</code> vs <code>t8c8</code> <code>-0.838 / -0.844</code>）・固定ターゲット（<code>-0.5095 / -0.5215</code> vs <code>-0.5082 / -0.5147</code>）・<code>c/pca</code>（<code>1.239</code> vs <code>1.301</code>）・<code>val_mse</code>（<code>0.0067</code>）のすべてで <code>t8c8</code> を上回りました。一方、柱 3 空間穴埋めは <code>16×16</code> パッチによる粗い <code>8×8</code> グリッドが影響し <code>-0.693 / -0.188</code>（<code>t8c8</code> <code>-0.713 / -0.206</code>）にとどまりました。</li>
+      <li><b><code>--pullback</code> アブレーション（動き情報の損失懸念を裏付け）</b>: <code>v2g2-hyb-pb1-pb</code> は画素感度の大きい軸を強調するため、静止空間の穴埋め（<code>-0.754 / -0.212</code>）と画素内容（<code>c/pca = 1.227</code>）は大きく上がりました。しかしその代償として、時間予測和が悪化し（<code>-0.838/-0.844 → -0.821/-0.826</code>）、実効ランクが縮小し（<code>18.1 → 14.0</code>）、自身の <code>--pullback VAE@6000</code> に対する固定ターゲット予測でも PA が VAE を下回りました（<code>-0.5288</code> vs <code>-0.5319</code>、過去 <code>-0.5208</code> vs <code>-0.5343</code>）。<b>「引き戻し計量は動きに重要な情報を損なう恐れがある」という懸念と一致し、純粋な <code>512×8</code> スケーリング（<code>--pullback</code> なし）が全 3 本柱と固定ターゲットのすべてで <code>--pullback</code> を上回りました。</b></li>
+    </ul>
+  </div>
+</section>
+
+<section id="curves" aria-labelledby="h-curves">
+  <div class="sec-head"><div class="eyebrow">9 · 学習曲線エクスプローラ</div><h2 id="h-curves">ELBO・PA 損失・検証推移・Held-out Zurich プローブ推移</h2></div>
+  <div class="prose">
+    <p>v1 から最新の <code>v2s6</code>（20k〜60k step 長距離学習）まで、7 つの実験グループの訓練ログ・検証指標・Zurich 線形プローブ推移を同じ画面で切り替えながら比較できます。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 9: 学習曲線エクスプローラ（ELBO・PA 損失・検証推移・Zurich プローブ推移）</div>
+    <div class="seg" id="curve-seg" role="group" aria-label="学習曲線グループ切替">
+      <button type="button" data-key="v2s6" aria-pressed="true">v2s6 長距離 (20k–60k)</button>
+      <button type="button" data-key="v2s5" aria-pressed="false">v2s5 規模拡大 (87M–1.02B)</button>
+      <button type="button" data-key="v2s4" aria-pressed="false">v2s4 精度・マスク (FP32/TF32/BF16)</button>
+      <button type="button" data-key="v2_512" aria-pressed="false">v2s2/s3 512×8 (PC vs BP)</button>
+      <button type="button" data-key="v2_256" aria-pressed="false">v2s2 256×4 (PC vs BP)</button>
+      <button type="button" data-key="v1_ds8" aria-pressed="false">v1 Ds (PC vs BP)</button>
+      <button type="button" data-key="v2_abl" aria-pressed="false">v2s3 アブレーション</button>
+    </div>
+    <div class="duo">
+      <div class="chart" id="c-curve-elbo"></div>
+      <div class="chart" id="c-curve-pa"></div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center">
+      <div class="seg" id="curve-val-seg" role="group" aria-label="検証指標切替">
+        <button type="button" data-key="val_rel" aria-pressed="true">検証: val_rel（相対誤差）</button>
+        <button type="button" data-key="val_mse" aria-pressed="false">val_mse</button>
+        <button type="button" data-key="rank" aria-pressed="false">実効ランク rank</button>
+      </div>
+      <div class="seg" id="curve-zur-seg" role="group" aria-label="Zurich 推移方向切替">
+        <button type="button" data-key="fut_clim" aria-pressed="true">Zurich: 未来 clim</button>
+        <button type="button" data-key="past_clim" aria-pressed="false">過去 clim</button>
+        <button type="button" data-key="fut_copy" aria-pressed="false">未来 copy</button>
+      </div>
+    </div>
+    <div class="duo">
+      <div class="chart" id="c-curve-val"></div>
+      <div class="chart" id="c-curve-zur"></div>
+    </div>
+    <p class="small muted" id="curve-zur-note"></p>
+    <figcaption>訓練ログ（<code>train.jsonl</code>）の 1 段目 ELBO・2 段目 PA 損失に加え、<code>val.jsonl</code> の検証指標（<code>val_rel</code>・<code>val_mse</code>・実効ランク <code>rank</code>）およびチェックポイントごとの Held-out Zurich 線形プローブ推移を表示します。<code>val_rel</code> と <code>val_mse</code> は初期化直後（step 0）の大きな値（約 6,500〜152,000 / 約 0.34）を除き、学習開始後（step &gt; 0）の収束推移を見やすくしています。右下パネルの破線は <code>VAE@final</code> です。グラフ上をホバーすると各ステップの値が表示されます。</figcaption>
+  </figure>
+</section>
+
+<section id="v2-s45" aria-labelledby="h-v2-s45">
+  <div class="sec-head"><div class="eyebrow">10 · 第 IV 部（v2s4・v2s5）</div><h2 id="h-v2-s45"><code>v2s4</code>（固定長マスク入力と精度比較）と <code>v2s5</code>（<code>--compile</code> と 1.02B 規模拡大）</h2></div>
+  <div class="prose">
+    <p><code>v2s3</code> までと同じ <code>HybridNorm + G2 + t8c8 + pred_blocks=1</code> の構成を基準に、<code>v2s4</code>（5 本）ではエンコーダへ固定長トークン列を渡す <code>--enc-mask-token</code> と数値精度（<code>fp32</code> / <code>tf32</code> / <code>bf16</code>）を BP・PC-ALM の両方で検証しました。続く <code>v2s5</code>（5 本）では <code>--enc-mask-token + bf16 + --compile</code> を使い、バッチサイズを下げながらモデル規模を <code>87M</code>（<code>768×12</code>）・<code>304M</code>（<code>1024×24</code>）・<code>631M</code>（<code>1280×32</code>）・<code>1.02B</code>（<code>1536×36</code>）まで引き上げました。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 10: <code>v2s4</code>〜<code>v2s6</code> の 3 本柱比較（Held-out Zurich、素出力 <code>h_fn</code> / <code>h_halves</code>、左ほど良い）</div>
+    <div class="dots" id="c-v2-s45-dots"></div>
+    <figcaption>比較基準として <code>VAE@6000</code>・<code>init-h</code>・参考 <code>pca</code> と <code>v2s3 512×8</code>（26.5M）を上に並べました。<code>v2s4</code> の <code>--enc-mask-token</code> から <code>v2s5/s6</code> の長距離学習（<code>304M@50k</code> で和 <code>-1.003</code>、<code>26.5M@60k</code> で柱 3 <code>-0.929</code>）へと進むにつれ、性能が段階的に大きく伸びています。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">図 11: <code>v2s4</code>〜<code>v2s6</code> 固定ターゲット交差予測（<code>X[:, :256] → VAE@6000[:, :64]</code>、左ほど良い）</div>
+    <div class="seg" id="ft-s45-seg" role="group" aria-label="v2s4〜v2s6 固定ターゲット条件切替">
+      <button type="button" data-key="zurich_future" aria-pressed="true">Held-out Zurich · 未来</button>
+      <button type="button" data-key="zurich_past" aria-pressed="false">Held-out Zurich · 過去</button>
+      <button type="button" data-key="val_future" aria-pressed="false">Val · 未来</button>
+      <button type="button" data-key="val_past" aria-pressed="false">Val · 過去</button>
+    </div>
+    <div class="dots" id="c-ft-s45-dots"></div>
+    <p class="small muted" id="ft-s45-note"></p>
+    <figcaption>全モデルを共通の分母（標準 <code>t8c8 VAE@6000</code> の上位 64 次元）で直接比較しています。<code>v2s4</code> の <code>--enc-mask-token</code> から <code>v2s5 304M@12k</code>（<code>-0.5479</code>）、<code>v2s6 304M@50k</code>（<code>-0.5547</code>）・<code>1.02B@20k</code>（<code>-0.5732</code>）にかけて、モデル規模と訓練量に応じて予測誤差が一貫して減少しています。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">表 3: 計算速度・高速化倍率・Peak VRAM の推移（<code>v2s3</code> FP32 → <code>v2s4</code> BF16 → <code>v2s5/s6</code> <code>--compile</code> 1.02B）</div>
+    <div class="tablewrap"><table id="t-v2-perf"></table></div>
+    <figcaption><code>D.curves[*].perf</code> から集計した学習時間・<code>ms/step</code>・Peak VRAM（GiB）です。対 FP32 速度比は、BP 系では <code>v2s3/s2</code> BP <code>512×8</code>（FP32 eager: <code>959.9 ms/step</code>）、PC-ALM 系では <code>v2s3</code> PC-ALM <code>512×8</code>（FP32 eager: <code>1410.0 ms/step</code>）を基準に比較しています。なお <code>v2s5/s6</code> の <code>87M</code>・<code>304M</code>・<code>631M</code>・<code>1.02B</code> は大規模化のため <code>B=64</code> または <code>B=32</code> で測定しています。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">表 4: <code>v2s4</code>・<code>v2s5</code> 全 10 本の 3 本柱・固定ターゲット・検証指標まとめ</div>
+    <div class="tablewrap"><table id="t-v2-s45"></table></div>
+    <figcaption>固定ターゲット欄は標準 <code>t8c8 VAE@6000</code> に対する <code>k=256</code> の <code>copy</code>（Zurich 未来 / 過去）です。</figcaption>
+  </figure>
+
+  <div class="prose" id="v2s45-analysis">
+    <h3><code>v2s4</code>・<code>v2s5</code> から分かったこと</h3>
+    <ul>
+      <li><b><code>--enc-mask-token</code> による表現改善</b>: エンコーダへ常に固定長トークン列を渡すことで、<code>v2s4</code> の柱 3 空間穴埋めは <code>-0.756/-0.250</code>（<code>v2s4-bp-tf32</code>）から <b><code>-0.812/-0.268</code></b>（<code>v2s4-bp-mt-bf16</code>）へ向上しました。固定ターゲット交差予測（Zurich 未来）も <code>-0.5119</code> から <b><code>-0.5218〜-0.5229</code></b> へ改善しています。</li>
+      <li><b><code>bf16</code> と <code>fp32</code> の精度一致および高速化</b>: <code>v2s4-bp-mt-bf16</code> は <code>v2s4-bp-mt-fp32</code> と柱 2 和（ともに <code>-0.905〜-0.906</code>）・固定ターゲット（<code>-0.5218/-0.5282</code> vs <code>-0.5224/-0.5283</code>）・<code>val_mse</code>（<code>0.0073</code>）で一致しました。BP では <code>908.9 → 364.7 ms/step</code> の <b><code>2.49×</code></b> 高速化（VRAM <code>17.55 → 10.45 GiB</code>、約 40% 削減）、PC-ALM でも <code>TF32</code> 比で <code>1349.0 → 709.2 ms/step</code> の <b><code>1.90×</code></b> 高速化（VRAM <code>21.26 → 12.14 GiB</code>、約 43% 削減）を達成しました。PC-ALM 版の <code>v2s4-pc-mt-bf16</code> も固定ターゲットで <code>-0.5229/-0.5281</code> を記録し、BP と同等です。</li>
+      <li><b>単一 24 GiB GPU 上での <code>1.02B</code> 規模到達</b>: <code>v2s5</code> では <code>--compile + bf16</code> と <code>--micro-batch 16</code> により、最大 <b><code>1.02B</code>（<code>1536×36</code>）</b> モデルを単一の RTX 4090 上で Peak VRAM <b><code>20.14 GiB</code></b> に収めて学習できました。</li>
+      <li><b><code>6k@B=32</code> の学習量不足と <code>12k</code> での伸長</b>: <code>B=32</code> で 6,000 step 回した 3 本（<code>1.02B</code>・<code>631M</code>・<code>PC-ALM 304M</code>）の総サンプル数は 192,000 件で、<code>v2s4</code>（<code>B=128 × 6k = 768,000</code> 件）の 1/4 にとどまります。そのため 6k 時点では検証相対誤差が <code>val_rel = 0.871〜0.875</code> にとどまり、まだ学習途上にありました。一方、ステップ数を 12k へ延ばすと <b><code>304M@12k</code>（<code>B=32</code>）</b> は <b><code>val_rel = 0.8375</code>・柱 3 <code>-0.859 / -0.342</code></b>、<b><code>87M@12k</code>（<code>B=64</code>、768,000 件）</b> は <b><code>val_rel = 0.8224</code>・自己予測和 <code>-0.951 / -0.955</code></b> まで伸び、ステップ数の不足が主要因であることを裏付けました。</li>
+    </ul>
+  </div>
+</section>
+
+<section id="v2-s6" aria-labelledby="h-v2-s6">
+  <div class="sec-head"><div class="eyebrow">11 · 第 V 部（v2s6: 長距離学習・確定）</div><h2 id="h-v2-s6"><code>v2s6</code>（20k〜60k step 長距離学習）による規模則と収束到達点</h2></div>
+  <div class="prose">
+    <p><code>v2s5</code> で確認した学習量不足を解消するため、<code>v2s6</code>（5 本）では <code>--enc-mask-token + bf16 + --compile + --warmup 2000</code> の条件下で、<code>1.02B</code>（20k）・<code>304M</code>（50k）・<code>87M</code>（60k）・<code>26.5M</code>（BP 60k / PC-ALM 30k）の長期学習を実行し、全 5 本について訓練・3 本柱評価・固定ターゲット交差予測を完了しました。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">表 5: <code>v2s6</code> 長距離学習（20k〜60k step）の最終結果・3 本柱・固定ターゲット・Zurich 推移</div>
+    <div class="tablewrap"><table id="t-v2-s6"></table></div>
+    <figcaption>訓練ログ・Held-out Zurich 3 本柱（柱 1 未来・柱 2 過去・柱 3 空間穴埋め）・標準 <code>t8c8 VAE@6000</code> 宛の固定ターゲット交差予測（<code>k=256</code> 未来 / 過去・同一 stack <i>R</i><sup>2</sup>）をまとめた最終結果です。</figcaption>
+  </figure>
+
+  <div class="prose" id="v2s6-summary"></div>
+</section>
+
+<section id="verdict" aria-labelledby="h-verdict">
+  <div class="sec-head"><div class="eyebrow">12 · 仮説の総合判定と課題</div><h2 id="h-verdict">事前設定した仮説（H1〜H6）の判定と今後の課題</h2></div>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>仮説</th><th>検証内容</th><th>判定</th><th>根拠（実測サマリ）</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><b>H1</b></td>
+          <td>汎化時空間マスク（未来・過去・全時刻空間穴埋め、中間時刻補間なし）が 3 本柱すべてを向上させるか</td>
+          <td><span class="chip ok">支持（G2）</span></td>
+          <td>間引いた単一 stack の <code>Gs</code> では cross-stack 予測が未達だったが、密 2-stack の <code>G2</code> へ変更したことで 3 本柱・自己予測和・固定ターゲットのすべてで全対照を上回った。</td>
+        </tr>
+        <tr>
+          <td><b>H2</b></td>
+          <td><code>LayerScale</code> を外しても原則に基づく正規化で安定かつ高性能に学習できるか</td>
+          <td><span class="chip ok">支持</span></td>
+          <td><code>HybridNorm</code>（NeurIPS 2025）が <code>Peri-LN</code>・<code>Pre-LN</code>・<code>Pre-QK</code> を全指標で上回り、<code>256×4</code>・<code>512×8</code>・<code>1.02B</code> までスパイクゼロで収束。</td>
+        </tr>
+        <tr>
+          <td><b>H3</b></td>
+          <td>ヒューリスティックなしで、エンコーダ規模拡大（<code>256×4 → 512×8 → 1.02B</code>）により性能が伸びるか</td>
+          <td><span class="chip ok">支持</span></td>
+          <td><code>256×4 → 512×8</code>（<code>v2s2/s3</code>）に続き、<code>v2s6</code> で <code>304M@50k</code> が自己予測和 <code>-1.003</code>、<code>1.02B@20k</code> が固定ターゲット未来 <b><code>-0.5732</code></b>・<i>R</i><sup>2</sup> = <b><code>0.597</code></b> を達成し、大規模モデルの明確な優位を確認した。</td>
+        </tr>
+        <tr>
+          <td><b>H4</b></td>
+          <td>VAE の <code>--beta</code>・形状（<code>t8c8</code> vs <code>t16c32</code>）・<code>--pullback</code> の影響を切分けられるか</td>
+          <td><span class="chip ok">検証完了</span></td>
+          <td><code>512×8</code> では <code>β=1.0</code> が最良。<code>t16c32</code> は <code>G2</code> の時間予測で <code>t8c8 (256×4)</code> を上回り、<code>t8c8</code> は空間パッチの細かさで柱 3 に有利。<code>--pullback</code> は空間穴埋めを上げる反面、時間和・実効ランク・対自身 VAE 固定ターゲットを悪化させた。</td>
+        </tr>
+        <tr>
+          <td><b>H5</b></td>
+          <td>厳密局所・非同期 PC-ALM（<code>mujou.pc</code>）が v2 の <code>G2</code>・<code>512×8</code>・<code>BF16</code> でも BP と同等か</td>
+          <td><span class="chip ok">支持</span></td>
+          <td><code>256×4</code>（<code>v2s2</code>）、<code>512×8</code>（<code>v2s3</code>: 柱 3 <code>-0.763/-0.253</code> vs <code>-0.764/-0.254</code>）、<code>MT+BF16</code>（<code>v2s4</code>: 固定ターゲット <code>-0.5229/-0.5281</code> vs <code>-0.5218/-0.5282</code>）、および 30k 長期（<code>v2s6-pc-s512-30k</code>: 柱 3 <code>-0.890/-0.457</code>）のすべてで安定して一致した。</td>
+        </tr>
+        <tr>
+          <td><b>H6</b></td>
+          <td><code>--enc-mask-token + bf16 + --compile</code> と長距離学習（<code>12k〜60k</code>）が精度と計算効率をさらに伸ばすか</td>
+          <td id="h6-chip-cell"><span class="chip ok">支持（v2s4〜v2s6）</span></td>
+          <td id="h6-evidence-cell"><code>v2s4</code> では <code>MT+BF16</code> により柱 3 <code>-0.812/-0.268</code> と BP <code>2.49×</code> 高速化を達成。さらに <code>v2s6</code> で <code>304M@50k</code> が自己予測和 <code>-1.003</code>、<code>26.5M@60k</code> が柱 3 <code>-0.929/-0.501</code>、<code>1.02B@20k</code> が固定ターゲット <code>-0.5732</code>（<i>R</i><sup>2</sup> = <code>0.597</code>）に達し、高速化と長期訓練の相乗効果を実証した。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="prose">
+    <h3>残る課題と次の展開</h3>
+    <ul>
+      <li><b>自己予測 <code>copy</code> 指標の AR(1) 構造と評価設計</b>: 素出力 <code>h_fn</code> が高周波ノイズを除去するほど自己予測 <code>copy</code> 単体は AR(1) 下界に近づきます。<code>v2s5〜v2s6</code> の検証を踏まえ、「固定ターゲット交差予測（<code>X → VAE@6000</code>）」や「128 px 空間穴埋め・下流プローブ」を主指標として運用するのが妥当と結論づけました。</li>
+      <li><b><code>minGRU</code> 評価データの拡張</b>: 現行の 1 動画検証セットでは L1〜L3 すべて <code>best = 0</code>（線形初期化）に戻るため、非線型ダイナミクスの差を測るには検証動画の多様化や正則化調整が必要です。</li>
+      <li><b>次期展開：単一ストリームのオンライン継続学習への接続</b>: 一連の実験では i.i.d. バッチ上で <code>HybridNorm + G2 + --enc-mask-token + bf16 + --compile</code> および 3 ノード PC-ALM の有効性と規模則を確立しました。次の段階では V0〜V17 のストリーム VAE の知見（<code>StackedTourFrames</code> の単一ストリーム / <code>chunk c=10</code>・時定数 optimizer）をもとに、因果 FIFO バッファから学ぶオンライン継続学習 <code>VAE → PA</code> へ進みます。</li>
+    </ul>
+  </div>
+</section>
+
+<section id="repro" aria-labelledby="h-repro">
+  <div class="sec-head"><div class="eyebrow">付録 · 再現性と参照</div><h2 id="h-repro">実行環境・主要ファイル・再生成コマンド</h2></div>
+  <div class="prose">
+    <ul>
+      <li><b>計画書</b>: <code>exp/vision/plans/vae-pa.md</code>（v1）、<code>exp/vision/plans/vae-pa-v2.md</code>（v2）</li>
+      <li><b>結果数値の記録</b>: <code>exp/vision/results/vae_pa/README.md</code></li>
+      <li><b>実装</b>: <code>exp/vision/tok_vae.py</code>、<code>exp/vision/pa.py</code>、<code>exp/vision/pa_pc.py</code>、<code>exp/vision/results/vae_pa/worker.py</code>、<code>eval_v2_pillars.py</code>、<code>judge_v2.py</code>、<code>diag_v2_ft.py</code></li>
+      <li><b>mujou submodule SHA</b>: <code>2590bc13b5e6be91edb2d99b4abff037562a4ad3</code>（無改変） / <b>128 px データ版</b>: <code>5e80d07769f5</code></li>
+      <li><b>NAS ログ</b>: <code>/nas/geson/mujou-exp/runs/vae-pa{,-p2,-p2b,-p2c,-p2d,-p3,-p3-t16,-v2-s1a,-v2-s1b,-v2-s2,-v2-s3,-v2-s4,-v2-s5,-v2-s6}</code></li>
+    </ul>
+  </div>
+  <pre class="cmd"># v2 Stage 4〜6 の初期化・3 本柱評価・判定・固定ターゲット診断
+python -m exp.vision.results.vae_pa.worker init --root /nas/geson/mujou-exp/runs/vae-pa-v2-s6 --preset v2s6
+python -m exp.vision.results.vae_pa.eval_v2_pillars --root /nas/geson/mujou-exp/runs/vae-pa-v2-s6 --host std-00 --gpu 0
+python -m exp.vision.results.vae_pa.judge_v2 --root /nas/geson/mujou-exp/runs/vae-pa-v2-s6 --set zurich
+
+# この HTML レポートの再生成（NAS 上でデータ抽出 → ローカルで描画）
+python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs --extract-only /tmp/vae_pa_data.json
+uv run python -m exp.vision.report.build_vae_pa --data /tmp/vae_pa_data.json</pre>
+</section>
+</main>
+
+<div id="tip" hidden></div>
+<script type="application/json" id="data">/*__DATA__*/</script>
+<script>
+(() => {
+  const D = JSON.parse(document.getElementById('data').textContent);
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, parent) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, v);
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+  const fmt = (x, d = 3) => (x == null || Number.isNaN(x)) ? '—' : Number(x).toFixed(d);
+
+  // Theme toggle
+  const rootEl = document.documentElement;
+  document.getElementById('theme-toggle').addEventListener('click', () => {
+    const cur = rootEl.getAttribute('data-theme');
+    const sysDark = matchMedia('(prefers-color-scheme: dark)').matches;
+    const next = cur ? (cur === 'dark' ? 'light' : 'dark') : (sysDark ? 'light' : 'dark');
+    rootEl.setAttribute('data-theme', next);
+  });
+
+  // Tooltip
+  const tip = document.getElementById('tip');
+  const showTip = (ev, html) => {
+    tip.innerHTML = html;
+    tip.hidden = false;
+    const pad = 12;
+    let x = ev.clientX + pad, y = ev.clientY + pad;
+    const r = tip.getBoundingClientRect();
+    if (x + r.width > innerWidth - 8) x = Math.max(8, ev.clientX - r.width - pad);
+    if (y + r.height > innerHeight - 8) y = Math.max(8, ev.clientY - r.height - pad);
+    tip.style.left = x + 'px';
+    tip.style.top = y + 'px';
+  };
+  const hideTip = () => { tip.hidden = true; };
+
+  function segment(groupEl, onSelect) {
+    const btns = [...groupEl.querySelectorAll('button')];
+    btns.forEach(b => b.addEventListener('click', () => {
+      btns.forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+      onSelect(b.dataset.key);
+    }));
+  }
+
+  // ---- Generic SVG Line Chart ----
+  function lineChart(host, opts) {
+    host.innerHTML = '';
+    if (opts.legend) {
+      const lg = document.createElement('div');
+      lg.className = 'legend';
+      for (const s of opts.legend) {
+        const sp = document.createElement('span');
+        sp.innerHTML = `<svg viewBox="0 0 22 10"><line x1="0" y1="5" x2="22" y2="5" stroke="${s.color}" stroke-width="${s.width || 2.2}" ${s.dash ? `stroke-dasharray="${s.dash}"` : ''}/></svg>${s.label}`;
+        lg.appendChild(sp);
+      }
+      host.appendChild(lg);
+    }
+    const W = opts.width || 440, H = opts.height || 245;
+    const m = {t: 18, r: 16, b: 36, l: 48};
+    const iw = W - m.l - m.r, ih = H - m.t - m.b;
+    const svg = el('svg', {viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': opts.aria || ''}, host);
+    const xMap = x => m.l + (x - opts.xmin) / (opts.xmax - opts.xmin) * iw;
+    const yMap = y => m.t + (1 - (y - opts.ymin) / (opts.ymax - opts.ymin)) * ih;
+
+    for (const yt of opts.yticks) {
+      const y = yMap(yt);
+      el('line', {x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: 'var(--grid)'}, svg);
+      const t = el('text', {x: m.l - 7, y: y + 4, 'text-anchor': 'end', 'font-size': 10.5}, svg);
+      t.textContent = opts.yfmt ? opts.yfmt(yt) : String(yt);
+    }
+    for (const xt of opts.xticks) {
+      const x = xMap(xt);
+      el('line', {x1: x, x2: x, y1: m.t, y2: m.t + ih, stroke: 'var(--grid)'}, svg);
+      const t = el('text', {x, y: m.t + ih + 16, 'text-anchor': 'middle', 'font-size': 10.5}, svg);
+      t.textContent = opts.xfmt ? opts.xfmt(xt) : String(xt);
+    }
+    el('rect', {x: m.l, y: m.t, width: iw, height: ih, fill: 'none', stroke: 'var(--rule)'}, svg);
+    if (opts.refs) {
+      for (const rf of opts.refs) {
+        if (rf.y == null || rf.y < opts.ymin || rf.y > opts.ymax) continue;
+        const ry = yMap(rf.y);
+        el('line', {
+          x1: m.l, x2: W - m.r, y1: ry, y2: ry,
+          stroke: rf.color || 'var(--ink-3)', 'stroke-width': 1.4,
+          'stroke-dasharray': rf.dash || '4 3', opacity: 0.85
+        }, svg);
+        if (rf.label) {
+          const lb = el('text', {x: W - m.r - 4, y: ry - 4, 'text-anchor': 'end', 'font-size': 9.5, fill: rf.color || 'var(--ink-3)'}, svg);
+          lb.textContent = rf.label;
+        }
+      }
+    }
+    if (opts.ylabel) {
+      const yl = el('text', {x: 6, y: 13, 'font-size': 11, class: 'lbl'}, svg);
+      yl.textContent = opts.ylabel;
+    }
+    if (opts.xlabel) {
+      const xl = el('text', {x: W - m.r, y: H - 3, 'text-anchor': 'end', 'font-size': 11, class: 'lbl'}, svg);
+      xl.textContent = opts.xlabel;
+    }
+    for (const s of opts.series) {
+      const pts = [];
+      for (let i = 0; i < s.xs.length; i++) {
+        if (s.ys[i] == null) continue;
+        const px = xMap(s.xs[i]), py = yMap(s.ys[i]);
+        pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
+      }
+      if (pts.length) {
+        el('polyline', {
+          points: pts.join(' '), fill: 'none', stroke: s.color,
+          'stroke-width': s.width || 2.1, 'stroke-dasharray': s.dash || '', opacity: s.opacity || 1
+        }, svg);
+      }
+      if (opts.dots) {
+        for (let i = 0; i < s.xs.length; i++) {
+          if (s.ys[i] == null) continue;
+          el('circle', {
+            cx: xMap(s.xs[i]).toFixed(1), cy: yMap(s.ys[i]).toFixed(1),
+            r: 3.1, fill: s.color, stroke: 'var(--panel)', 'stroke-width': 1.1, opacity: s.opacity || 1
+          }, svg);
+        }
+      }
+    }
+    const cross = el('line', {x1: 0, x2: 0, y1: m.t, y2: m.t + ih, stroke: 'var(--ink-3)', 'stroke-dasharray': '3 3', visibility: 'hidden'}, svg);
+    const hit = el('rect', {x: m.l, y: m.t, width: iw, height: ih, fill: 'transparent'}, svg);
+    const refXs = [...new Set(opts.series.flatMap(s => s.xs))].sort((a, b) => a - b);
+    const snapTol = (opts.xmax - opts.xmin) * 0.035;
+    hit.addEventListener('pointermove', ev => {
+      if (!refXs.length) return;
+      const rc = svg.getBoundingClientRect();
+      const px = (ev.clientX - rc.left) / rc.width * W;
+      let bi = 0, bd = Infinity;
+      for (let i = 0; i < refXs.length; i++) {
+        const d = Math.abs(xMap(refXs[i]) - px);
+        if (d < bd) { bd = d; bi = i; }
+      }
+      const xv = refXs[bi];
+      const cx = xMap(xv);
+      cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('visibility', 'visible');
+      const lines = [`<b>step ${xv}</b>`];
+      for (const s of opts.series) {
+        if (!s.xs.length || xv > s.xs[s.xs.length - 1] + 1e-9) continue;
+        let si = -1, sbd = Infinity;
+        for (let i = 0; i < s.xs.length; i++) {
+          if (s.ys[i] == null) continue;
+          const d = Math.abs(s.xs[i] - xv);
+          if (d < sbd) { sbd = d; si = i; }
+        }
+        if (si >= 0 && sbd <= snapTol) {
+          lines.push(`<span style="color:${s.color}">●</span> ${s.label}: ${fmt(s.ys[si], opts.digits ?? 3)}`);
+        }
+      }
+      showTip(ev, lines.join('<br>'));
+    });
+    hit.addEventListener('pointerleave', () => { cross.setAttribute('visibility', 'hidden'); hideTip(); });
+  }
+
+  // ---- Reusable Dot Plot (2 or 3 columns) ----
+  function renderDots(host, groups, axes) {
+    host.innerHTML = '';
+    const twoCls = axes.length === 2 ? ' two' : '';
+    const head = document.createElement('div');
+    head.className = 'row head' + twoCls;
+    head.innerHTML = '<div></div>' + axes.map(a => {
+      const ticks = a.ticks.map(t => `<span style="left:${((t - a.min) / (a.max - a.min) * 100).toFixed(1)}%">${t}</span>`).join('');
+      return `<div class="axis"><span class="t">${a.title}</span>${ticks}</div>`;
+    }).join('');
+    host.appendChild(head);
+
+    for (const [gname, rows] of groups) {
+      if (gname) {
+        const gr = document.createElement('div');
+        gr.className = 'row group' + twoCls;
+        gr.innerHTML = `<span>${gname}</span>`;
+        host.appendChild(gr);
+      }
+      for (const r of rows) {
+        const row = document.createElement('div');
+        row.className = 'row' + twoCls;
+        const nm = document.createElement('div');
+        nm.className = 'name';
+        nm.innerHTML = r.label;
+        row.appendChild(nm);
+        axes.forEach((a, i) => {
+          const tr = document.createElement('div');
+          tr.className = 'track';
+          if (a.ref != null) {
+            const rf = document.createElement('div');
+            rf.className = 'ref';
+            rf.style.left = ((a.ref - a.min) / (a.max - a.min) * 100) + '%';
+            tr.appendChild(rf);
+          }
+          if (a.ref2 != null) {
+            const rf2 = document.createElement('div');
+            rf2.className = 'ref2';
+            rf2.style.left = ((a.ref2 - a.min) / (a.max - a.min) * 100) + '%';
+            tr.appendChild(rf2);
+          }
+          for (const pt of r.pts[i]) {
+            if (pt.v == null) continue;
+            const pct = Math.max(0, Math.min(100, (pt.v - a.min) / (a.max - a.min) * 100));
+            const dot = document.createElement('div');
+            dot.className = 'dot' + (pt.hollow ? ' hollow' : '') + (pt.sq ? ' sq' : '');
+            dot.style.left = pct + '%';
+            dot.style.setProperty('--c', pt.color);
+            dot.addEventListener('pointerenter', ev => showTip(ev, `${pt.tip}: <b>${fmt(pt.v, pt.d ?? 3)}</b>`));
+            dot.addEventListener('pointerleave', hideTip);
+            tr.appendChild(dot);
+          }
+          row.appendChild(tr);
+        });
+        host.appendChild(row);
+      }
+    }
+  }
+
+  // ---- Fig 1: 3-Node PC-ALM Architecture Diagram ----
+  {
+    const svg = document.getElementById('d-arch');
+    const defs = el('defs', {}, svg);
+    const mk = (id, color) => {
+      const m = el('marker', {id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse'}, defs);
+      el('path', {d: 'M0,0 L10,5 L0,10 z', fill: color}, m);
+    };
+    mk('a-g', 'var(--ink-3)'); mk('a-pc', 'var(--s1)'); mk('a-out', 'var(--s4)');
+
+    const box = (x, y, w, h, fill, stroke, title, sub1, sub2) => {
+      el('rect', {x, y, width: w, height: h, rx: 7, fill, stroke, 'stroke-width': 1.4}, svg);
+      let t = el('text', {x: x + w / 2, y: y + 24, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 13}, svg); t.textContent = title;
+      if (sub1) { t = el('text', {x: x + w / 2, y: y + 43, 'text-anchor': 'middle', 'font-size': 11, class: 'sub'}, svg); t.textContent = sub1; }
+      if (sub2) { t = el('text', {x: x + w / 2, y: y + 61, 'text-anchor': 'middle', 'font-size': 10.5, class: 'm'}, svg); t.textContent = sub2; }
+    };
+    box(10, 36, 114, 78, 'var(--n-in)', 'var(--ink-3)', '入力 2-stack', '128×128 × 8 枚', '現在 & ±Δ 秒');
+    box(156, 26, 182, 98, 'var(--n-vae)', 'var(--s3)', 'VAENode（1 段目）', '滑らかな潜在空間（ノイズ除去）', 'ELBO のみ・局所更新');
+    box(406, 26, 182, 98, 'var(--n-enc)', 'var(--s1)', 'PAEncoderNode', 'HybridNorm ViT (512×8)', 'LayerScale なし・上流 credit 0');
+    box(650, 26, 180, 98, 'var(--n-pred)', 'var(--s2)', 'PAPredictorNode', '標準 ViT (pred-blocks 1)', '未来・過去・空間マスク予測');
+
+    el('line', {x1: 124, x2: 153, y1: 75, y2: 75, stroke: 'var(--ink-3)', 'stroke-width': 1.6, 'marker-end': 'url(#a-g)'}, svg);
+    el('line', {x1: 338, x2: 403, y1: 66, y2: 66, stroke: 'var(--s3)', 'stroke-width': 1.8, 'marker-end': 'url(#a-g)'}, svg);
+    let t = el('text', {x: 371, y: 56, 'text-anchor': 'middle', 'font-size': 10.5, class: 'm'}, svg); t.textContent = 'detach(μ)';
+    t = el('text', {x: 371, y: 84, 'text-anchor': 'middle', 'font-size': 10, fill: 'var(--bad)'}, svg); t.textContent = '勾配・credit 遮断';
+
+    el('line', {x1: 588, x2: 647, y1: 60, y2: 60, stroke: 'var(--s1)', 'stroke-width': 2, 'marker-end': 'url(#a-pc)'}, svg);
+    el('line', {x1: 650, x2: 591, y1: 86, y2: 86, stroke: 'var(--s1)', 'stroke-width': 2, 'stroke-dasharray': '5 3', 'marker-end': 'url(#a-pc)'}, svg);
+    t = el('text', {x: 619, y: 50, 'text-anchor': 'middle', 'font-size': 10.5, class: 'm'}, svg); t.textContent = 'r（活動）';
+    t = el('text', {x: 619, y: 104, 'text-anchor': 'middle', 'font-size': 10.5, fill: 'var(--s1)'}, svg); t.textContent = 'PC-ALM credit';
+
+    el('path', {d: 'M247,26 L247,11 L740,11 L740,23', fill: 'none', stroke: 'var(--ink-3)', 'stroke-width': 1.2, 'stroke-dasharray': '4 3', 'marker-end': 'url(#a-g)'}, svg);
+    t = el('text', {x: 493, y: 9, 'text-anchor': 'middle', 'font-size': 10, class: 'm'}, svg); t.textContent = 'ターゲット潜在トークン y（勾配遮断済み）';
+
+    el('line', {x1: 497, x2: 497, y1: 124, y2: 152, stroke: 'var(--s4)', 'stroke-width': 1.6, 'stroke-dasharray': '4 3', 'marker-end': 'url(#a-out)'}, svg);
+    box(250, 155, 494, 58, 'var(--n-out)', 'var(--s4)', 'v2 評価読み出し: エンコーダ素出力 h_fn / h_halves（予測器は外す）', '柱 1 未来予測 ・ 柱 2 過去予測 ・ 柱 3 128 px 空間穴埋め ・ 固定ターゲット X → VAE@6000', '');
+    t = el('text', {x: 420, y: 234, 'text-anchor': 'middle', 'font-size': 11.2, class: 'sub'}, svg);
+    t.textContent = 'ノード間 .backward() ゼロ・グローバル同期ゼロ（EMA / SIGReg なし）';
+  }
+
+  // ---- Fig 2: HybridNorm & G2 Masking Diagram ----
+  {
+    const svg = document.getElementById('d-v2-design');
+    // Left panel: HybridNorm
+    el('rect', {x: 8, y: 10, width: 392, height: 230, rx: 8, fill: 'var(--bg)', stroke: 'var(--rule)'}, svg);
+    let t = el('text', {x: 24, y: 34, 'font-weight': 700, 'font-size': 13}, svg);
+    t.textContent = '原則的正規化: HybridNorm（NeurIPS 2025）';
+    const blk = (x, y, w, h, fill, stroke, txt) => {
+      el('rect', {x, y, width: w, height: h, rx: 5, fill, stroke, 'stroke-width': 1.3}, svg);
+      const tx = el('text', {x: x + w / 2, y: y + h / 2 + 4, 'text-anchor': 'middle', 'font-size': 11}, svg);
+      tx.textContent = txt;
+    };
+    blk(32, 52, 160, 32, 'var(--n-enc)', 'var(--s1)', 'QK-Norm + Attention');
+    blk(212, 52, 166, 32, 'var(--panel)', 'var(--rule)', 'x ← x + Attn(x)');
+    blk(32, 102, 160, 32, 'var(--n-pred)', 'var(--s2)', 'FFN (MLP)');
+    blk(212, 102, 166, 32, 'var(--n-vae)', 'var(--s3)', 'Post-LN: LN(x + FFN(x))');
+    el('line', {x1: 192, x2: 212, y1: 68, y2: 68, stroke: 'var(--ink-3)', 'stroke-width': 1.4}, svg);
+    el('line', {x1: 192, x2: 212, y1: 118, y2: 118, stroke: 'var(--ink-3)', 'stroke-width': 1.4}, svg);
+    t = el('text', {x: 24, y: 164, 'font-size': 11, class: 'sub'}, svg); t.textContent = '・Pre-LN より表現力が高く、Post-LN の発散を QK-Norm で防止';
+    t = el('text', {x: 24, y: 186, 'font-size': 11, class: 'sub'}, svg); t.textContent = '・LayerScale なしで 256×4・512×8 ともスパイクゼロ収束';
+    t = el('text', {x: 24, y: 208, 'font-size': 11, fill: 'var(--s1)', 'font-weight': 700}, svg); t.textContent = '・v2s1a で Peri-LN / Pre-LN / Pre-QK を全指標で上回り採用';
+
+    // Right panel: G2 3-way mask
+    el('rect', {x: 416, y: 10, width: 416, height: 230, rx: 8, fill: 'var(--bg)', stroke: 'var(--s1)', 'stroke-width': 1.3}, svg);
+    t = el('text', {x: 432, y: 34, 'font-weight': 700, 'font-size': 13, fill: 'var(--s1)'}, svg);
+    t.textContent = 'アーム G2: 評価 3 本柱と 1 対 1 の密 2-stack 予測';
+    const rows = [
+      [52,  '1/3 未来外挿 (+Δ)', '現在 0.8s (可視)', 'var(--n-enc)', 'var(--s1)', '未来 +Δ (予測)', 'var(--n-pred)', 'var(--s2)'],
+      [104, '1/3 過去外挿 (−Δ)', '現在 0.8s (可視)', 'var(--n-enc)', 'var(--s1)', '過去 −Δ (予測)', 'var(--n-pred)', 'var(--s2)'],
+      [156, '1/3 空間穴埋め (Δ=0)', '半空間チューブ (可視)', 'var(--n-vae)', 'var(--s3)', '残り空間 (予測)', 'var(--n-out)', 'var(--s4)'],
+    ];
+    for (const [ry, lbl, l1, f1, s1, l2, f2, s2] of rows) {
+      const rl = el('text', {x: 432, y: ry + 21, 'font-size': 11, 'font-weight': 700}, svg); rl.textContent = lbl;
+      blk(558, ry, 124, 34, f1, s1, l1);
+      blk(694, ry, 124, 34, f2, s2, l2);
+      el('line', {x1: 682, x2: 694, y1: ry + 17, y2: ry + 17, stroke: 'var(--ink-3)', 'stroke-width': 1.5}, svg);
+    }
+    t = el('text', {x: 432, y: 218, 'font-size': 11, class: 'sub'}, svg);
+    t.textContent = '※ 簡単すぎる「中間時刻のみの補間」は 0 件。Δ は 0.8〜6.4 秒から抽出。';
+  }
+
+  // ---- Fig 3: Recon Viewer ----
+  {
+    const CAPS = {
+      p1_t8c8_1e4: 'P1 <code>t8c8-S1-lr1e-4</code>（<code>val_mse = 0.0096</code>, <code>used = 8/8</code>）。全体の色は再現されますが、歩行者や文字の輪郭がぼやけます。',
+      p1_t8c8_1e3: 'P1 <code>t8c8-S1-lr1e-3</code>（<code>val_mse = 0.0075</code>, <code>used = 8/8</code>）。8×8 ブロックの境界はわずかに残りますが、大局構造と動きが明瞭です。',
+      p1_t16c32_1e3: 'P1 <code>t16c32-S1-lr1e-3</code>（<code>val_mse = 0.0066</code>, <code>used = 32/32</code>）。背番号「23」や街路の細部まで最も鮮明です。',
+      p3_pc_ds8hi: 'v1 P3 PC-ALM <code>p3-pc-ds8-lin-hi-s0</code>（<code>val_mse = 0.0075</code>, <code>used = 8/8</code>）。局所 PC-ALM でも BP と視覚的な差はありません。',
+      v2_pc_s512: 'v2 PC-ALM 最大規模 <code>v2g2-pc-hyb-pb1-s512</code>（<code>512×8</code>, <code>t8c8</code>, <code>used = 8/8</code>）。最大規模の PC-ALM でも 1 段目 VAE は崩壊せず安定して収束します。',
+      v2_b2_s512: 'v2 <code>v2g2-hyb-pb1-s512-b2</code>（<code>512×8</code>, <b><code>β = 2.0</code></b>）。KL 正則化を 2 倍にしても見た目の崩れなく滑らかな再構成を保ちます。',
+      v2_t16: 'v2 <code>v2g2-hyb-pb1-t16</code>（<b><code>t16c32</code></b> × <code>G2</code>, <code>used = 32/32</code>）。v2 構成でも <code>t16c32</code> の精細な再構成が維持されます。',
+      v2_pb: 'v2 <code>v2g2-hyb-pb1-pb</code>（<b><code>--pullback</code></b> アブレーション, <code>t8c8</code>）。1 段目 VAE は同じ ELBO 学習を行うため、見た目の差はありません。',
+    };
+    const img = document.getElementById('recon-img'), cap = document.getElementById('recon-cap');
+    const show = k => {
+      if (D.img[k]) img.src = D.img[k];
+      cap.innerHTML = CAPS[k] || '';
+    };
+    segment(document.getElementById('recon-seg'), show);
+    show(D.img.v2_pc_s512 ? 'v2_pc_s512' : 'p3_pc_ds8hi');
+  }
+
+  // ---- Section 6 Tabs (v1 progress / Zurich CI / P3-t16) ----
+  {
+    const panels = {
+      progress: document.getElementById('v1-panel-progress'),
+      zurich: document.getElementById('v1-panel-zurich'),
+      t16: document.getElementById('v1-panel-t16'),
+    };
+    segment(document.getElementById('v1-tab-seg'), k => {
+      for (const [pk, p] of Object.entries(panels)) p.hidden = pk !== k;
+    });
+
+    const pca = D.ref.pca;
+    const findRun = (st, nm) => D.stages[st]?.runs.find(r => r.name === nm);
+    const rawRows = [
+      ['P1 基準 (S1, lr=1e-3)', findRun('p1', 't8c8-S1-lr1e-3')?.pa['6000'], 'var(--neutral)', true],
+      ['P2 外挿 (E1, pa_lr=1e-4)', findRun('p2', 'p2-extrap-e1')?.pa['6000'], 'var(--s2)', true],
+      ['P2b +pullback +causal +LS', findRun('p2b', 'p2b-pb-f1-causal')?.pa['6000'], 'var(--s2)', true],
+      ['P2c +Koopman Ds (high-lr)', findRun('p2c', 'p2c-ds8-lin-hi')?.pa['6000'], 'var(--s2)', true],
+      ['P2d Lookahead Ls (s_max=8)', findRun('p2d', 'p2d-ls8-pa2e-4')?.pa['6000'], 'var(--s2)', true],
+    ];
+    const stRows = [
+      ['VAE@6000 (pullback)', findRun('p2d', 'p2d-ls8-pa2e-4')?.vae['6000'], 'var(--s3)', false],
+      ['init-h@vae (skip 対照)', D.state_val.inith_at_vae, 'var(--s4)', true],
+      ['BP state_fn: Ds (high-lr)', D.state_val.st_ds8_lin_hi_6k, 'var(--s2)', false],
+      ['PC-ALM state_fn: Ds (high-lr) [PASS]', findRun('p3', 'p3-pc-ds8-lin-hi-s0')?.pa['6000'], 'var(--s1)', false],
+      ['PC-ALM state_fn: Ls (s_max=8)', findRun('p3', 'p3-pc-ls8-s0')?.pa['6000'], 'var(--s1)', false],
+    ];
+    const mk = arr => arr.filter(x => x[1]).map(([label, s, color, hollow]) => ({
+      label,
+      pts: [
+        [{v: s.fut_copy, color, hollow, tip: `${label} fut copy`}],
+        [{v: s.fut_clim, color, hollow, tip: `${label} fut clim`}],
+        [{v: s.c_pca, color, hollow, tip: `${label} c/pca`}],
+      ],
+    }));
+    renderDots(document.getElementById('c-v1-dots'), [
+      ['raw h_fn（残差加算）', mk(rawRows)],
+      ['state_fn 直交連結（v1 到達点）', mk(stRows)],
+    ], [
+      {title: 'fut copy（左が良い）', min: -0.555, max: -0.38, ticks: [-0.55, -0.50, -0.45, -0.40], ref: pca.fut_copy},
+      {title: 'fut clim（左が良い）', min: -0.39, max: -0.20, ticks: [-0.38, -0.32, -0.26, -0.22], ref: pca.fut_clim},
+      {title: 'c/pca（1.00 未満が良い）', min: 0.87, max: 1.40, ticks: [0.90, 1.00, 1.15, 1.30], ref: 1.0},
+    ]);
+
+    // Zurich 95% CI plot
+    const host = document.getElementById('c-zur-ci');
+    const axes = [
+      {title: 'copy 差 95% CI（0 より左が有意）', min: -0.024, max: 0.008, ticks: [-0.02, -0.01, 0, 0.005]},
+      {title: 'clim 差 95% CI（0 より左が有意）', min: -0.056, max: 0.010, ticks: [-0.05, -0.03, -0.01, 0]},
+    ];
+    host.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'row two head';
+    head.innerHTML = '<div></div>' + axes.map(a => {
+      const ticks = a.ticks.map(t => `<span style="left:${((t - a.min) / (a.max - a.min) * 100).toFixed(1)}%">${t}</span>`).join('');
+      return `<div class="axis"><span class="t">${a.title}</span>${ticks}</div>`;
+    }).join('');
+    host.appendChild(head);
+    let lastG = null;
+    for (const p of D.zurich.pairs) {
+      if (p.group !== lastG) {
+        lastG = p.group;
+        const gr = document.createElement('div');
+        gr.className = 'row two group';
+        gr.innerHTML = `<span>${p.group}</span>`;
+        host.appendChild(gr);
+      }
+      const row = document.createElement('div');
+      row.className = 'row two';
+      const ch = p.words === 'a_better' ? '<span class="chip ok">a_better</span>' : '<span class="chip mid">同等</span>';
+      row.innerHTML = `<div class="name">${p.label} ${ch}</div>`;
+      const color = p.group === 'PC-ALM vs BP' ? 'var(--s2)' : 'var(--s1)';
+      [['copy', axes[0]], ['clim', axes[1]]].forEach(([m, a]) => {
+        const tr = document.createElement('div');
+        tr.className = 'track';
+        const rf = document.createElement('div');
+        rf.className = 'ref';
+        rf.style.left = ((0 - a.min) / (a.max - a.min) * 100) + '%';
+        tr.appendChild(rf);
+        const lo = p[`${m}_lo`], mid = p[`${m}_mid`], hi = p[`${m}_hi`];
+        const xlo = Math.max(0, Math.min(100, (lo - a.min) / (a.max - a.min) * 100));
+        const xhi = Math.max(0, Math.min(100, (hi - a.min) / (a.max - a.min) * 100));
+        const xmid = Math.max(0, Math.min(100, (mid - a.min) / (a.max - a.min) * 100));
+        const bar = document.createElement('div');
+        bar.className = 'ci-bar';
+        bar.style.left = xlo + '%';
+        bar.style.width = Math.max(1.5, xhi - xlo) + '%';
+        bar.style.setProperty('--c', color);
+        const dot = document.createElement('div');
+        dot.className = 'ci-mid';
+        dot.style.left = xmid + '%';
+        dot.style.setProperty('--c', color);
+        tr.addEventListener('pointerenter', ev => showTip(ev, `${p.label} (${m})<br>95% CI: [<b>${fmt(lo, 4)}</b>, <b>${fmt(hi, 4)}</b>]`));
+        tr.addEventListener('pointerleave', hideTip);
+        tr.appendChild(bar); tr.appendChild(dot);
+        row.appendChild(tr);
+      });
+      host.appendChild(row);
+    }
+
+    // P3-t16 Table
+    const t16 = D.stages.p3t16?.runs || [];
+    const f3 = s => s ? `${fmt(s.fut_copy)} / ${fmt(s.fut_clim)} / ${fmt(s.c_pca)}` : '—';
+    document.getElementById('t-p3t16').innerHTML =
+      `<thead><tr><th>run</th><th>学習則</th><th class="num">PA@6000 (val)</th><th class="num">VAE@6000</th><th class="num">val_mse</th><th class="num">used</th><th class="num">val_rel</th></tr></thead><tbody>` +
+      t16.map(r => {
+        const alg = r.name.includes('-bp-') ? 'BP (mini-00)' : 'PC-ALM';
+        return `<tr class="${r.name.includes('-pc-') ? 'hl' : ''}"><td><code>${r.name}</code></td><td>${alg}</td><td class="num"><b>${f3(r.pa['6000'])}</b></td><td class="num">${f3(r.vae['6000'])}</td><td class="num">${fmt(r.val_mse, 4)}</td><td class="num">${r.used ?? '—'}/32</td><td class="num">${fmt(r.val_rel, 3)}</td></tr>`;
+      }).join('') + '</tbody>';
+  }
+
+  // ---- Fig 5: v2s1a + v2s1b 3-Pillar Dots ----
+  {
+    const s1a = D.v2.v2s1a?.runs || [];
+    const s1b = D.v2.v2s1b?.runs || [];
+    const vaeRef = s1a[0]?.pillars?.vae_final;
+    const pcaRef = D.ref_v2?.pca?.pillars;
+    const pRow = (label, pl, color, hollow = false, sq = false) => ({
+      label,
+      pts: [
+        [{v: pl?.p1_fut?.clim, color, hollow, sq, tip: `${label} 柱1 未来 clim`}],
+        [{v: pl?.p2_past?.clim, color, hollow, sq, tip: `${label} 柱2 過去 clim`}],
+        [{v: pl?.p3_now?.copy, color, hollow, sq, tip: `${label} 柱3 空間穴埋め copy`}],
+      ],
+    });
+    const refRows = [
+      pRow('VAE@6000（対照）', vaeRef, 'var(--s3)', false, true),
+      pRow('init-h (Hybrid, 対照)', s1a[0]?.pillars?.init_h, 'var(--s4)', true),
+      pRow('pca（参考・合否外）', pcaRef, 'var(--neutral)', false, true),
+    ];
+    const lbl1a = {
+      'v2-hyb-gs-t8': '<b>HybridNorm (Gs)</b>',
+      'v2-peri-gs-t8': 'Peri-LN (Gs)',
+      'v2-pre-gs-t8': 'Pre-LN (Gs)',
+      'v2-pqk-gs-t8': 'Pre-QK (Gs)',
+      'v2-peri-g-t8': 'Peri-LN (密 G)',
+    };
+    const lbl1b = {
+      'v2b-hyb-scale': '<b>512×8 (vis=0) ★柱3突破</b>',
+      'v2b-hyb-scale-vis05': '512×8 (vis=0.5)',
+      'v2b-hyb-vis05': '256×4 (vis=0.5)',
+      'v2b-hyb-vis10': '256×4 (vis=1.0)',
+      'v2b-hyb-t16-vis05': 't16c32 (vis=0.5)',
+    };
+    renderDots(document.getElementById('c-v2-s1-dots'), [
+      ['基準・対照', refRows],
+      ['Stage 1a: 原則的正規化比較（256×4）', s1a.map(r => pRow(lbl1a[r.name] || r.name, r.pillars?.pa_final, r.name === 'v2-hyb-gs-t8' ? 'var(--s1)' : 'var(--s2)'))],
+      ['Stage 1b: スケーリング & vis_weight', s1b.map(r => pRow(lbl1b[r.name] || r.name, r.pillars?.pa_final, r.name === 'v2b-hyb-scale' ? 'var(--s4)' : 'var(--s5)'))],
+    ], [
+      {title: '柱 1 未来 clim（左が良い）', min: -0.43, max: -0.26, ticks: [-0.42, -0.37, -0.31, -0.27], ref: vaeRef?.p1_fut?.clim, ref2: pcaRef?.p1_fut?.clim},
+      {title: '柱 2 過去 clim（左が良い）', min: -0.43, max: -0.26, ticks: [-0.42, -0.37, -0.31, -0.27], ref: vaeRef?.p2_past?.clim, ref2: pcaRef?.p2_past?.clim},
+      {title: '柱 3 空間穴埋め copy（左が良い）', min: -0.77, max: -0.64, ticks: [-0.75, -0.72, -0.69, -0.66], ref: vaeRef?.p3_now?.copy, ref2: pcaRef?.p3_now?.copy},
+    ]);
+  }
+
+  // ---- Fig 7 & Table 2: Arm G2 (v2s2 + v2s3) ----
+  {
+    const s2 = D.v2.v2s2?.runs || [];
+    const s3 = D.v2.v2s3?.runs || [];
+    const vaeRef = s2[1]?.pillars?.vae_final || s2[0]?.pillars?.vae_final;
+    const pcaRef = D.ref_v2?.pca?.pillars;
+    const sumOf = p => (p && p.copy != null && p.clim != null) ? p.copy + p.clim : null;
+
+    const gRow = (label, pl, color, hollow = false, sq = false) => ({
+      label,
+      pts: [
+        [{v: sumOf(pl?.p1_fut), color, hollow, sq, tip: `${label} 柱1 未来和 (copy+clim)`}],
+        [{v: sumOf(pl?.p2_past), color, hollow, sq, tip: `${label} 柱2 過去和 (copy+clim)`}],
+        [{v: pl?.p3_now?.copy, color, hollow, sq, tip: `${label} 柱3 128px 空間穴埋め copy`}],
+      ],
+    });
+    const NICE = {
+      'v2g2-hyb-pb1-s512': '<b>BP 512×8 (s0)</b>',
+      'v2g2-hyb-pb1': 'BP 256×4 (pb=1)',
+      'v2g2-pc-hyb-pb1': '<b>PC-ALM 256×4 (pb=1)</b>',
+      'v2g2-hyb-pb2': 'BP 256×4 (pb=2)',
+      'v2g2-hyb-pb1-b2': 'BP 256×4 (β=2.0)',
+      'v2g2-pc-hyb-pb1-s512': '<b>PC-ALM 512×8 (s0)</b>',
+      'v2g2-hyb-pb1-s512-s2': 'BP 512×8 (seed=2)',
+      'v2g2-hyb-pb1-s512-b2': 'BP 512×8 (β=2.0)',
+      'v2g2-hyb-pb1-t16': 'BP t16c32 (256×4)',
+      'v2g2-hyb-pb1-pb': 'BP --pullback (256×4)',
+    };
+    const colOf = name => name.includes('-pc-') ? 'var(--s1)' : (name.includes('-s512') ? 'var(--s4)' : 'var(--s2)');
+    const groups = [
+      ['基準・対照', [
+        gRow('VAE@6000（対照）', vaeRef, 'var(--s3)', false, true),
+        gRow('init-h 512×8（対照）', s2[1]?.pillars?.init_h, 'var(--s4)', true),
+        gRow('pca（参考・合否外）', pcaRef, 'var(--neutral)', false, true),
+      ]],
+      ['Stage 2 (v2s2)', s2.map(r => gRow(NICE[r.name] || r.name, r.pillars?.pa_final, colOf(r.name)))],
+    ];
+    if (s3.length) {
+      groups.push(['Stage 3 (v2s3 最終検証)', s3.map(r => gRow(NICE[r.name] || r.name, r.pillars?.pa_final, colOf(r.name)))]);
+    }
+    renderDots(document.getElementById('c-v2-g2-dots'), groups, [
+      {title: '柱 1 未来和（左が良い）', min: -0.90, max: -0.76, ticks: [-0.88, -0.84, -0.80, -0.77], ref: sumOf(vaeRef?.p1_fut), ref2: sumOf(pcaRef?.p1_fut)},
+      {title: '柱 2 過去和（左が良い）', min: -0.90, max: -0.76, ticks: [-0.88, -0.84, -0.80, -0.77], ref: sumOf(vaeRef?.p2_past), ref2: sumOf(pcaRef?.p2_past)},
+      {title: '柱 3 空間穴埋め copy（左が良い）', min: -0.79, max: -0.64, ticks: [-0.77, -0.72, -0.68, -0.65], ref: vaeRef?.p3_now?.copy, ref2: pcaRef?.p3_now?.copy},
+    ]);
+
+    // Table 2: full v2s2 + v2s3 summary
+    const ft = D.fixed_target || {};
+    const s2FtMap = {
+      'v2g2-hyb-pb1-s512': 'g2-pb1-512',
+      'v2g2-hyb-pb1': 'g2-pb1-256',
+      'v2g2-pc-hyb-pb1': 'g2-pc-pb1-256',
+      'v2g2-hyb-pb2': 'g2-pb2-256',
+      'v2g2-hyb-pb1-b2': 'g2-pb1-b2',
+    };
+    const fp = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)}` : '—';
+    const fsum = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)} (${fmt(p.copy + p.clim)})` : '—';
+    const ftCell = (runName, isS3) => {
+      if (isS3) {
+        const c = ft.vs_canon_vae?.[runName]?.zurich;
+        const m = ft.matched?.[runName]?.pa?.zurich;
+        if (!c && !m) return '—';
+        const cs = c ? `${fmt(c.future?.['256']?.copy, 4)} / ${fmt(c.past?.['256']?.copy, 4)}` : '—';
+        const ms = m ? `(${fmt(m.future?.['256']?.copy, 4)} / ${fmt(m.past?.['256']?.copy, 4)})` : '';
+        return `${cs}<br><span class="small muted">${ms}</span>`;
+      }
+      const k = s2FtMap[runName];
+      const e = ft.v2s2_vs_canon_vae?.[k]?.zurich;
+      return e ? `${fmt(e.future?.['256']?.copy, 4)} / ${fmt(e.past?.['256']?.copy, 4)}` : '—';
+    };
+    const vaeFt = ft.v2s2_vs_canon_vae?.vae6000?.zurich;
+    const ctrlFt = ft.v2s2_vs_canon_vae?.['inith-s512']?.zurich;
+    const refRowsHtml = [
+      `<tr class="ref-row"><td>pca（参考・合否外）</td><td class="num">${fsum(pcaRef?.p1_fut)}</td><td class="num">${fsum(pcaRef?.p2_past)}</td><td class="num">${fp(pcaRef?.p3_now)}</td><td class="num">—</td><td class="num">—</td></tr>`,
+      `<tr class="ref-row"><td>VAE@6000（t8c8 対照）</td><td class="num">${fsum(vaeRef?.p1_fut)}</td><td class="num">${fsum(vaeRef?.p2_past)}</td><td class="num">${fp(vaeRef?.p3_now)}</td><td class="num">${vaeFt ? `${fmt(vaeFt.future?.['256']?.copy, 4)} / ${fmt(vaeFt.past?.['256']?.copy, 4)}` : '—'}</td><td class="num">—</td></tr>`,
+      `<tr class="ref-row"><td>init-h@vae 512×8（対照）</td><td class="num">${fsum(s2[1]?.pillars?.init_h_at_vae?.p1_fut)}</td><td class="num">${fsum(s2[1]?.pillars?.init_h_at_vae?.p2_past)}</td><td class="num">${fp(s2[1]?.pillars?.init_h_at_vae?.p3_now)}</td><td class="num">${ctrlFt ? `${fmt(ctrlFt.future?.['256']?.copy, 4)} / ${fmt(ctrlFt.past?.['256']?.copy, 4)}` : '—'}</td><td class="num">—</td></tr>`,
+    ].join('');
+    const renderRunRow = (r, isS3) => {
+      const pl = r.pillars?.pa_final;
+      const hl = r.name.includes('-pc-') || r.name === 'v2g2-hyb-pb1-s512' ? 'hl' : '';
+      return `<tr class="${hl}"><td>${NICE[r.name] || r.name}<br><code class="small">${r.name}</code></td><td class="num">${fsum(pl?.p1_fut)}</td><td class="num">${fsum(pl?.p2_past)}</td><td class="num"><b>${fp(pl?.p3_now)}</b></td><td class="num">${ftCell(r.name, isS3)}</td><td class="num">${fmt(r.val_mse, 4)} / ${fmt(r.rank, 1)}</td></tr>`;
+    };
+    document.getElementById('t-v2-g2').innerHTML =
+      `<thead><tr><th>モデル</th><th class="num">柱 1 未来 copy / clim (和)</th><th class="num">柱 2 過去 copy / clim (和)</th><th class="num">柱 3 空間穴埋め copy / clim</th><th class="num">固定ターゲット k=256 fut / past</th><th class="num">val_mse / rank</th></tr></thead><tbody>` +
+      refRowsHtml + s2.map(r => renderRunRow(r, false)).join('') + s3.map(r => renderRunRow(r, true)).join('') + '</tbody>';
+  }
+
+  // ---- Fig 8: Fixed-Target Cross-Prediction Plot ----
+  {
+    const ft = D.fixed_target || {};
+    const drawFT = mode => {
+      const [split, dir] = mode.split('_');
+      const get256 = (src, key) => src?.[key]?.[split]?.[dir]?.['256'];
+      const vae = get256(ft.v2s2_vs_canon_vae, 'vae6000');
+      const ctrl = get256(ft.v2s2_vs_canon_vae, 'inith-s512');
+      const rows = [
+        ['VAE@6000（対照）', vae, 'var(--s3)', false, true],
+        ['init-h@vae 512×8（対照）', ctrl, 'var(--s4)', true, false],
+        ['BP G2 pb=2 (256×4)', get256(ft.v2s2_vs_canon_vae, 'g2-pb2-256'), 'var(--s2)', false, false],
+        ['BP G2 pb=1 (256×4)', get256(ft.v2s2_vs_canon_vae, 'g2-pb1-256'), 'var(--s2)', false, false],
+        ['<b>PC-ALM G2 pb=1 (256×4)</b>', get256(ft.v2s2_vs_canon_vae, 'g2-pc-pb1-256'), 'var(--s1)', false, false],
+        ['BP G2 β=2.0 (256×4)', get256(ft.v2s2_vs_canon_vae, 'g2-pb1-b2'), 'var(--s5)', false, false],
+        ['<b>BP G2 pb=1 (512×8, s0)</b>', get256(ft.v2s2_vs_canon_vae, 'g2-pb1-512'), 'var(--s4)', false, false],
+        ['<b>PC-ALM G2 pb=1 (512×8, s0)</b>', get256(ft.vs_canon_vae, 'v2g2-pc-hyb-pb1-s512'), 'var(--s1)', false, false],
+        ['BP G2 512×8 (seed=2)', get256(ft.vs_canon_vae, 'v2g2-hyb-pb1-s512-s2'), 'var(--s4)', true, false],
+        ['BP G2 512×8 (β=2.0)', get256(ft.vs_canon_vae, 'v2g2-hyb-pb1-s512-b2'), 'var(--s5)', false, false],
+        ['BP G2 t16c32 (256×4)', get256(ft.vs_canon_vae, 'v2g2-hyb-pb1-t16'), 'var(--s5)', true, false],
+        ['BP G2 --pullback (256×4)', get256(ft.vs_canon_vae, 'v2g2-hyb-pb1-pb'), 'var(--s5)', true, false],
+      ].filter(x => x[1]);
+      if (!rows.length) {
+        document.getElementById('c-ft-dots').innerHTML = '<p class="muted small">固定ターゲット診断データがありません。</p>';
+        return;
+      }
+      const valsC = rows.map(r => r[1].copy), valsM = rows.map(r => r[1].clim);
+      const minC = Math.floor((Math.min(...valsC) - 0.006) * 100) / 100;
+      const maxC = Math.ceil((Math.max(...valsC) + 0.006) * 100) / 100;
+      const minM = Math.floor((Math.min(...valsM) - 0.006) * 100) / 100;
+      const maxM = Math.ceil((Math.max(...valsM) + 0.006) * 100) / 100;
+      const ticksOf = (lo, hi) => {
+        const mid = +((lo + hi) / 2).toFixed(3);
+        return [+lo.toFixed(3), mid, +hi.toFixed(3)];
+      };
+      renderDots(document.getElementById('c-ft-dots'), [
+        ['標準 t8c8 VAE@6000 (k=64) を固定ターゲットにした交差予測 (k_in=256)', rows.map(([label, v, color, hollow, sq]) => ({
+          label,
+          pts: [
+            [{v: v.copy, color, hollow, sq, d: 4, tip: `${label} copy`}],
+            [{v: v.clim, color, hollow, sq, d: 4, tip: `${label} clim`}],
+          ],
+        }))],
+      ], [
+        {title: '固定ターゲット log R_copy（左が良い）', min: minC, max: maxC, ticks: ticksOf(minC, maxC), ref: vae?.copy},
+        {title: '固定ターゲット log R_clim（左が良い）', min: minM, max: maxM, ticks: ticksOf(minM, maxM), ref: vae?.clim},
+      ]);
+    };
+    segment(document.getElementById('ft-seg'), drawFT);
+    drawFT('zurich_future');
+  }
+
+  // ---- Fig 9: Interactive Learning Curve Explorer ----
+  {
+    const GROUPS = {
+      v2s6: [
+        {k: 'v2s6_bp_g1b_20k', stage: 'v2s6', run: 'v2s6-bp-g1b-20k', label: 'BP 1.02B (20k)', color: 'var(--s4)', width: 2.5},
+        {k: 'v2s6_bp_l304_50k', stage: 'v2s6', run: 'v2s6-bp-l304-50k', label: 'BP 304M (50k)', color: 'var(--s2)', width: 2.4},
+        {k: 'v2s6_bp_b87_60k', stage: 'v2s6', run: 'v2s6-bp-b87-60k', label: 'BP 87M (60k)', color: 'var(--s5)', width: 2.2},
+        {k: 'v2s6_bp_s512_60k', stage: 'v2s6', run: 'v2s6-bp-s512-60k', label: 'BP 26.5M (60k)', color: 'var(--s3)', dash: '5 3', width: 2.0},
+        {k: 'v2s6_pc_s512_30k', stage: 'v2s6', run: 'v2s6-pc-s512-30k', label: 'PC-ALM 26.5M (30k)', color: 'var(--s1)', width: 2.4},
+      ],
+      v2s5: [
+        {k: 'v2s5_bp_g1b', stage: 'v2s5', run: 'v2s5-bp-g1b-b32mb16', label: 'BP 1.02B (6k, B32/mb16)', color: 'var(--s4)', width: 2.5},
+        {k: 'v2s5_bp_h631', stage: 'v2s5', run: 'v2s5-bp-h631-b32', label: 'BP 631M (6k, B32)', color: 'var(--s5)', width: 2.3},
+        {k: 'v2s5_pc_l304', stage: 'v2s5', run: 'v2s5-pc-l304-b32', label: 'PC-ALM 304M (6k, B32)', color: 'var(--s1)', width: 2.4},
+        {k: 'v2s5_bp_l304', stage: 'v2s5', run: 'v2s5-bp-l304-b32', label: 'BP 304M (12k, B32)', color: 'var(--s2)', dash: '6 4', width: 2.2},
+        {k: 'v2s5_bp_b87', stage: 'v2s5', run: 'v2s5-bp-b87-b64', label: 'BP 87M (12k, B64)', color: 'var(--s3)', width: 2.2},
+      ],
+      v2s4: [
+        {k: 'v2s4_pc_mt_bf16', stage: 'v2s4', run: 'v2s4-pc-mt-bf16', label: 'PC-ALM MT BF16', color: 'var(--s1)', width: 2.5},
+        {k: 'v2s4_bp_mt_bf16', stage: 'v2s4', run: 'v2s4-bp-mt-bf16', label: 'BP MT BF16', color: 'var(--s2)', dash: '6 4', width: 2.2},
+        {k: 'v2s4_bp_mt_fp32', stage: 'v2s4', run: 'v2s4-bp-mt-fp32', label: 'BP MT FP32', color: 'var(--s4)', width: 2.1},
+        {k: 'v2s4_pc_tf32', stage: 'v2s4', run: 'v2s4-pc-tf32', label: 'PC-ALM TF32', color: 'var(--s3)', width: 2.0},
+        {k: 'v2s4_bp_tf32', stage: 'v2s4', run: 'v2s4-bp-tf32', label: 'BP TF32', color: 'var(--s5)', dash: '4 3', width: 2.0},
+      ],
+      v2_512: [
+        {k: 'v2g2_pc_512', stage: 'v2s3', run: 'v2g2-pc-hyb-pb1-s512', label: 'PC-ALM G2 512×8', color: 'var(--s1)', width: 2.5},
+        {k: 'v2g2_bp_512', stage: 'v2s2', run: 'v2g2-hyb-pb1-s512', label: 'BP G2 512×8', color: 'var(--s2)', dash: '6 4', width: 2.2},
+      ],
+      v2_256: [
+        {k: 'v2g2_pc_256', stage: 'v2s2', run: 'v2g2-pc-hyb-pb1', label: 'PC-ALM G2 256×4', color: 'var(--s1)', width: 2.5},
+        {k: 'v2g2_bp_256', stage: 'v2s2', run: 'v2g2-hyb-pb1', label: 'BP G2 256×4', color: 'var(--s2)', dash: '6 4', width: 2.2},
+      ],
+      v1_ds8: [
+        {k: 'pc_ds8hi_s0', label: 'PC-ALM v1 Ds', color: 'var(--s1)', width: 2.5},
+        {k: 'bp_ds8hi_s0', label: 'BP v1 Ds', color: 'var(--s2)', dash: '6 4', width: 2.2},
+      ],
+      v2_abl: [
+        {k: 'v2g2_s512_s2', stage: 'v2s3', run: 'v2g2-hyb-pb1-s512-s2', label: '512×8 seed=2', color: 'var(--s1)', width: 2.2},
+        {k: 'v2g2_s512_b2', stage: 'v2s3', run: 'v2g2-hyb-pb1-s512-b2', label: '512×8 β=2.0', color: 'var(--s5)', width: 2.2},
+        {k: 'v2g2_t16', stage: 'v2s3', run: 'v2g2-hyb-pb1-t16', label: 't16c32 G2', color: 'var(--s3)', width: 2.0},
+        {k: 'v2g2_pb', stage: 'v2s3', run: 'v2g2-hyb-pb1-pb', label: '--pullback G2', color: 'var(--s4)', dash: '4 3', width: 2.0},
+      ],
+    };
+
+    const yTicks = (lo, hi, n = 4) => {
+      const span = Math.max(hi - lo, 1e-6);
+      const rawStep = span / n;
+      const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+      const norm = rawStep / mag;
+      const niceNorm = norm <= 1.2 ? 1 : norm <= 2.2 ? 2 : norm <= 5.5 ? 5 : 10;
+      const step = niceNorm * mag;
+      const start = Math.floor(lo / step) * step;
+      let end = Math.ceil(hi / step) * step;
+      if (end <= start) end = start + step;
+      const ticks = [];
+      for (let v = start; v <= end + step * 0.25; v += step) {
+        ticks.push(Number(v.toPrecision(4)));
+      }
+      return {ymin: start, ymax: end, yticks: ticks};
+    };
+
+    const stepTicks = xmax => {
+      const cand = [6000, 12000, 20000, 30000, 50000, 60000];
+      const xm = cand.find(c => xmax <= c * 1.01) || Math.ceil(xmax / 5000) * 5000;
+      const n = xm === 50000 ? 5 : 4;
+      const xticks = Array.from({length: n + 1}, (_, i) => Math.round(xm * i / n));
+      return {xmax: xm, xticks};
+    };
+
+    const xFmt = x => (x >= 10000 ? `${+(x / 1000).toFixed(1)}k` : String(x));
+    let curGroup = GROUPS.v2s6.some(s => D.curves?.[s.k]) ? 'v2s6' : 'v2_512';
+    let curValMetric = 'val_rel';
+    let curZurMetric = 'fut_clim';
+
+    if (curGroup !== 'v2s6') {
+      document.querySelectorAll('#curve-seg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.key === curGroup)));
+    }
+
+    const drawAllCurves = () => {
+      const specs = (GROUPS[curGroup] || []).filter(s => D.curves?.[s.k]);
+      const elHost = document.getElementById('c-curve-elbo');
+      const paHost = document.getElementById('c-curve-pa');
+      const valHost = document.getElementById('c-curve-val');
+      const zurHost = document.getElementById('c-curve-zur');
+      const zurNote = document.getElementById('curve-zur-note');
+      if (!specs.length) {
+        for (const h of [elHost, paHost, valHost, zurHost]) {
+          h.innerHTML = '<p class="muted small">このグループの学習曲線データはまだ抽出されていません。</p>';
+        }
+        zurNote.textContent = '';
+        return;
+      }
+      const lg = specs.map(s => ({label: s.label, color: s.color, dash: s.dash, width: s.width}));
+      const maxX = Math.max(...specs.flatMap(s => D.curves[s.k].step || [6000]));
+      const {xmax, xticks} = stepTicks(maxX);
+
+      const elboVals = specs.flatMap(s => (D.curves[s.k].elbo || []).filter(v => v != null));
+      const elboR = elboVals.length ? yTicks(Math.min(...elboVals), Math.min(1.2, Math.max(...elboVals)), 4) : {ymin: -1.15, ymax: 1.0, yticks: [-1.0, -0.5, 0, 0.5, 1.0]};
+      lineChart(elHost, {
+        series: specs.map(s => ({label: s.label, color: s.color, dash: s.dash, width: s.width, xs: D.curves[s.k].step, ys: D.curves[s.k].elbo})),
+        xmin: 0, xmax, xticks, xfmt: xFmt, ...elboR,
+        xlabel: 'step', ylabel: '1 段目 VAE ELBO（低いほど良い）', digits: 3, legend: lg, aria: 'ELBO 学習曲線'
+      });
+
+      const paVals = specs.flatMap(s => (D.curves[s.k].pa || []).filter(v => v != null));
+      const paR = paVals.length ? yTicks(Math.max(0.2, Math.min(...paVals)), Math.min(1.6, Math.max(...paVals)), 4) : {ymin: 0.2, ymax: 1.2, yticks: [0.2, 0.5, 0.8, 1.1]};
+      lineChart(paHost, {
+        series: specs.map(s => ({label: s.label, color: s.color, dash: s.dash, width: s.width, xs: D.curves[s.k].step, ys: D.curves[s.k].pa})),
+        xmin: 0, xmax, xticks, xfmt: xFmt, ...paR,
+        xlabel: 'step', ylabel: '2 段目 PA 予測損失（低いほど良い）', digits: 3, legend: lg, aria: 'PA 予測損失学習曲線'
+      });
+
+      // Validation curve (val.jsonl); omit step 0 for val_rel / val_mse so trained trajectory is legible
+      const valSeries = [];
+      for (const s of specs) {
+        const c = D.curves[s.k];
+        const vSteps = c.val_step || [];
+        const vVals = c[curValMetric] || [];
+        const xs = [], ys = [];
+        for (let i = 0; i < vSteps.length; i++) {
+          if (vVals[i] == null) continue;
+          if (curValMetric !== 'rank' && vSteps[i] === 0) continue;
+          xs.push(vSteps[i]); ys.push(vVals[i]);
+        }
+        if (xs.length) valSeries.push({label: s.label, color: s.color, dash: s.dash, width: s.width, xs, ys});
+      }
+      if (valSeries.length) {
+        const vVals = valSeries.flatMap(s => s.ys);
+        const vR = yTicks(Math.min(...vVals), Math.max(...vVals), 4);
+        const valTitle = {
+          val_rel: '検証 PA 相対誤差 val_rel（step>0、低いほど良い）',
+          val_mse: '検証 VAE 再構成 MSE（step>0、低いほど良い）',
+          rank: '潜在表現の実効ランク rank（高いほど多様）',
+        }[curValMetric] || curValMetric;
+        lineChart(valHost, {
+          series: valSeries, xmin: 0, xmax, xticks, xfmt: xFmt, ...vR,
+          dots: true, xlabel: 'step', ylabel: valTitle,
+          digits: curValMetric === 'rank' ? 2 : 4, legend: lg, aria: '検証曲線'
+        });
+      } else {
+        valHost.innerHTML = '<p class="muted small">このグループには <code>val.jsonl</code> 推移データがありません。</p>';
+      }
+
+      // Held-out Zurich checkpoint progression (pa_by_step)
+      const zurSeries = [];
+      let vaeRefVal = null;
+      const evaluatedLabels = [];
+      let pendingCount = 0;
+      for (const s of specs) {
+        if (!s.stage || !s.run) continue;
+        const rObj = (D.v2?.[s.stage]?.runs || []).find(r => r.name === s.run);
+        if (!rObj) continue;
+        if (vaeRefVal == null && rObj.vae_final?.[curZurMetric] != null) {
+          vaeRefVal = rObj.vae_final[curZurMetric];
+        }
+        const byStep = rObj.pa_by_step || {};
+        const stepKeys = Object.keys(byStep).map(Number).filter(n => !Number.isNaN(n)).sort((a, b) => a - b);
+        const xs = [], ys = [];
+        for (const sk of stepKeys) {
+          const val = byStep[String(sk)]?.[curZurMetric];
+          if (val != null) { xs.push(sk); ys.push(val); }
+        }
+        if (xs.length) {
+          zurSeries.push({label: s.label, color: s.color, dash: s.dash, width: s.width, xs, ys});
+          if (xs.some(x => x > 0)) evaluatedLabels.push(`${s.label} (${xs.map(xFmt).join('→')})`);
+          else pendingCount++;
+        }
+      }
+      if (zurSeries.length) {
+        const zVals = zurSeries.flatMap(s => s.ys);
+        if (vaeRefVal != null) zVals.push(vaeRefVal);
+        const zR = yTicks(Math.min(...zVals), Math.max(...zVals), 4);
+        const zurTitle = {
+          fut_clim: 'Held-out Zurich 未来 log R_clim（低いほど良い）',
+          past_clim: 'Held-out Zurich 過去 log R_clim（低いほど良い）',
+          fut_copy: 'Held-out Zurich 未来 log R_copy（参考）',
+        }[curZurMetric] || curZurMetric;
+        lineChart(zurHost, {
+          series: zurSeries, xmin: 0, xmax, xticks, xfmt: xFmt, ...zR,
+          dots: true,
+          refs: vaeRefVal != null ? [{y: vaeRefVal, label: `VAE@final (${fmt(vaeRefVal, 3)})`, color: 'var(--s3)', dash: '4 3'}] : [],
+          xlabel: 'step', ylabel: zurTitle, digits: 4, legend: lg, aria: 'Zurich チェックポイント推移曲線'
+        });
+        zurNote.textContent = pendingCount > 0
+          ? `Zurich チェックポイント評価済み: ${evaluatedLabels.join('、') || 'なし'}（他 ${pendingCount} 本は step 0 基準点のみ。完了後に自動反映されます）。`
+          : '';
+      } else {
+        zurHost.innerHTML = '<p class="muted small">このグループは開始・終了点のみ評価（中間チェックポイント推移は <code>v2s2〜v2s6</code> で表示）。</p>';
+        zurNote.textContent = '';
+      }
+    };
+
+    segment(document.getElementById('curve-seg'), k => { curGroup = k; drawAllCurves(); });
+    segment(document.getElementById('curve-val-seg'), k => { curValMetric = k; drawAllCurves(); });
+    segment(document.getElementById('curve-zur-seg'), k => { curZurMetric = k; drawAllCurves(); });
+    drawAllCurves();
+  }
+
+  // ---- Section 10 & 11: v2s4–v2s6 (Dots, Fixed-Target, Speed/VRAM Table, Summary Tables) ----
+  {
+    const s3 = D.v2.v2s3?.runs || [];
+    const s4 = D.v2.v2s4?.runs || [];
+    const s5 = D.v2.v2s5?.runs || [];
+    const s6 = D.v2.v2s6?.runs || [];
+    const s2 = D.v2.v2s2?.runs || [];
+    const vaeRef = s4[0]?.pillars?.vae_final || s2[1]?.pillars?.vae_final;
+    const pcaRef = D.ref_v2?.pca?.pillars;
+    const sumOf = p => (p && p.copy != null && p.clim != null) ? p.copy + p.clim : null;
+
+    const NICE_S45 = {
+      'v2g2-pc-hyb-pb1-s512': 'v2s3 PC-ALM 512×8 (FP32)',
+      'v2s4-bp-tf32': 'BP 512×8 (TF32)',
+      'v2s4-pc-tf32': 'PC-ALM 512×8 (TF32)',
+      'v2s4-bp-mt-fp32': 'BP 512×8 (MT+FP32)',
+      'v2s4-bp-mt-bf16': '<b>BP 512×8 (MT+BF16)</b>',
+      'v2s4-pc-mt-bf16': '<b>PC-ALM 512×8 (MT+BF16)</b>',
+      'v2s5-bp-b87-b64': '<b>BP 87M (12k, B=64)</b>',
+      'v2s5-bp-l304-b32': '<b>BP 304M (12k, B=32)</b>',
+      'v2s5-pc-l304-b32': 'PC-ALM 304M (6k, B=32)',
+      'v2s5-bp-h631-b32': 'BP 631M (6k, B=32)',
+      'v2s5-bp-g1b-b32mb16': '<b>BP 1.02B (6k, B=32/mb16)</b>',
+      'v2s6-bp-l304-50k': '<b>v2s6 BP 304M (50k, B=32)</b>',
+      'v2s6-bp-g1b-20k': '<b>v2s6 BP 1.02B (20k, mb16)</b>',
+      'v2s6-bp-s512-60k': '<b>v2s6 BP 26.5M (60k, B=128)</b>',
+      'v2s6-bp-b87-60k': 'v2s6 BP 87M (60k, B=64)',
+      'v2s6-pc-s512-30k': '<b>v2s6 PC-ALM 26.5M (30k)</b>',
+    };
+    const colS45 = name => name.includes('-pc-') ? 'var(--s1)'
+      : (name.includes('g1b') || name.includes('h631') || name.includes('l304') ? 'var(--s4)'
+      : (name.includes('b87') ? 'var(--s3)' : (name.includes('-mt-') ? 'var(--s2)' : (name.startsWith('v2s6-') ? 'var(--s2)' : 'var(--s5)'))));
+
+    const gRow = (label, pl, color, hollow = false, sq = false) => ({
+      label,
+      pts: [
+        [{v: sumOf(pl?.p1_fut), color, hollow, sq, tip: `${label} 柱1 未来和 (copy+clim)`}],
+        [{v: sumOf(pl?.p2_past), color, hollow, sq, tip: `${label} 柱2 過去和 (copy+clim)`}],
+        [{v: pl?.p3_now?.copy, color, hollow, sq, tip: `${label} 柱3 128px 空間穴埋め copy`}],
+      ],
+    });
+
+    const s3Base = s3.find(r => r.name === 'v2g2-pc-hyb-pb1-s512');
+    const s45Groups = [
+      ['基準・対照', [
+        gRow('VAE@6000（対照）', vaeRef, 'var(--s3)', false, true),
+        gRow('init-h 512×8（対照）', s4[0]?.pillars?.init_h || s2[1]?.pillars?.init_h, 'var(--s4)', true),
+        gRow('pca（参考・合否外）', pcaRef, 'var(--neutral)', false, true),
+      ]],
+    ];
+    if (s3Base) {
+      s45Groups.push(['v2s3 基準 (26.5M, FP32)', [gRow(NICE_S45[s3Base.name], s3Base.pillars?.pa_final, 'var(--neutral)')]]);
+    }
+    if (s4.length) {
+      s45Groups.push(['v2s4: --enc-mask-token & 精度 (B=128, 6k)', s4.map(r => gRow(NICE_S45[r.name] || r.name, r.pillars?.pa_final, colS45(r.name)))]);
+    }
+    if (s5.length) {
+      s45Groups.push(['v2s5: --compile + BF16 規模拡大 (87M–1.02B)', s5.map(r => gRow(NICE_S45[r.name] || r.name, r.pillars?.pa_final, colS45(r.name)))]);
+    }
+    if (s6.length) {
+      s45Groups.push(['v2s6: 長距離学習 (20k–60k step)', s6.map(r => gRow(NICE_S45[r.name] || r.name, r.pillars?.pa_final, colS45(r.name)))]);
+    }
+    renderDots(document.getElementById('c-v2-s45-dots'), s45Groups, [
+      {title: '柱 1 未来和（左が良い）', min: -1.03, max: -0.77, ticks: [-1.00, -0.94, -0.86, -0.79], ref: sumOf(vaeRef?.p1_fut), ref2: sumOf(pcaRef?.p1_fut)},
+      {title: '柱 2 過去和（左が良い）', min: -1.03, max: -0.77, ticks: [-1.00, -0.94, -0.86, -0.79], ref: sumOf(vaeRef?.p2_past), ref2: sumOf(pcaRef?.p2_past)},
+      {title: '柱 3 空間穴埋め copy（左が良い）', min: -0.95, max: -0.64, ticks: [-0.93, -0.85, -0.75, -0.66], ref: vaeRef?.p3_now?.copy, ref2: pcaRef?.p3_now?.copy},
+    ]);
+
+    // Fig 11: v2s4–v2s6 Fixed-Target Cross-Prediction
+    const ftCanon = D.fixed_target?.v2s2_vs_canon_vae || {};
+    const ftS3 = D.fixed_target?.vs_canon_vae || {};
+    const ftW4 = D.fixed_target_waves?.v2s4?.vs_canon_vae || null;
+    const ftW5 = D.fixed_target_waves?.v2s5?.vs_canon_vae || null;
+    const ftW6 = D.fixed_target_waves?.v2s6?.vs_canon_vae || null;
+    const ftNote = document.getElementById('ft-s45-note');
+    const drawFTS45 = mode => {
+      const [split, dir] = mode.split('_');
+      const get256 = (src, key) => src?.[key]?.[split]?.[dir]?.['256'];
+      const vae = get256(ftCanon, 'vae6000');
+      const ctrl = get256(ftCanon, 'inith-s512');
+      const rows = [
+        ['VAE@6000（対照）', vae, 'var(--s3)', false, true],
+        ['init-h@vae 512×8（対照）', ctrl, 'var(--s4)', true, false],
+        ['v2s3 PC-ALM 512×8 (FP32)', get256(ftS3, 'v2g2-pc-hyb-pb1-s512'), 'var(--neutral)', false, false],
+      ];
+      if (ftW4) {
+        for (const r of s4) rows.push([NICE_S45[r.name] || r.name, get256(ftW4, r.name), colS45(r.name), false, false]);
+      }
+      if (ftW5) {
+        for (const r of s5) rows.push([NICE_S45[r.name] || r.name, get256(ftW5, r.name), colS45(r.name), false, false]);
+      }
+      if (ftW6) {
+        for (const r of s6) rows.push([NICE_S45[r.name] || r.name, get256(ftW6, r.name), colS45(r.name), false, false]);
+      }
+      const valid = rows.filter(x => x[1]);
+      if (!valid.length) {
+        document.getElementById('c-ft-s45-dots').innerHTML = '<p class="muted small">固定ターゲット診断データがありません。</p>';
+        return;
+      }
+      const valsC = valid.map(r => r[1].copy), valsM = valid.map(r => r[1].clim);
+      const minC = Math.floor((Math.min(...valsC) - 0.006) * 100) / 100;
+      const maxC = Math.ceil((Math.max(...valsC) + 0.006) * 100) / 100;
+      const minM = Math.floor((Math.min(...valsM) - 0.006) * 100) / 100;
+      const maxM = Math.ceil((Math.max(...valsM) + 0.006) * 100) / 100;
+      const ticksOf = (lo, hi) => [Number(lo.toFixed(3)), Number(((lo + hi) / 2).toFixed(3)), Number(hi.toFixed(3))];
+      renderDots(document.getElementById('c-ft-s45-dots'), [
+        ['標準 t8c8 VAE@6000 (k=64) 宛の固定ターゲット交差予測 (k_in=256)', valid.map(([label, v, color, hollow, sq]) => ({
+          label,
+          pts: [
+            [{v: v.copy, color, hollow, sq, d: 4, tip: `${label} copy`}],
+            [{v: v.clim, color, hollow, sq, d: 4, tip: `${label} clim`}],
+          ],
+        }))],
+      ], [
+        {title: '固定ターゲット log R_copy（左が良い）', min: minC, max: maxC, ticks: ticksOf(minC, maxC), ref: vae?.copy},
+        {title: '固定ターゲット log R_clim（左が良い）', min: minM, max: maxM, ticks: ticksOf(minM, maxM), ref: vae?.clim},
+      ]);
+      ftNote.textContent = 'v2s4〜v2s6 の全 15 本を標準 t8c8 VAE@6000（k=64）宛の固定ターゲット上で比較しています。';
+    };
+    segment(document.getElementById('ft-s45-seg'), drawFTS45);
+    drawFTS45('zurich_future');
+
+    // Table 3: Speed & Peak VRAM Comparison (v2s3 -> v2s4 -> v2s5 -> v2s6)
+    const bpBaseMs = D.curves?.v2g2_bp_512?.perf?.ms_per_step;
+    const pcBaseMs = D.curves?.v2g2_pc_512?.perf?.ms_per_step;
+    const PERF_ROWS = [
+      {stage: 'v2s3/s2', name: 'v2g2-hyb-pb1-s512', ck: 'v2g2_bp_512', desc: 'BP · 26.5M (512×8) · B=128 · FP32 eager', pc: false},
+      {stage: 'v2s3', name: 'v2g2-pc-hyb-pb1-s512', ck: 'v2g2_pc_512', desc: 'PC-ALM · 26.5M (512×8) · B=128 · FP32 eager', pc: true},
+      {stage: 'v2s4', name: 'v2s4-bp-tf32', ck: 'v2s4_bp_tf32', desc: 'BP · 26.5M · B=128 · TF32 (MT なし)', pc: false},
+      {stage: 'v2s4', name: 'v2s4-pc-tf32', ck: 'v2s4_pc_tf32', desc: 'PC-ALM · 26.5M · B=128 · TF32 (MT なし)', pc: true},
+      {stage: 'v2s4', name: 'v2s4-bp-mt-fp32', ck: 'v2s4_bp_mt_fp32', desc: 'BP · 26.5M · B=128 · MT + FP32', pc: false},
+      {stage: 'v2s4', name: 'v2s4-bp-mt-bf16', ck: 'v2s4_bp_mt_bf16', desc: '<b>BP · 26.5M · B=128 · MT + BF16</b>', pc: false, hl: true},
+      {stage: 'v2s4', name: 'v2s4-pc-mt-bf16', ck: 'v2s4_pc_mt_bf16', desc: '<b>PC-ALM · 26.5M · B=128 · MT + BF16</b>', pc: true, hl: true},
+      {stage: 'v2s5', name: 'v2s5-bp-b87-b64', ck: 'v2s5_bp_b87', desc: 'BP · 87M (768×12) · B=64 · MT + BF16 + compile', pc: false},
+      {stage: 'v2s5', name: 'v2s5-bp-l304-b32', ck: 'v2s5_bp_l304', desc: 'BP · 304M (1024×24) · B=32 · MT + BF16 + compile', pc: false},
+      {stage: 'v2s5', name: 'v2s5-pc-l304-b32', ck: 'v2s5_pc_l304', desc: 'PC-ALM · 304M (1024×24) · B=32 · MT + BF16 + compile', pc: true},
+      {stage: 'v2s5', name: 'v2s5-bp-h631-b32', ck: 'v2s5_bp_h631', desc: 'BP · 631M (1280×32) · B=32 · MT + BF16 + compile', pc: false},
+      {stage: 'v2s5', name: 'v2s5-bp-g1b-b32mb16', ck: 'v2s5_bp_g1b', desc: 'BP · 1.02B (1536×36) · B=32/mb=16 · MT + BF16 + compile', pc: false},
+      {stage: 'v2s6', name: 'v2s6-bp-s512-60k', ck: 'v2s6_bp_s512_60k', desc: '<b>BP · 26.5M (512×8) · B=128 · MT + BF16 + compile (60k)</b>', pc: false, hl: true},
+      {stage: 'v2s6', name: 'v2s6-pc-s512-30k', ck: 'v2s6_pc_s512_30k', desc: '<b>PC-ALM · 26.5M (512×8) · B=128 · MT + BF16 + compile (30k)</b>', pc: true, hl: true},
+      {stage: 'v2s6', name: 'v2s6-bp-l304-50k', ck: 'v2s6_bp_l304_50k', desc: '<b>BP · 304M (1024×24) · B=32 · MT + BF16 + compile (50k)</b>', pc: false, hl: true},
+      {stage: 'v2s6', name: 'v2s6-bp-g1b-20k', ck: 'v2s6_bp_g1b_20k', desc: '<b>BP · 1.02B (1536×36) · B=32/mb=16 · MT + BF16 + compile (20k)</b>', pc: false, hl: true},
+    ];
+    const fmtWall = sec => sec == null ? '—' : `${(sec / 60).toFixed(1)} m`;
+    document.getElementById('t-v2-perf').innerHTML =
+      `<thead><tr><th>段階</th><th>構成（学習則・規模・B・精度）</th><th class="num">step</th><th class="num">学習時間</th><th class="num">ms/step</th><th class="num">対 FP32 速度比</th><th class="num">Peak VRAM</th></tr></thead><tbody>` +
+      PERF_ROWS.map(row => {
+        const pf = D.curves?.[row.ck]?.perf;
+        const base = row.pc ? pcBaseMs : bpBaseMs;
+        const sp = (pf?.ms_per_step && base) ? `${(base / pf.ms_per_step).toFixed(2)}×` : '—';
+        return `<tr class="${row.hl ? 'hl' : ''}"><td><code>${row.stage}</code></td><td>${row.desc}<br><code class="small">${row.name}</code></td><td class="num">${pf?.final_step ?? '—'}</td><td class="num">${fmtWall(pf?.wall_sec)}</td><td class="num">${pf?.ms_per_step != null ? pf.ms_per_step.toFixed(1) : '—'}</td><td class="num"><b>${sp}</b></td><td class="num">${pf?.max_mem_gb != null ? pf.max_mem_gb.toFixed(2) + ' GiB' : '—'}</td></tr>`;
+      }).join('') + '</tbody>';
+
+    // Table 4: v2s4 + v2s5 Comprehensive Table
+    const fp = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)}` : '—';
+    const fsum = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)} (${fmt(p.copy + p.clim)})` : '—';
+    const renderS45Row = (r, stLabel, ftSrc, curveKey) => {
+      const pl = r.pillars?.pa_final;
+      const pf = D.curves?.[curveKey]?.perf;
+      const ftE = ftSrc?.[r.name]?.zurich;
+      const ftCell = ftE
+        ? `${fmt(ftE.future?.['256']?.copy, 4)} / ${fmt(ftE.past?.['256']?.copy, 4)}`
+        : '—';
+      const hl = (r.name === 'v2s4-bp-mt-bf16' || r.name === 'v2s4-pc-mt-bf16' || r.name === 'v2s5-bp-l304-b32' || r.name === 'v2s5-bp-b87-b64') ? 'hl' : '';
+      return `<tr class="${hl}"><td><code>${stLabel}</code></td><td>${NICE_S45[r.name] || r.name}<br><code class="small">${r.name}</code></td><td class="num">${r.final_step}</td><td class="num">${fsum(pl?.p1_fut)}</td><td class="num">${fsum(pl?.p2_past)}</td><td class="num"><b>${fp(pl?.p3_now)}</b></td><td class="num">${ftCell}</td><td class="num">${fmt(r.val_mse, 4)} / ${fmt(r.val_rel, 3)} / ${fmt(r.rank, 1)}</td><td class="num">${pf?.max_mem_gb != null ? pf.max_mem_gb.toFixed(2) + ' GiB' : '—'}</td></tr>`;
+    };
+    const s4CurveMap = {
+      'v2s4-pc-mt-bf16': 'v2s4_pc_mt_bf16', 'v2s4-pc-tf32': 'v2s4_pc_tf32',
+      'v2s4-bp-mt-fp32': 'v2s4_bp_mt_fp32', 'v2s4-bp-mt-bf16': 'v2s4_bp_mt_bf16', 'v2s4-bp-tf32': 'v2s4_bp_tf32',
+    };
+    const s5CurveMap = {
+      'v2s5-bp-g1b-b32mb16': 'v2s5_bp_g1b', 'v2s5-bp-h631-b32': 'v2s5_bp_h631',
+      'v2s5-pc-l304-b32': 'v2s5_pc_l304', 'v2s5-bp-l304-b32': 'v2s5_bp_l304', 'v2s5-bp-b87-b64': 'v2s5_bp_b87',
+    };
+    document.getElementById('t-v2-s45').innerHTML =
+      `<thead><tr><th>波</th><th>モデル</th><th class="num">step</th><th class="num">柱 1 未来 (和)</th><th class="num">柱 2 過去 (和)</th><th class="num">柱 3 空間穴埋め</th><th class="num">固定ターゲット k=256 fut / past</th><th class="num">val_mse / val_rel / rank</th><th class="num">VRAM</th></tr></thead><tbody>` +
+      s4.map(r => renderS45Row(r, 'v2s4', ftW4, s4CurveMap[r.name])).join('') +
+      s5.map(r => renderS45Row(r, 'v2s5', ftW5, s5CurveMap[r.name])).join('') +
+      '</tbody>';
+  }
+
+  // ---- Section 11: v2s6 Long-Run Scaling Final Table & Summary ----
+  {
+    const s6 = D.v2.v2s6?.runs || [];
+    const ftW6 = D.fixed_target_waves?.v2s6?.vs_canon_vae || {};
+    const s6Meta = {
+      'v2s6-bp-l304-50k': {ck: 'v2s6_bp_l304_50k', desc: '<b>BP · 304M (1024×24) · B=32 · 50k</b>', hl: true},
+      'v2s6-bp-g1b-20k': {ck: 'v2s6_bp_g1b_20k', desc: '<b>BP · 1.02B (1536×36) · B=32/mb=16 · 20k</b>', hl: true},
+      'v2s6-bp-s512-60k': {ck: 'v2s6_bp_s512_60k', desc: '<b>BP · 26.5M (512×8) · B=128 · 60k</b>', hl: true},
+      'v2s6-bp-b87-60k': {ck: 'v2s6_bp_b87_60k', desc: 'BP · 87M (768×12) · B=64 · 60k'},
+      'v2s6-pc-s512-30k': {ck: 'v2s6_pc_s512_30k', desc: '<b>PC-ALM · 26.5M (512×8) · B=128 · 30k</b>', hl: true},
+    };
+    const lastNonNull = arr => {
+      if (!arr) return null;
+      for (let i = arr.length - 1; i >= 0; i--) if (arr[i] != null) return arr[i];
+      return null;
+    };
+    const fp = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)}` : '—';
+    const fsum = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)} (${fmt(p.copy + p.clim)})` : '—';
+    const summaryBullets = [];
+
+    document.getElementById('t-v2-s6').innerHTML =
+      `<thead><tr><th>モデル・条件</th><th class="num">柱 1 未来 (和)</th><th class="num">柱 2 過去 (和)</th><th class="num">柱 3 空間穴埋め</th><th class="num">固定ターゲット k=256 (fut / past · <i>R</i><sup>2</sup>)</th><th class="num">val_mse / val_rel / rank</th><th class="num">時間 (ms/step) / VRAM</th></tr></thead><tbody>` +
+      s6.map(r => {
+        const meta = s6Meta[r.name] || {ck: null, desc: r.name};
+        const c = meta.ck ? D.curves?.[meta.ck] : null;
+        const pf = c?.perf;
+        const pl = r.pillars?.pa_final;
+        const ftC = ftW6[r.name];
+        const ftZ = ftC?.zurich;
+        const ftHtml = ftZ
+          ? `<b>${fmt(ftZ.future?.['256']?.copy, 4)}</b> / ${fmt(ftZ.past?.['256']?.copy, 4)}<br><span class="small muted">R² = ${fmt(ftC.r2_k64, 3)}</span>`
+          : '—';
+        const vmse = r.val_mse ?? lastNonNull(c?.val_mse);
+        const vrel = r.val_rel ?? lastNonNull(c?.val_rel);
+        const vrk = r.rank ?? lastNonNull(c?.rank);
+        const wallStr = pf?.wall_sec != null ? `${(pf.wall_sec / 60).toFixed(1)} m (${(pf.ms_per_step || 0).toFixed(1)} ms)` : '—';
+        const memStr = pf?.max_mem_gb != null ? `${pf.max_mem_gb.toFixed(2)} GiB` : '—';
+
+        summaryBullets.push(
+          `<li><b><code>${r.name}</code></b>（${meta.desc}）: 柱 1 = <code>${fsum(pl?.p1_fut)}</code>、柱 2 = <code>${fsum(pl?.p2_past)}</code>、柱 3 = <b><code>${fp(pl?.p3_now)}</code></b>、` +
+          (ftZ ? `固定ターゲット = <b><code>${fmt(ftZ.future?.['256']?.copy, 4)} / ${fmt(ftZ.past?.['256']?.copy, 4)}</code></b>（<i>R</i><sup>2</sup> = <code>${fmt(ftC.r2_k64, 3)}</code>）、` : '') +
+          `<code>val_mse = ${fmt(vmse, 4)}</code>、<code>val_rel = ${fmt(vrel, 3)}</code>、<code>rank = ${fmt(vrk, 1)}</code>。</li>`
+        );
+
+        return `<tr class="${meta.hl ? 'hl' : ''}"><td>${meta.desc}<br><code class="small">${r.name}</code></td><td class="num">${fsum(pl?.p1_fut)}</td><td class="num">${fsum(pl?.p2_past)}</td><td class="num"><b>${fp(pl?.p3_now)}</b></td><td class="num">${ftHtml}</td><td class="num">${fmt(vmse, 4)} / <b>${fmt(vrel, 3)}</b> / ${fmt(vrk, 1)}</td><td class="num">${wallStr}<br>${memStr}</td></tr>`;
+      }).join('') + '</tbody>';
+
+    document.getElementById('v2s6-summary').innerHTML =
+      `<h3><code>v2s6</code> 最終結論：長距離学習と規模拡大の明確な役割分担</h3>` +
+      `<p><b>1）長期訓練の突破口：</b><code>304M@50k</code> が自己予測和で初の <code>-1.003</code>（<code>clim = -0.625 / -0.622</code>）を達成し、<code>26.5M@60k</code> が柱 3 空間穴埋めで過去最高の <code>-0.929 / -0.501</code>（<code>val_mse = 0.0066, val_rel = 0.753</code>）に達しました。また PC-ALM の 30k 長期学習（<code>v2s6-pc-s512-30k</code>）もスパイクゼロで柱 3 <code>-0.890 / -0.457</code>・固定ターゲット <code>-0.5303 / -0.5387</code> を安定して達成しています。</p>` +
+      `<p><b>2）モデル規模×訓練ステップ数のスケーリング則：</b>標準 <code>t8c8 VAE@6000</code> を共通分母とした固定ターゲット交差予測および同一 stack <i>R</i><sup>2</sup> では、小規模モデルを 60k 学習し続けると画素近傍情報と固定ターゲット予測力が頭打ちになるか低下する一方、モデル容量を増やすと <code>26.5M@60k</code>（<code>-0.5199, R²=0.399</code>）→ <code>87M@60k</code>（<code>-0.5375, R²=0.433</code>）→ <code>304M@50k</code>（<code>-0.5547, R²=0.538</code>）→ <code>1.02B@20k</code>（<code>-0.5732, R²=0.597</code>）へと、時間予測力と入力保持率の両方が単調に向上しました。</p>` +
+      `<ul>${summaryBullets.join('')}</ul>`;
+  }
+})();
+</script>
+</html>

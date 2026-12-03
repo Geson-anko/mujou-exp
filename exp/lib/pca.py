@@ -15,12 +15,18 @@ __all__ = ["decode", "encode", "fit_pca"]
 
 
 def fit_pca(
-    x: Tensor, d: int, *, gen: torch.Generator, niter: int = 4
+    x: Tensor,
+    d: int,
+    *,
+    gen: torch.Generator,
+    niter: int = 4,
+    inplace: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """The mean ``(F,)`` and the top ``d`` principal directions ``(d, F)`` of
     ``x`` ``(n, F)`` (float), by ``torch.svd_lowrank`` with ``q = d + 16``
     and ``niter`` power iterations, its random draws seeded from ``gen`` (a
-    CPU generator; the global RNGs are left as they were).
+    CPU generator; the global RNGs are left as they were). When ``inplace`` is
+    True, centers ``x`` in place to avoid allocating a second ``(n, F)`` buffer.
 
     Raises:
         ValueError: ``d`` is not in ``[1, min(n, F)]``.
@@ -30,10 +36,11 @@ def fit_pca(
         raise ValueError(f"d must be in [1, {min(n, f)}], not {d}")
     seed = int(torch.randint(2**62, (1,), generator=gen))
     mean = x.mean(0)
+    centered = x.sub_(mean) if inplace else x - mean
     devices = [x.device] if x.device.type == "cuda" else []
     with torch.random.fork_rng(devices=devices):
         torch.manual_seed(seed)
-        _, _, v = torch.svd_lowrank(x - mean, q=min(d + 16, n, f), niter=niter)
+        _, _, v = torch.svd_lowrank(centered, q=min(d + 16, n, f), niter=niter)
     return mean, v[:, :d].T.contiguous()
 
 

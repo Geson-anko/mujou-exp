@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VAE → PA（v2 標準基盤）技術仕様・数式・テンソル形状リファレンス</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700;900&display=swap">
+<style>
+:root {
+  --bg: #f3f5f8;
+  --panel: #ffffff;
+  --ink: #13171e;
+  --ink-2: #4b5462;
+  --ink-3: #6f7886;
+  --rule: #d7dce4;
+  --grid: #e6e9ee;
+  --accent: #2a78d6;
+  --s1: #2a78d6;
+  --s2: #eb6834;
+  --s3: #1baf7a;
+  --s4: #6250d6;
+  --s5: #c98114;
+  --bad: #c03434;
+  --good: #0a7d0a;
+  --warn: #9a6400;
+  --n-in: #eef1f5;
+  --n-vae: #e2f4ec;
+  --n-enc: #e3eefb;
+  --n-pred: #fbeedd;
+  --n-out: #eeeafc;
+  --font-display: "Zen Kaku Gothic New", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  --font-body: "Zen Kaku Gothic New", "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111418; --panel: #181c22; --ink: #e8ebef; --ink-2: #b3bac5; --ink-3: #8b94a1;
+    --rule: #2b313a; --grid: #232830; --accent: #3987e5;
+    --s1: #4b96f0; --s2: #eb7342; --s3: #28b985; --s4: #9587f5; --s5: #e6a83a;
+    --bad: #ec6b6b; --good: #4cc24c; --warn: #e0a23a;
+    --n-in: #20252c; --n-vae: #17332a; --n-enc: #1b2a3d; --n-pred: #3a2c18; --n-out: #272242;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111418; --panel: #181c22; --ink: #e8ebef; --ink-2: #b3bac5; --ink-3: #8b94a1;
+  --rule: #2b313a; --grid: #232830; --accent: #3987e5;
+  --s1: #4b96f0; --s2: #eb7342; --s3: #28b985; --s4: #9587f5; --s5: #e6a83a;
+  --bad: #ec6b6b; --good: #4cc24c; --warn: #e0a23a;
+  --n-in: #20252c; --n-vae: #17332a; --n-enc: #1b2a3d; --n-pred: #3a2c18; --n-out: #272242;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: 15.5px; line-height: 1.86;
+  margin: 0;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 0 76px;
+  -webkit-font-smoothing: antialiased;
+}
+main { max-width: 64rem; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+h1, h2, h3, h4 { font-family: var(--font-display); text-wrap: balance; line-height: 1.38; margin: 0; }
+h1 { font-weight: 900; font-size: clamp(1.7rem, 4vw, 2.45rem); }
+h2 { font-weight: 900; font-size: 1.42rem; }
+h3 { font-weight: 700; font-size: 1.08rem; margin-top: 6px; }
+p { margin: 0; }
+code, .mono { font-family: var(--font-mono); font-size: 0.86em; }
+code { background: var(--grid); padding: 0.06em 0.35em; border-radius: 3px; }
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+section { display: flex; flex-direction: column; gap: 18px; }
+.eyebrow { font-family: var(--font-mono); font-size: 0.77rem; letter-spacing: 0.08em; color: var(--ink-3); text-transform: uppercase; }
+.sec-head { display: flex; flex-direction: column; gap: 5px; border-top: 2px solid var(--ink); padding-top: 14px; }
+.prose { display: flex; flex-direction: column; gap: 12px; max-width: 52rem; }
+.prose ul, .prose ol { margin: 0; padding-left: 1.4em; display: flex; flex-direction: column; gap: 7px; }
+.muted { color: var(--ink-2); }
+.small { font-size: 0.87rem; }
+
+header.hero { padding-top: 40px; display: flex; flex-direction: column; gap: 16px; }
+.hero .lead { font-size: 1.03rem; max-width: 52rem; color: var(--ink-2); }
+.theme-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.theme-btn, .back-link {
+  font: inherit; font-size: 0.82rem; background: var(--panel); color: var(--ink-2);
+  border: 1px solid var(--rule); border-radius: 999px; padding: 3px 13px; cursor: pointer; text-decoration: none;
+}
+.back-link { color: var(--accent); font-weight: 700; }
+.back-link:hover { text-decoration: underline; }
+.meta { display: flex; flex-wrap: wrap; gap: 6px 20px; font-family: var(--font-mono); font-size: 0.79rem; color: var(--ink-3); }
+.meta span b { color: var(--ink-2); font-weight: 500; }
+nav.toc { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.89rem; }
+nav.toc a { color: var(--accent); text-decoration: none; }
+nav.toc a:hover { text-decoration: underline; }
+
+.eq-box {
+  background: var(--panel); border: 1px solid var(--rule); border-left: 3px solid var(--s1);
+  border-radius: 0 6px 6px 0; padding: 12px 16px; max-width: 54rem;
+  font-family: var(--font-mono); font-size: 0.86rem; line-height: 1.75; overflow-x: auto;
+}
+.eq-box .eq-lbl { font-family: var(--font-body); font-size: 0.8rem; color: var(--ink-3); display: block; margin-bottom: 4px; }
+.note-box {
+  background: var(--panel); border-left: 3px solid var(--accent);
+  border-top: 1px solid var(--rule); border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
+  border-radius: 0 6px 6px 0; padding: 13px 16px; max-width: 54rem; font-size: 0.91rem;
+  display: flex; flex-direction: column; gap: 7px;
+}
+.note-box.warn { border-left-color: var(--warn); }
+
+.cards2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: 14px; }
+.cards3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 15px 18px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.card .tag { font-family: var(--font-mono); font-size: 0.74rem; color: var(--accent); letter-spacing: 0.05em; }
+
+figure { margin: 0; display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+figcaption { font-size: 0.85rem; color: var(--ink-2); line-height: 1.7; max-width: 54rem; }
+.fig-title { font-weight: 700; font-size: 0.95rem; }
+.diagram { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 16px; overflow-x: auto; }
+.diagram svg { display: block; width: 100%; height: auto; min-width: 720px; }
+.diagram text { font-family: var(--font-body); fill: var(--ink); }
+.diagram text.m { font-family: var(--font-mono); fill: var(--ink-3); }
+.diagram text.mc { font-family: var(--font-mono); fill: var(--ink); }
+.diagram text.sub { font-family: var(--font-body); fill: var(--ink-2); }
+
+.tablewrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; }
+table { border-collapse: collapse; font-size: 0.84rem; width: 100%; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-weight: 700; color: var(--ink-2); font-size: 0.78rem; background: var(--bg); }
+th + th, td + td { border-left: 1px solid var(--rule); }
+tbody tr:last-child td { border-bottom: none; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+tr.hl td { background: rgba(42, 120, 214, 0.07); }
+
+pre.code {
+  background: var(--panel); border: 1px solid var(--rule); border-radius: 6px;
+  padding: 12px 14px; overflow-x: auto; font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.65; margin: 0;
+}
+
+@media (max-width: 560px) {
+  .cards2 { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+
+<main>
+<header class="hero">
+  <div class="theme-row">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <a class="back-link" href="report-vae-pa.html">← 実験結果レポートへ戻る</a>
+      <a class="back-link" href="viz-vae-pa.html">予測・±10.4s ホライズン可視化 →</a>
+      <span class="eyebrow">mujou-exp · exp/vision · Technical Specification</span>
+    </div>
+    <button type="button" class="theme-btn" id="theme-toggle">表示テーマ切替</button>
+  </div>
+  <h1>VAE → PA（v2 標準基盤）技術仕様・数式・テンソル形状リファレンス</h1>
+  <p class="lead">このページは<a href="report-vae-pa.html">実験結果レポート</a>で確立した 2 段構成（<code>TubeletVAE → PA</code>、<code>HybridNorm</code>、汎化 2-stack マスク <code>G2</code>、<code>--pullback</code> なし、BP および 3 ノード局所 PC-ALM）を今後の研究基盤とするための実装仕様書です。データセットの生成・分割、全層のテンソル形状、VAE・PA・PC-ALM の数式とハイパーパラメータ、および 3 本柱・固定ターゲット評価の計算手順を、実際のコード（<code>exp/vision/</code>・<code>exp/lib/</code>・<code>mujou/</code>）と 1 対 1 に対応させて記載しています。</p>
+  <div class="meta">
+    <span><b>標準構成</b> <code>G2</code> · <code>HybridNorm</code> · <code>512×8</code> · <code>pred-blocks=1</code> · <code>pullback=False</code></span>
+    <span><b>データ版</b> <code>5e80d07769f5</code> (128 px, 10 fps)</span>
+    <span><b>mujou</b> <code>2590bc13b5e6</code></span>
+  </div>
+  <nav class="toc" aria-label="目次">
+    <a href="#dataset">1. データセットと分割</a>
+    <a href="#shapes">2. 全層のテンソル形状</a>
+    <a href="#vae">3. 1 段目 Tubelet VAE</a>
+    <a href="#pa">4. 2 段目 PA アーキテクチャ</a>
+    <a href="#masks">5. アーム G2 マスクと損失計算</a>
+    <a href="#pcalm">6. 3 ノード局所 PC-ALM</a>
+    <a href="#eval">7. 評価パイプラインと数式</a>
+    <a href="#baseline">8. 標準基盤設定とファイル対応表</a>
+  </nav>
+</header>
+
+<!-- ===================================================================== -->
+<section id="dataset" aria-labelledby="h-dataset">
+  <div class="sec-head"><div class="eyebrow">Section 1 · Dataset &amp; Splits</div><h2 id="h-dataset">1. データセットの作成・前処理・学習/評価の分割</h2></div>
+  <div class="prose">
+    <p>使用するデータセットは <b>Walking Tours</b>（Venkataramanan et al., ICLR 2024, CC-BY-4.0）の街歩き・自然探索の一人称動画 10 本（合計約 14.4 時間）です。実装は <code>exp/lib/tours/walking_tours.py</code>・<code>exp/lib/tours/manifest.json</code>・<code>exp/vision/hi128.py</code> にあります。</p>
+    <h3>1.1 デコードとフレーム格納（<code>data_version = 5e80d07769f5</code>）</h3>
+    <ol>
+      <li>各動画（元データ 480p / 360p, 30 fps または 29.97 fps）から <code>ffmpeg</code> で<b>中央の最大正方形</b>を切り出し、<b>128×128 ピクセル</b>へ縮小して <b>10.0 fps</b> でデコードします。</li>
+      <li>フレーム列は <code>uint8</code> テンソル <code>(F_v, 3, 128, 128)</code>（RGB 順、値域 <code>{0, …, 255}</code>）として動画ごとのディレクトリ（<code>U8Reader</code>）に保存し、全 10 動画の sha256 インデックスの先頭 12 桁をデータ版（<code>5e80d07769f5</code>）とします。</li>
+      <li>既存の 64 px データ版（<code>ad6e56b5995e</code>）と全動画のフレーム数・時刻が一致することを <code>exp/vision/hi128.py</code> の P0 検査（128 px の 2×2 面積平均と 64 px の平均絶対差 &lt; 2 レベル、隣接移動フレームとのマージン &gt; 0）で確認済みです。</li>
+    </ol>
+    <h3>1.2 1 stack の定義と学習用 2-stack ペア抽出</h3>
+    <ul>
+      <li><b>1 stack の構成</b>: 連続する <b>8 フレーム</b>（<code>frames = 8</code>, <code>stride = 1</code> → 0.8 秒間）を古い順に並べた <code>uint8 (8, 3, 128, 128)</code> です（総要素数 <i>D</i> = 8 × 3 × 128 × 128 = <b>393,216</b>）。</li>
+      <li><b>学習時のサンプリング（<code>Units</code> + <code>draw_stack_pairs</code>）</b>: held-out の <code>Zurich</code> を除く <b>9 動画</b>の全フレーム位置から、一様ランダムかつ復元抽出でバッチ <code>B = 128</code> 本をサンプルします。アーム <code>G2</code> では各サンプル <i>i</i> に整数シフト Δ<sub><i>i</i></sub> ∈ [−8, +8]（単位: 1 stack = 8 フレーム = 0.8 秒）を割り当て、同じ動画の境界内に収まる位置を棄却サンプリングします。シフト後のターゲット stack は <code>local + Δ_i * 8</code> を終端とする 8 フレーム（Δ<sub><i>i</i></sub> = 0 のときは <code>x_target = x</code>）です。</li>
+      <li><b>学習中の検証セット（<code>pa_val</code>）</b>: <code>split_videos(seed=4101)</code> が選ぶ 1 本の検証動画から、固定シード（<code>VAL_SEED = 4301</code>）で <code>VAL_COUNT = 512</code> 個の (stack, target, mask) ペア（損失・<code>val_rel</code> 用）と、動画全体から等間隔に抽出した <code>HELD_COUNT = 1024</code> 個の密 stack（実効ランク <code>rank</code> 用、うち等間隔の 4 個を再構成画像 <code>recon/</code> 用）を保持します。</li>
+    </ul>
+    <h3>1.3 下流評価用データセット（非重複 stack 列・カット除外・ブロック分割）</h3>
+    <ul>
+      <li>評価（<code>fnd_dyn.py</code>・<code>fnd_guard.py</code>）では各動画から開始フレーム <code>0, 8, 16, …</code> の<b>重複しない 0.8 秒 stack 列</b>を切り出します。</li>
+      <li>9 動画（Zurich 以外）は <code>split_videos(seed=4101)</code> で <b><code>train</code>（7 動画）</b>・<b><code>val</code>（1 動画: リッジ α 選択および minGRU 早期終了用）</b>・<b><code>rec</code>（1 動画: 記録用）</b>に動画単位で分割します。<b><code>Zurich</code>（1 動画: 3,899.6 秒）</b>は学習にも条件選択にも使わない held-out テストです。</li>
+      <li><b>参照集合 <code>ref</code></b>: PCA および白色化（<code>Whitener</code>）のフィットには、学習動画から抽出した固定の <b>5,998 stack</b>（<code>fill_eval.fill_sets</code> の <code>places</code> に対応）を使います。評価対象 <code>Zurich</code> の統計は白色化にも混入しません。</li>
+      <li><b>シーンカット除外とブロック分割（<code>Zurich</code>）</b>: 隣接フレーム間の平均二乗差がランダム遠距離ペアの 1% 分位点以上となる位置をシーンカットと判定し、予測窓 `[t − M, t + M]`（<i>M</i> = max(<i>W</i>−1, Δ<sub>max</sub>) = 63 step = 50.4 秒）にカットを含む anchor を除外します。残った anchor を <b>128 秒（160 stack）の連続ブロック</b>（＋64 秒シフトしたブロック）に区切り、ブロック単位のブートストラップ信頼区間を計算します。</li>
+    </ul>
+  </div>
+
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>動画名</th><th class="num">長さ (秒)</th><th>学習 (VAE+PA)</th><th>下流評価 (fnd_dyn / fnd_guard)</th></tr></thead>
+      <tbody>
+        <tr><td><code>Amsterdam</code>, <code>Bangkok</code>, <code>Chiang_Mai</code>, <code>Istanbul</code>, <code>Kuala_Lampur</code>, <code>Singapore</code>, <code>Stockholm</code>, <code>Venice</code>, <code>Wildlife</code>（9 動画）</td><td class="num">計 47,935 秒</td><td>i.i.d. 学習対象（全 9 動画）</td><td><code>split_videos(seed=4101)</code> により <code>train</code> 7 本 / <code>val</code> 1 本 / <code>rec</code> 1 本へ動画単位で分割</td></tr>
+        <tr class="hl"><td><b><code>Zurich</code></b>（1 動画）</td><td class="num">3,900 秒</td><td><b>使用しない（held-out）</b></td><td><b>最終テスト評価（<code>zurich</code>）</b>・カット除外・128 秒ブロック分割</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ===================================================================== -->
+<section id="shapes" aria-labelledby="h-shapes">
+  <div class="sec-head"><div class="eyebrow">Section 2 · End-to-End Tensor Shapes</div><h2 id="h-shapes">2. 入出力と全層のテンソル形状フロー</h2></div>
+  <div class="prose">
+    <p>全体のデータフローと、標準基盤（<code>B = 128</code>, <code>enc_width W = 512</code>, <code>enc_blocks = 8</code>, <code>pred_width = 256</code>, <code>pred_blocks = 1</code>）におけるテンソル形状を示します。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 1: 入力動画 stack から VAE → PA → 評価読み出しまでのテンソル形状フロー</div>
+    <div class="diagram">
+      <svg id="d-shapes" viewBox="0 0 880 280" role="img" aria-label="入力から TubeletVAE、merge、PAEncoder、Predictor、評価出力までのテンソル形状フロー図"></svg>
+    </div>
+    <figcaption><code>t8c8</code> と <code>t16c32</code> は VAE 内部の tubelet 格子が異なりますが、<code>tok_vae.merge()</code> によってどちらも<b>同一の <code>(B, 256, 32)</code></b>（時間 <i>T</i> = 4 × 空間 8×8 = 256 トークン、次元 32）へ整形されて 2 段目 PA に入ります。そのため PA のパラメータ数・Attention 計算量・評価次元は両形状で同一です。</figcaption>
+  </figure>
+
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>ステージ</th><th>関数 / モジュール</th><th>出力形状（<code>B=128, W=512</code> での数値）</th><th>dtype</th><th>備考</th></tr></thead>
+      <tbody>
+        <tr><td>入力 stack</td><td><code>draw_stack_pairs</code></td><td><code>(B, 8, 3, 128, 128)</code></td><td><code>uint8</code></td><td>0.8 秒（8 枚）。<code>G2</code> では <code>x_target</code> も同形状</td></tr>
+        <tr><td>tubelet 分割</td><td><code>tok_vae.to_tubelets</code></td><td><code>t8c8</code>: <code>(B·1024, 6, 8, 8)</code><br><code>t16c32</code>: <code>(B·256, 6, 16, 16)</code></td><td><code>float32</code></td><td>2 連続フレームの RGB を 6 ch に結合。バッチ軸へ展開し空間・時間リークなし</td></tr>
+        <tr><td>VAE 事後分布</td><td><code>TubeletVAE.posterior</code></td><td><code>t8c8</code>: <code>μ, ℓ</code> 各 <code>(B, 4, 16, 16, 8)</code><br><code>t16c32</code>: <code>μ, ℓ</code> 各 <code>(B, 4, 8, 8, 32)</code></td><td><code>float32</code></td><td>どちらも 1 stack あたり 8,192 要素（圧縮率 1/48）</td></tr>
+        <tr class="hl"><td>PA トークン化</td><td><code>tok_vae.merge(μ.detach())</code></td><td><b><code>(B, 256, 32)</code></b>（両形状共通）</td><td><code>float32</code></td><td>時間優先順 ω = <i>j</i>·64 + <i>r</i>·8 + <i>c</i>。<code>t8c8</code> は 2×2 近傍の 8 ch を <code>(2a+b)·8 + c</code> で 32 ch へ統合</td></tr>
+        <tr><td>PA 入力埋め込み</td><td><code>MuEmbed</code></td><td><code>(B, 256, W)</code> = <code>(128, 256, 512)</code></td><td><code>float32</code></td><td><code>Linear(32→W) + sincos_3d(4, 8, W)</code>。<code>--enc-mask-token</code> 指定時は遮蔽位置をエンコーダ固有の学習可能ベクトル <code>MuEmbed.mask_token</code> に置換</td></tr>
+        <tr><td>可視抽出</td><td><code>context_index</code> + <code>take</code>（既定）</td><td>既定: <code>(B, V, W)</code>（<i>V</i> ≤ 256）<br><code>--enc-mask-token</code>: <b><code>(B, 256, W)</code> 固定</b></td><td><code>float32</code> / <code>bf16</code></td><td>既定では非隠蔽のみ抽出。<code>--enc-mask-token</code> ではマスク率によらず全 256 トークン固定長でエンコーダを計算し、計算量とメモリ上限を一定に保つ</td></tr>
+        <tr class="hl"><td>PA エンコーダ出力</td><td><code>PAEncoder</code>（8 層 <code>HybridNorm</code>）</td><td>学習時: <code>(B, V or 256, 512)</code><br>評価 <code>h_fn</code>: <b><code>(B, 256, 512)</code> → flat <code>(B, 131072)</code></b></td><td><code>float32</code></td><td>評価時 <code>h_halves</code> は <code>half_keep</code> の 128 トークンのみを <code>(B, 65536)</code> として出力（反対側の入力は常にゼロ遮断）</td></tr>
+        <tr><td>PA 予測器入力</td><td><code>complete</code> / <code>_complete_pa</code></td><td><code>(B, 256, 256)</code></td><td><code>float32</code> / <code>bf16</code></td><td>可視位置には <code>Predictor.embed(h)</code> を用い、予測（隠蔽）位置は別個の学習可能ベクトル <code>Predictor.mask_token</code> に置換して <code>st_positions(4, ell)</code> を加算</td></tr>
+        <tr><td>PA 予測出力</td><td><code>Predictor</code>（1 層 Pre-LN + <code>out</code>）</td><td><code>(B, 256, 32)</code></td><td><code>float32</code></td><td>ターゲット <code>y_target (B, 256, 32)</code> と MSE。可視化時は <code>tok_vae.unmerge</code> → <code>vae.decode</code> で <code>(B, 8, 3, 128, 128)</code> の画素へ逆変換可能</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ===================================================================== -->
+<section id="vae" aria-labelledby="h-vae">
+  <div class="sec-head"><div class="eyebrow">Section 3 · Level-1 Tubelet VAE</div><h2 id="h-vae">3. 1 段目モデル: Tubelet VAE と β-ELBO</h2></div>
+  <div class="prose">
+    <p>実装は <code>exp/vision/tok_vae.py</code> と <code>exp/lib/elbo.py</code> です。1 段目の役割は、ピクセル空間の高周波ノイズを 2 段目の L2 予測誤差へ持ち込まず、<b>KL 正則化による滑らかな潜在空間</b>を局所独立に構成することです。</p>
+    <h3>3.1 アーキテクチャ（<code>TubeletVAE</code>、<code>width = 64</code>）</h3>
+    <ul>
+      <li><b>tubelet 単位の独立処理</b>: 入力 <code>(B, 8, 3, 128, 128)</code> を <code>to_tubelets</code> で <code>(N, 6, p, p)</code> に展開し、すべての Conv 層は tubelet 1 個を独立に処理します（BatchNorm 不使用）。<code>downs = log<sub>2</sub>(p / 4)</code> 回のストライド 2 畳み込みで常に <code>4×4</code> 特徴マップへ縮小し、<code>Flatten → Linear</code> へ渡します。</li>
+      <li><b><code>t8c8</code>（<code>p = 8, C = 8, downs = 1</code>）</b>:
+        <ul>
+          <li>Encoder: <code>Conv2d(6→64, k=3, s=1, p=1) → GELU → Conv2d(64→128, k=4, s=2, p=1) → GELU → Flatten(2048) → Linear(2048→16)</code>（前半 8 ch が <i>μ</i>、後半 8 ch が <i>ℓ</i> = ln <i>s</i><sup>2</sup>）。</li>
+          <li>Decoder: <code>Linear(8→2048) → Unflatten(128, 4, 4) → GELU → ConvTranspose2d(128→64, k=4, s=2, p=1) → GELU → Conv2d(64→6, k=3, s=1, p=1)</code>。</li>
+        </ul>
+      </li>
+      <li><b><code>t16c32</code>（<code>p = 16, C = 32, downs = 2</code>）</b>:
+        <ul>
+          <li>Encoder: <code>Conv2d(6→64, k=3) → GELU → Conv2d(64→128, k=4, s=2) → GELU → Conv2d(128→128, k=4, s=2) → GELU → Flatten(2048) → Linear(2048→64)</code>（<i>μ, ℓ</i> 各 32 ch）。</li>
+          <li>Decoder: <code>Linear(32→2048) → Unflatten(128, 4, 4) → [GELU → ConvT2d(128→128, k=4, s=2)] → [GELU → ConvT2d(128→64, k=4, s=2)] → GELU → Conv2d(64→6, k=3)</code>。</li>
+        </ul>
+      </li>
+      <li><b>初期化（<code>_init</code>）</b>: エンコーダ最終 <code>Linear</code> の <i>ℓ</i>（後半 <i>C</i> 行）の重みとバイアスを <b>0 で初期化</b>し、初期事後分散を <i>s</i><sup>2</sup> = 1 に揃えます。観測ノイズの学習スカラー <code>log_sigma</code>（0 次元パラメータ）は <code>0.5 * ln(0.0743) ≈ -1.2998</code>（データ全体分散 <i>σ</i><sub>0</sub><sup>2</sup> = 0.0743）で初期化します。</li>
+    </ul>
+  </div>
+
+  <div class="eq-box">
+    <span class="eq-lbl">式 (1): 連続化ガウス尤度・KL 発散・次元正規化 β-ELBO（<code>exp/lib/elbo.py</code>, <code>tok_vae.neg_elbo</code>）</span>
+    y = (x + u) / 256,   u ~ U[0, 1)<sup>8×3×128×128</sup>    (連続化 / dequantize)<br>
+    z = μ + exp(ℓ / 2) ⊙ ε,   ε ~ N(0, I)               (再パラメータ化)<br>
+    NLL(y, ŷ, σ) = ‖y − ŷ‖<sub>2</sub><sup>2</sup> / (2σ<sup>2</sup>) + D·ln σ + (D / 2)·ln(2π),   D = 393,216<br>
+    KL(q ‖ p)    = (1 / 2) · Σ (μ<sub>j</sub><sup>2</sup> + exp(ℓ<sub>j</sub>) − 1 − ℓ<sub>j</sub>)      (単位: nat)<br>
+    L<sub>VAE</sub>         = E<sub>batch</sub>[ (NLL + β · KL) / D ]         (標準 β = 1.0)
+  </div>
+
+  <div class="note-box">
+    <b><code>t8c8</code> vs <code>t16c32</code> の構造差と <code>--pullback</code> 廃止の根拠</b>
+    <p><code>t8c8</code> は <code>merge</code> 後の 32 次元が「16×16 領域内の 4 象限（2×2）× 各 8 ch」に明示的に分離されているため、空間境界の局所構造（柱 3 空間穴埋め）に強い一方、1 tubelet 8 ch の狭いボトルネックにより色味がわずかに褪せます（<code>val_mse ≈ 0.0072</code>）。<code>t16c32</code> は 16×16 領域を 32 ch でまとめて符号化するため色彩・細部（<code>val_mse ≈ 0.0065〜0.0067</code>）と <code>256×4</code> の時間予測に優れます。</p>
+    <p>また、v1 で使った <code>--pullback</code>（各潜在軸 <i>k</i> にデコーダのヤコビアンノルム ‖∂<i>D</i>(0)/∂<i>z<sub>k</sub></i>‖<sub>2</sub> を RMS=1 に正規化して掛ける補正）は、<code>v2s3</code> のアブレーションにより「静止画素変化が大きい軸を強調する一方で、時間予測和・実効ランク・対自身 VAE 予測を悪化させる」ことが確認されたため、<b>現行標準基盤では無効（<code>pullback = False</code>）</b>とします。</p>
+  </div>
+</section>
+
+<!-- ===================================================================== -->
+<section id="pa" aria-labelledby="h-pa">
+  <div class="sec-head"><div class="eyebrow">Section 4 · Level-2 PA Architecture</div><h2 id="h-pa">4. 2 段目モデル: PA Encoder（<code>HybridNorm</code>）と標準 ViT Predictor</h2></div>
+  <div class="prose">
+    <p>実装は <code>exp/vision/pa.py</code>・<code>exp/vision/jepa.py</code>・<code>exp/vision/fnd_jepa.py</code> にあります。v2 では <code>LayerScale</code>・<code>LinearKoopmanPredictor</code>・<code>state_fn</code> を廃止し、標準的な Transformer ブロックと浅い ViT 予測器のみで構成します。</p>
+    <h3>4.1 入力埋め込み（<code>MuEmbed</code>）と 3D 正弦波位置符号（<code>sincos_3d</code>）</h3>
+    <ul>
+      <li><code>y = Linear(32 → W)(tokens) + sincos_3d(T=4, G=8, dim=W)</code>。</li>
+      <li><code>Linear(32 → W)</code> は LeCun truncated normal（標準偏差 1/√32、±2σ で切断、ゼロバイアス）で初期化します（シード <code>seed + 71</code>）。</li>
+      <li><code>sincos_3d</code> は <code>W</code> 次元を時間 <i>t</i>・縦 <i>r</i>・横 <i>c</i> の固定正弦波埋め込みに分割して連結した非学習バッファです。</li>
+    </ul>
+    <h3>4.2 エンコーダブロック（<code>PANormBlock</code>、標準は <code>HybridNorm</code>）</h3>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 2: <code>PANormBlock</code> の 4 正規化モード比較（標準採用: <code>HybridNorm</code>, NeurIPS 2025）</div>
+    <div class="diagram">
+      <svg id="d-norm" viewBox="0 0 880 235" role="img" aria-label="Pre-LN、Peri-LN、HybridNorm、Pre-QK の Transformer ブロック構造比較図"></svg>
+    </div>
+    <figcaption><code>HybridNorm</code>（Zhuo et al., NeurIPS 2025）は Attention 前に層正規化を置かず、投影後の <code>Q, K, V</code> それぞれにヘッド単位の <code>RMSNorm(head_dim=64, ε=1e-6)</code> を掛けて内積発散を抑えます。さらに FFN 残差加算の直後に <code>Post-RMSNorm(W, ε=1e-6)</code> を置くことで残差ストリームの振幅を制御するため、<code>LayerScale</code> も末尾の追加正規化（<code>out_norm = Identity()</code>）も不要です。</figcaption>
+  </figure>
+
+  <div class="eq-box">
+    <span class="eq-lbl">式 (2): <code>HybridNorm</code> 1 ブロックの正確な順伝播（<code>pa.py:PANormBlock.forward_masked</code>）</span>
+    (Q, K, V) = split<sub>3</sub>(Linear<sub>W→3W</sub>(x))   → 各 (B, H, L, d<sub>h</sub>),  H = W / 64,  d<sub>h</sub> = 64<br>
+    Q̃ = RMSNorm<sub>d_h</sub>(Q),   K̃ = RMSNorm<sub>d_h</sub>(K),   Ṽ = RMSNorm<sub>d_h</sub>(V)   (ε = 10<sup>−6</sup>)<br>
+    y  = x + Linear<sub>W→W</sub>(SDPA(Q̃, K̃, Ṽ; attn_mask))<br>
+    x' = RMSNorm<sub>W</sub>(y + Linear<sub>4W→W</sub>(GELU(Linear<sub>W→4W</sub>(y))))
+  </div>
+
+  <div class="prose">
+    <h3>4.3 μP スケーリング・初期化・最適化（<code>build</code>, <code>mup_mults</code>, <code>_optimizer</code>）</h3>
+    <ul>
+      <li><b>エンコーダ規模</b>: 標準基盤は <b><code>enc_width = 512, enc_blocks = 8</code></b>（<code>heads = 8</code>, <code>head_dim = 64</code>, <code>MLP_RATIO = 4</code> → FFN 隠れ幅 2,048）。基準幅 <code>BASE_WIDTH = 256</code> に対する幅倍率 <i>k<sub>w</sub></i> = <i>W</i> / 256 = 2.0。</li>
+      <li><b>初期化（<code>_init_pa_parts</code>）</b>: すべての <code>Linear</code> 重みは <code>INIT_STD = 0.02</code> の truncated normal（±2σ 切断、ゼロバイアス）からサンプルし、μP モード（標準）では幅倍率 <i>k<sub>w</sub></i><sup>−1/2</sup>（<i>W</i>=512 で 1/√2）を乗算します。<code>RMSNorm</code> 重みはすべて 1 で初期化します。</li>
+      <li><b>予測器（<code>Predictor</code>）</b>:
+        <ul>
+          <li><code>embed: Linear(W → 256)</code>（LeCun 初期化 × μP <i>k<sub>w</sub></i><sup>−1/2</sup>）＋学習可能 <code>mask_token (256,)</code>（σ = 0.02）。</li>
+          <li><b>シフト条件付き 3D 位置符号（<code>Predictor.st_positions</code>）</b>: 位置 <i>(i, p)</i>（時刻 <i>i</i> ∈ {0,1,2,3}、空間 <i>p</i> ∈ {0,…,63}）に対し、固定正弦波の和 <b><i>e</i>(<i>i, p</i>; <i>ℓ</i>) = <i>e<sub>P</sub></i>(<i>p</i>) + <i>φ</i>(<i>i</i> − 1.5) + <i>ψ</i>(<i>ℓ</i>)</b> ∈ ℝ<sup>256</sup> を加算します（パラメータなし）。ここで <i>ℓ</i> は <code>G2</code> の方向・時間幅スカラーです。</li>
+          <li><b>Transformer ブロック</b>: 標準 Pre-LN <code>Block(dim=256, heads=4)</code> を <b><code>pred_blocks = 1</code> 層</b>のみ適用します（深い予測器がダイナミクスを肩代わりするのを防ぐため）。出力は <code>Linear(256 → 32)(LayerNorm(x))</code> です。</li>
+        </ul>
+      </li>
+      <li><b>最適化（AdamW）</b>: <code>betas = (0.9, 0.999)</code>, <code>eps = 1e-8</code>, <b><code>weight_decay = 0.0</code></b>。学習率スケジュール（<code>iid.lr_at</code>）は <code>warmup = 1000</code> step の線形昇温後、<code>steps = 6000</code> までコサイン減衰で 0 まで下げます。ピーク学習率は <b>VAE <code>lr = 1e-3</code></b>・<b>PA <code>pa_lr = 3e-4</code></b>。μP 倍率は <code>PAEncoder</code> 内部 <code>Linear</code> と <code>Predictor.embed</code> に <i>k<sub>w</sub></i><sup>−1</sup>（<i>W</i>=512 で 0.5 倍）、それ以外（VAE 全体・<code>MuEmbed</code>・norm・バイアス・<code>Predictor</code> ブロックおよび <code>out</code>）に 1.0 倍を掛けます。</li>
+    </ul>
+    <h3>4.4 固定長マスクトークン（<code>--enc-mask-token</code>）と演算精度（<code>--precision</code>）</h3>
+    <ul>
+      <li><b>エンコーダ側・予測器側で別個のマスクトークン（<code>--enc-mask-token</code>）</b>: <code>MuEmbed</code> にエンコーダ専用の <code>mask_token (W,)</code>（標準偏差 0.02 で独立初期化）を置き、遮蔽位置の入力ベクトルをゼロ埋めした上で <code>MuEmbed.mask_token</code> へ置換します。既定のトークン間引き方式と異なり、マスク率によらずエンコーダは常に全 256 トークン固定長で動作するため、計算量とピークメモリ上限が一定になります。さらに <code>PAEncoderNode</code> の出力後、<code>PAPredictorNode</code> 側でも遮蔽位置を予測専用の別ベクトル <code>Predictor.mask_token (256,)</code> で置き換えるため、エンコーダへの逆伝播は可視トークンのみを通ります（NaN 混入の遮断と BP との等価性は float64 オラクルで検証済み）。</li>
+      <li><b>演算精度ポリシー（<code>--precision fp32|tf32|bf16</code>）</b>: <code>fp32</code> では TF32 を無効にして完全決定論で動作し、<code>tf32</code> では CUDA matmul と cuDNN の TF32 を許可します。<code>bf16</code> では VAE の畳み込み・<code>PAEncoder</code>・<code>Predictor</code> の順伝播を bfloat16 autocast で実行しつつ、<b>β-ELBO（<code>neg_elbo</code> の NLL・KL・<code>log_sigma</code>）、PC-ALM の状態 <code>(r, λ)</code> と <code>relax_</code>、および AdamW によるパラメータ更新はすべて <code>float32</code> に保持</b>します。</li>
+      <li><b><code>torch.compile</code> と非同期 PC-ALM の事前ウォームアップ（<code>--compile</code>）</b>: <code>--compile</code> 指定時は VAE と PA モジュールを Inductor でグラフコンパイルします（<code>mode="default"</code>）。特に PC-ALM 版（<code>exp/vision/pa_pc.py</code>）では、<code>mujou.run_manually</code> が起動するマルチスレッドワーカー内で初回コンパイルが競合・デッドロックするのを防ぐため、ワーカー起動前の単一スレッド上で実バッチ形状を使ったダミーの順伝播と局所微分のウォームアップ（<code>_warmup_compile</code>）を完了させてから非同期実行へ移ります。</li>
+      <li><b>画素空間への逆射影デコード（<code>tok_vae.unmerge</code>）</b>: PA の出力トークン <code>(B, 256, 32)</code> に <code>unmerge(tokens, grid)</code>（<code>t8c8</code> で <code>grid=16</code> → <code>(B, 4, 16, 16, 8)</code>）と <code>vae.decode()</code> を順に適用すると、元の <code>(B, 8, 3, 128, 128)</code> の動画へ戻せます（可視化実装: <code>exp/vision/viz_vae_pa.py</code>）。</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================================================================== -->
+<section id="masks" aria-labelledby="h-masks">
+  <div class="sec-head"><div class="eyebrow">Section 5 · Arm G2 Masking &amp; Loss</div><h2 id="h-masks">5. マスクの形状（アーム <code>G2</code>）と予測誤差の計算</h2></div>
+  <div class="prose">
+    <p>実装は <code>exp/vision/pa.py</code> の <code>draw_g2_masks</code>・<code>draw_stack_pairs</code>・<code>pa_terms</code>・<code>joint_terms</code> です。評価の 3 本柱（未来予測・過去予測・空間穴埋め）と学習課題を 1 対 1 に対応させ、容易すぎる「中間時刻のみの補間」を除外しています。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 3: アーム <code>G2</code>（2-stack 密時空間予測）の 3 分岐とマスク・シフト符号 <i>ℓ</i></div>
+    <div class="diagram">
+      <svg id="d-g2" viewBox="0 0 880 265" role="img" aria-label="アーム G2 の未来外挿・過去外挿・全時刻空間チューブの 3 分岐仕様図"></svg>
+    </div>
+    <figcaption>バッチ <code>B = 128</code> の各サンプルは独立かつ等確率 1/3 で 3 モードのいずれかを選びます。モード 0・1 ではエンコーダが現在 stack（0.8 秒）の全 256 トークンをそのまま入力として受け取るため、評価時（<code>h_fn</code>）と入力分布のずれ（train-test shift）が起きません。モード 2 では空間欠損チューブを全 4 時刻にわたって隠すため、時間方向のコピーによる補完を防ぎ、柱 3（空間穴埋め）の予測能力を直接学習させます。</figcaption>
+  </figure>
+
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>分岐 (<code>kind</code>)</th><th>確率</th><th>時間シフト Δ (stack 単位)</th><th>位置条件スカラー <i>ℓ</i></th><th><code>enc_hidden</code> (エンコーダ遮蔽)</th><th><code>pred_mask</code> (損失対象)</th></tr></thead>
+      <tbody>
+        <tr><td><b>0: 未来外挿</b></td><td>1/3</td><td><code>+d</code>（<i>d</i> ∈ [1, 8], 0.8〜6.4 秒先）</td><td><code>+(log<sub>2</sub> d + 1.0)</code> ∈ [+1, +4]</td><td>全 <code>False</code>（256/256 可視）</td><td>全 <code>True</code>（未来 256/256 予測）</td></tr>
+        <tr><td><b>1: 過去外挿</b></td><td>1/3</td><td><code>−d</code>（<i>d</i> ∈ [1, 8], 0.8〜6.4 秒前）</td><td><code>−(log<sub>2</sub> d + 1.0)</code> ∈ [−4, −1]</td><td>全 <code>False</code>（256/256 可視）</td><td>全 <code>True</code>（過去 256/256 予測）</td></tr>
+        <tr><td><b>2: 空間穴埋め</b></td><td>1/3</td><td><code>0</code>（同一 stack: <code>x_target = x</code>）</td><td><code>0.0</code></td><td>連続長方形チューブ <code>tube</code>（全 4 時刻共通）</td><td><code>tube</code>（隠蔽領域のみ予測）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="prose">
+    <h3>5.1 具体的なサンプリング規則とパディング遮蔽</h3>
+    <ul>
+      <li><b>ラグ <i>d</i> の対数一様抽出</b>: <i>u</i> ~ U[0, 1) に対し <i>d</i> = clamp(round(exp(<i>u</i> ln <i>s</i><sub>max</sub>)), 1, <i>s</i><sub>max</sub>)（標準 <code>s_max = 8</code>）。<i>ℓ</i> の符号で未来（正）・過去（負）・現在空間（0）を区別し、|<i>ℓ</i>| ≥ 1.0 として Δ = 0（<i>ℓ</i> = 0）との衝突を避けています。</li>
+      <li><b>空間チューブ長方形（<code>kind = 2</code>）</b>: 8×8 格子上で面積 <i>h</i>·<i>w</i> ∈ [⌈0.25·64⌉, ⌊0.75·64⌋] = <b>[16, 48]</b>（25%〜75%）を満たす (<i>h, w</i>) ペアの集合から一様に 1 組を選び、左上座標 (<i>r</i><sub>0</sub>, <i>c</i><sub>0</sub>) を収まる範囲で一様抽出します。この 2D マスクを全 4 時刻へ展開（<code>expand(B, 4, 8, 8)</code>）するため、フレーム間のコピーで穴を埋められません。</li>
+      <li><b>可視トークン抽出とリーク防止（<code>context_index</code>）</b>: 各サンプルの可視トークン位置を昇順に取り出し、バッチ内最大可視数 <i>V</i> = max<sub><i>b</i></sub> |<i>V<sub>b</sub></i>| に揃えた <code>keep (B, V)</code> と有効フラグ <code>valid (B, V)</code> を作ります。PA エンコーダの SDPA には <code>attn_mask = valid[:, None, None, :]</code> を渡すため、隠蔽トークンやパディング位置の情報はエンコーダの Attention に混入しません。</li>
+    </ul>
+  </div>
+
+  <div class="eq-box">
+    <span class="eq-lbl">式 (3): PA 予測損失 <i>L</i><sub>PA</sub>、同時学習の総損失 <i>L</i>、および検証時相対誤差 <code>val_rel</code></span>
+    e<sub>b,ω</sub>   = (1 / 32) · ‖ŷ<sub>b,ω</sub> − y<sup>tgt</sup><sub>b,ω</sub>‖<sub>2</sub><sup>2</sup>,     y<sup>tgt</sup> = tok_vae.merge(μ(x<sub>target</sub>).detach())<br>
+    per<sub>b</sub>   = (Σ<sub>ω∈U_b</sub> e<sub>b,ω</sub>) / |U<sub>b</sub>|,       U<sub>b</sub> = {ω : pred_mask<sub>b,ω</sub> = True}<br>
+    L<sub>PA</sub>    = (1 / B) · Σ<sub>b=1..B</sub> per<sub>b</sub>     (+ vis_weight · L<sub>vis</sub>; 標準は vis_weight = 0.0)<br>
+    L<sub>total</sub> = L<sub>VAE</sub> + L<sub>PA</sub> = (−L<sub>β</sub> / D) + L<sub>PA</sub><br>
+    val_rel = [ Σ<sub>b, ω∈U_b</sub> ‖ŷ<sub>b,ω</sub> − y<sup>tgt</sup><sub>b,ω</sub>‖<sub>2</sub><sup>2</sup> ] / [ Σ<sub>b, ω∈U_b</sub> ‖y<sup>tgt</sup><sub>b,ω</sub> − ȳ<sub>ω</sub>‖<sub>2</sub><sup>2</sup> ]
+  </div>
+</section>
+
+<!-- ===================================================================== -->
+<section id="pcalm" aria-labelledby="h-pcalm">
+  <div class="sec-head"><div class="eyebrow">Section 6 · 3-Node Local PC-ALM</div><h2 id="h-pcalm">6. 局所・非同期学習則 PC-ALM（3 ノード分割）の数理</h2></div>
+  <div class="prose">
+    <p>実装は <code>exp/vision/pa_pc.py</code> と <code>mujou/src/mujou/pc/functional.py</code> にあります（<code>mujou/</code> 本体は無改変）。ノード間をまたぐ <code>.backward()</code>・共有計算グラフ・グローバル同期バリアを使わずに、BP と同一の勾配更新を実現します。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 4: 3 ノード PC-ALM トポロジと 1 バッチ 5 ティックの信号・credit 伝達タイムライン</div>
+    <div class="diagram">
+      <svg id="d-pc" viewBox="0 0 880 260" role="img" aria-label="PAInput、VAENode、PAEncoderNode、PAPredictorNode のポート接続と 5 ティック伝達図"></svg>
+    </div>
+    <figcaption><code>VAENode → PAEncoderNode</code> は片方向ポート（<code>Port(send=VAETokensG2)</code>）であり、credit 返送経路自体が構造上存在しません。<code>PAEncoderNode ⇄ PAPredictorNode</code> の間だけを双方向 <code>MultiPort</code> で結び、活動 <code>h</code>（可視を元の位置へ散布し隠蔽位置を 0 とした <code>(B, 256, W)</code>）とターゲット <code>y</code> を同期ペアで送ります。</figcaption>
+  </figure>
+
+  <div class="eq-box">
+    <span class="eq-lbl">式 (4): PC-ALM 緩和方程式とデッドビート 1 歩収束の導出（<code>mujou.pc.functional.relax_</code>, <code>pa_pc.py</code>）</span>
+    連続時間 ODE:   τ<sub>h</sub> · dr/dt = −(r + λ + g) − (τ<sub>h</sub> / τ<sub>r</sub>)·r,     τ<sub>λ</sub> · dλ/dt = r<br>
+    陽的オイラー:   r ← r − (dt / τ<sub>h</sub>) · [(1 + τ<sub>h</sub>/τ<sub>r</sub>)·r + λ + g],     λ ← λ + (dt / τ<sub>λ</sub>)·r<br><br>
+    設定 (<code>default_tau</code>):  τ<sub>h</sub> = 4 ms,  τ<sub>λ</sub> = 2 ms,  τ<sub>r</sub> = 4 ms,  dt = period = 2 ms<br>
+      ⇒ dt / τ<sub>h</sub> = 0.5,   1 + τ<sub>h</sub> / τ<sub>r</sub> = 2.0,   dt / τ<sub>λ</sub> = 1.0<br>
+    バッチ先頭 (r = 0, λ = 0) に credit g が届いた 1 歩後:<br>
+      r ← −0.5 · g,   λ ← −0.5 · g   ⇒   <b>δ = r + λ = −g</b>（厳密なデッドビート収束）<br><br>
+    各ノードの局所エネルギー微分（すべて自ノード内完結）:<br>
+      1) VAENode:         g<sub>θ_VAE</sub>  = ∂(−L<sub>β</sub> / D) / ∂θ<sub>VAE</sub>   （出力 μ, μ<sub>tgt</sub> は detach 送信）<br>
+      2) PAPredictorNode: (g<sub>in</sub>, g<sub>θ_pred</sub>) = ∂E<sub>pred</sub> / ∂(h<sub>leaf</sub>, θ<sub>pred</sub>)  （g<sub>in</sub> を credit 返送）<br>
+      3) PAEncoderNode:   g<sub>θ_enc</sub>  = ∂(−⟨h<sub>ctx</sub>, δ⟩) / ∂θ<sub>enc</sub> = ∂⟨h<sub>ctx</sub>, g<sub>in</sub>⟩ / ∂θ<sub>enc</sub> = J<sub>θ_enc</sub><sup>⊤</sup> g<sub>in</sub>
+  </div>
+
+  <div class="prose">
+    <ul>
+      <li><b>5 ティックの進行（<code>STEPS_PER_BATCH = 5</code>, <code>learn_interval = 10 ms</code>）</b>: ティック 1〜3 で 3 ホップ（<code>inp → vae → pa_enc → pa_pred</code>）の順伝播が完了し、ティック 4 で <code>pa_pred</code> が計算した <i>g</i><sub>in</sub> が <code>pa_enc</code> に届き、ティック 5 で <code>pa_enc</code> が 1 歩緩和（<i>δ</i> = −<i>g</i><sub>in</sub>）して全 3 ノードが更新前の重みに対して同時に <code>CosineAdamW</code> で更新します。</li>
+      <li><b>理論オラクル検証（<code>tests/vision/test_pa_pc.py</code>）</b>: float64 で BP（<code>pa.py</code>）と PC-ALM（<code>pa_pc.py</code>）を 4 step 連続実行し、全パラメータ（VAE・Encoder・Predictor）が <b>誤差 &lt; 10<sup>−10</sup>（機械精度）で一致</b>すること、および非デッドビートのシャッフル非同期スケジュールでも平衡点へ収束することを自動テストで確認しています。</li>
+      <li><b>計算コスト（RTX 4090, <code>B = 128</code>, <code>512×8</code>, <code>--checkpoint-blocks</code>）</b>: 6,000 step で約 141 分（BP 約 96 分の約 1.47 倍）。チェックポイント形式は <code>pa.py</code> と互換性があり、同じ評価コード（<code>h_fn</code>・<code>h_halves</code>・<code>vae_fn</code>）でそのまま読み込めます。</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================================================================== -->
+<section id="eval" aria-labelledby="h-eval">
+  <div class="sec-head"><div class="eyebrow">Section 7 · Evaluation Pipeline &amp; Formulas</div><h2 id="h-eval">7. 評価パイプラインと全指標の計算式</h2></div>
+  <div class="prose">
+    <p>評価コードは <code>exp/vision/fnd_dyn.py</code>・<code>exp/vision/fnd_guard.py</code>・<code>exp/lib/dynpred.py</code>・<code>exp/lib/gru_dyn.py</code>・<code>exp/lib/midpoint.py</code>・<code>exp/vision/results/vae_pa/judge_v2.py</code> にあります。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 5: 表現抽出 → PCA → 白色化 → 3 本柱＆固定ターゲット評価の計算パイプライン</div>
+    <div class="diagram">
+      <svg id="d-eval" viewBox="0 0 880 250" role="img" aria-label="128px 非重複 stack 列から PCA、白色化、柱1・2・3 および固定ターゲット評価までの計算フロー図"></svg>
+    </div>
+    <figcaption>すべての評価では <code>float64</code> でモーメント計算とリッジ回帰を行います。<code>Whitener</code> は直交回転不変・座標スケール不変（各主成分の分散を 1 に揃える）であるため、特徴ベクトルの定数倍や回転でスコアを操作できません。</figcaption>
+  </figure>
+
+  <div class="prose">
+    <h3>7.1 表現抽出・PCA・白色化（<code>encode_code</code>, <code>Whitener</code>）</h3>
+    <ol>
+      <li><b>表現抽出</b>: 柱 1・2 では <code>h_fn</code> が全 256 トークンをマスクなしでエンコードし <code>(N, 256·W)</code>（<code>512×8</code> で 131,072 次元）を出力します。柱 3 では <code>h_halves(x, half)</code> が 6 種の半分（<code>left, right, top, bottom, early, late</code>）それぞれの 128 トークン<b>のみ</b>をエンコーダへ通し <code>(N, 128·W)</code> を出力します（反対側からの情報リークなし）。<code>init-h@vae</code> 対照は <code>"&lt;step0_ckpt&gt;,&lt;step6000_ckpt&gt;"</code> を指定して step 6000 の VAE と step 0 の PA エンコーダを組み合わせます。</li>
+      <li><b>1,024 次元 PCA（<code>PCACode.fit</code>）</b>: 高次元表現（65,536〜131,072 次元）の共分散行列をそのまま計算できないため、参照集合 <code>ref</code>（5,998 stack）上で <code>ZPCA_DIM = 1024</code> 次元へ射影します（<code>vae_fn</code> の 8,192 次元も同条件）。</li>
+      <li><b>白色化（<code>Whitener.fit</code>）</b>: <code>ref</code> 上の float64 平均 <i>μ</i> と共分散 <i>C</i> = <i>U</i>Λ<i>U</i><sup>⊤</sup>（固有値降順）から上位 <i>k</i> 次元（標準 <b><code>k = 64</code></b>、固定ターゲット診断時は <code>k = 256</code>）を取り、<i>ε</i> = 10<sup>−6</sup>·tr(<i>C</i>)/<i>D</i> で正則化した白色化座標 <b><i>w<sub>i</sub></i> = (<i>U<sub>k</sub></i><sup>⊤</sup>(<i>z</i> − <i>μ</i>))<sub><i>i</i></sub> / √(<i>λ<sub>i</sub></i> + <i>ε</i>)</b> ∈ ℝ<sup><i>k</i></sup> を作ります。退化条件 <i>λ<sub>k</sub></i> ≤ 10<sup>−12</sup><i>λ</i><sub>1</sub> に該当した表現は <code>unmeasurable</code> として失格扱いになります。</li>
+    </ol>
+
+    <h3>7.2 柱 1（未来予測）&amp; 柱 2（過去予測）の具体的な計算</h3>
+    <ul>
+      <li><b>ラグと系列反転</b>: 対象ラグは <code>LAGS = (1, 2, 4, 8, 16, 32)</code>（0.8 秒〜25.6 秒の 2 倍刻み 6 点）。柱 2（過去予測）は各動画系列を時間反転（<code>SeqSet.reversed()</code>）した上で同じ手順を実行します。</li>
+      <li><b>2 点線形モデル（<code>dynpred.fit_linear</code>）</b>: 各ラグ Δ ごとに現在と Δ 前の 2 点 <i>x<sub>t</sub></i> = [<i>w<sub>t</sub></i>; <i>w</i><sub><i>t</i>−Δ</sub>] ∈ ℝ<sup>2<i>k</i></sup> から <i>w</i><sub><i>t</i>+Δ</sub> ∈ ℝ<sup><i>k</i></sup> をリッジ回帰 ŵ<sub><i>t</i>+Δ</sub> = <i>M x<sub>t</sub></i> + <i>c</i> で予測します。正則化係数 <i>α</i> = <i>c</i>·tr(<i>C</i><sub>00</sub>)/(2<i>k</i>) を <code>ALPHA_SCALES = {10<sup>−8</sup>, 10<sup>−7</sup>, …, 10<sup>0</sup>}</code> の 9 点で <code>train</code>（7 動画）でフィットし、<code>val</code>（1 動画）で二乗誤差最小の <i>α</i> を選びます。このモデル族はコピー（<i>M</i> = [<i>I</i>, 0]）、等速外挿（[2<i>I</i>, −<i>I</i>]）、気候平均（<i>M</i> = 0）をすべて含みます。</li>
+      <li><b>非線形 <code>minGRU</code>（<code>gru_dyn.GRUPredictor</code>）</b>: 過去 <code>window = 64</code> ステップ（51.2 秒、先頭 <code>burn = 8</code> ステップは評価除外）の履歴を <code>layers ∈ {1, 2, 3}</code> 層・幅 256 の <code>MinGRUStack</code> に通し、2 点線形予測へ残差を加算して ŵ<sub><i>t</i>+Δ</sub> = ŵ<sup>lin</sup><sub><i>t</i>+Δ</sub> + <i>A</i><sub>Δ</sub><i>y<sub>t</sub></i> + <i>b</i><sub>Δ</sub> を出力します。エポック 0 は <i>A</i><sub>Δ</sub> = 0, <i>b</i><sub>Δ</sub> = 0 で 2 点線形と一致させ、<code>val</code> 損失最小のエポックを早期終了（<code>patience = 10</code>）で採用します。なお、現行の 1 動画 <code>val</code> ではエポック 1 以降で検証損失が微増するため、全表現で <code>best = 0</code>（最適 2 点線形初期化）に戻る点はレポート本編に明記しています。</li>
+    </ul>
+  </div>
+
+  <div class="eq-box">
+    <span class="eq-lbl">式 (5): 誤差比 <i>R</i><sub>copy</sub>, <i>R</i><sub>clim</sub> と対数台形平均（<code>exp/lib/dynpred.py</code>, <code>judge_v2.py</code>）</span>
+    R<sub>copy</sub>(Δ) = Σ<sub>t</sub> ‖ŵ<sub>t+Δ</sub> − w<sub>t+Δ</sub>‖<sub>2</sub><sup>2</sup>  /  Σ<sub>t</sub> ‖w<sub>t</sub> − w<sub>t+Δ</sub>‖<sub>2</sub><sup>2</sup><br>
+    R<sub>clim</sub>(Δ) = Σ<sub>t</sub> ‖ŵ<sub>t+Δ</sub> − w<sub>t+Δ</sub>‖<sub>2</sub><sup>2</sup>  /  Σ<sub>t</sub> ‖w̄<sub>train</sub> − w<sub>t+Δ</sub>‖<sub>2</sub><sup>2</sup><br><br>
+    集約スコア（対数時間軸の台形積分 = ラグ間の幾何平均の自然対数）:<br>
+    mean_log(R) = [ 1 / ln(Δ<sub>max</sub> / Δ<sub>min</sub>) ] · Σ<sub>i</sub> (1/2)·(ln R(Δ<sub>i</sub>) + ln R(Δ<sub>i+1</sub>)) · ln(Δ<sub>i+1</sub> / Δ<sub>i</sub>)<br>
+    ※ 等比ラグ Δ ∈ {1, 2, 4, 8, 16, 32} では ln(Δ<sub>i+1</sub>/Δ<sub>i</sub>) = ln 2 が一定のため、全オクターブに等しい重みが掛かります。<br>
+    換算目安: 0.00 = 1.00倍 / −0.25 ≈ 0.78倍 / −0.50 ≈ 0.61倍 / −0.69 ≈ 0.50倍 / 差 −0.01 ≈ 約 1% 誤差減
+  </div>
+
+  <div class="prose">
+    <h3>7.3 柱 3（128 px 空間穴埋め: <code>fnd_guard now</code>）</h3>
+    <ul>
+      <li>4 種の空間ペア <code>(a, b) ∈ {(left, right), (right, left), (top, bottom), (bottom, top)}</code> それぞれで、<code>ref</code> 上の両半分の中心化コードを結合した<b>共通の <code>Whitener(k=64)</code></b> をフィットします。</li>
+      <li><code>train</code> でリッジ回帰 ŵ<sub><i>b</i></sub> = <i>M w<sub>a</sub></i> + <i>c</i>（<code>val</code> で <i>α</i> 選択）を学習し、<code>zurich</code> 上で式 (6) を計算して 4 ペアで算術平均（4 ペアの幾何平均の対数）を取ります（参考値として時間ペア <code>early↔late</code> も同様に算出）。</li>
+    </ul>
+  </div>
+
+  <div class="eq-box">
+    <span class="eq-lbl">式 (6): 柱 3（128 px 半画面空間穴埋め）のペア別対数比（<code>fnd_guard.py:half_rows</code>, <code>judge_v2.py:_now_score</code>）</span>
+    R<sub>copy</sub>(a→b) = Σ ‖ŵ<sub>b</sub> − w<sub>b</sub>‖<sub>2</sub><sup>2</sup>  /  Σ ‖(w<sub>a</sub> − μ<sub>a</sub>) − (w<sub>b</sub> − μ<sub>b</sub>)‖<sub>2</sub><sup>2</sup>   (各半分の訓練平均を補正したコピー)<br>
+    R<sub>clim</sub>(a→b) = Σ ‖ŵ<sub>b</sub> − w<sub>b</sub>‖<sub>2</sub><sup>2</sup>  /  Σ ‖μ<sub>b</sub> − w<sub>b</sub>‖<sub>2</sub><sup>2</sup><br>
+    P3<sub>spatial</sub>   = (1 / 4) · Σ<sub>(a,b) ∈ {L→R, R→L, T→B, B→T}</sub> ln R(a→b)
+  </div>
+
+  <div class="prose">
+    <h3>7.4 自己予測の AR(1) 下界と「固定ターゲット交差予測（<code>X → VAE@6000</code>）」</h3>
+    <ul>
+      <li><b>なぜ自己予測の <code>copy</code> 単体では不公平になるか</b>: 時間相関 <i>ρ</i> の AR(1) 過程では、最適線形予測の理論値は <b><i>R</i><sub>copy</sub> = (1 + <i>ρ</i>)/2</b>、<b><i>R</i><sub>clim</sub> = 1 − <i>ρ</i><sup>2</sup></b> です。表現が高周波の時間無相関ノイズを除去して滑らか（<i>ρ</i> が大）になるほど、<i>R</i><sub>clim</sub> は大幅に下がる一方、<i>R</i><sub>copy</sub> は (1+<i>ρ</i>)/2 へ上昇します（逆に白色ノイズ <i>ρ</i> = 0 は <i>R</i><sub>copy</sub> = 0.5 で見かけ上有利）。自己予測和 ln <i>R</i><sub>copy</sub> + ln <i>R</i><sub>clim</sub> は AR(1) ではほぼ一定値（本データでは −0.80 付近）になるため、この水準を大きく下回ることが単なる平滑化を超えた予測力向上の根拠になります。</li>
+      <li><b>固定ターゲット交差予測（<code>diag_v2s3.py</code>）</b>: ターゲットの違いによる影響を除くため、入力表現 <i>X</i> の上位 <i>k</i><sub>in</sub> ∈ {16, 64, 256} 次元 <i>x<sub>t</sub></i> = [<i>w</i><sup>(<i>X</i>)</sup><sub><i>t</i></sub>; <i>w</i><sup>(<i>X</i>)</sup><sub><i>t</i>−Δ</sub>] から、<b>全モデル共通のターゲット <code>VAE@6000</code> の上位 64 次元 <i>w</i><sup>(VAE)</sup><sub><i>t</i>+Δ</sub></b> を予測します。分母（<code>copy</code> および <code>clim</code>）が全モデルで同一になるため、「PA の表現 <i>h</i> が元の VAE 表現より未来・過去をよく予測できるか」を公平に比較できます。</li>
+      <li><b>その他の補助・ガード指標</b>:
+        <ul>
+          <li><code>c/pca</code>（<code>fnd_guard content</code>）: 白色化コード <i>w<sub>t</sub></i> ∈ ℝ<sup>64</sup> から stack 最終フレームの 32×32 平均縮小画像 <i>y<sub>t</sub></i> ∈ ℝ<sup>3072</sup> への線形リッジ回帰誤差を、同じ次元の画素 PCA（<code>pca = 1.000</code>）の誤差で割った比。</li>
+          <li>実効ランク <code>rank</code>（<code>exp/lib/metrics.py:effective_rank</code>）: <code>HELD_COUNT = 1024</code> 個のトークン平均 <i>h̄</i> の特異値 <i>σ<sub>i</sub></i> から <i>p<sub>i</sub></i> = <i>σ<sub>i</sub></i><sup>2</sup> / Σ<i>σ<sub>j</sub></i><sup>2</sup> とし、exp(−Σ <i>p<sub>i</sub></i> ln <i>p<sub>i</sub></i>)。</li>
+          <li>活性チャネル数 <code>used</code>: 検証 stack 全トークン上でチャネル別平均 KL &gt; <code>0.01</code> nat を満たす VAE チャネル数（崩壊検出用）。</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<!-- ===================================================================== -->
+<section id="baseline" aria-labelledby="h-baseline">
+  <div class="sec-head"><div class="eyebrow">Section 8 · Baseline Config &amp; Code Map</div><h2 id="h-baseline">8. 今後の標準基盤設定とコード対応表</h2></div>
+  <div class="cards2">
+    <div class="card">
+      <div class="tag">推奨ベースライン（v2 G2 512×8）</div>
+      <h3>確定したハイパーパラメータ一覧</h3>
+      <ul class="small" style="margin:0;padding-left:1.3em;display:flex;flex-direction:column;gap:4px">
+        <li><b>1 段目 VAE</b>: <code>t8c8</code>（または次期比較候補 <code>t16c32</code>）、<code>width=64</code>、<code>--beta 1.0</code>、<b><code>--pullback</code> なし</b></li>
+        <li><b>2 段目 PA</b>: <code>--arm G2</code>、<code>--s-max 8</code>、<code>--norm hybrid</code>、<code>--enc-width 512</code>、<code>--enc-blocks 8</code>、<code>--pred-width 256</code>、<code>--pred-blocks 1</code>、<code>--vis-weight 0.0</code></li>
+        <li><b>最適化</b>: <code>AdamW(wd=0)</code> + μP、<code>--lr 1e-3</code>、<code>--pa-lr 3e-4</code>、<code>--batch 128</code>、<code>--warmup 1000</code>、<code>--steps 6000</code></li>
+        <li><b>PC-ALM</b>: <code>VAEPAPC</code>、<code>tau=(4ms, 2ms, 4ms)</code>、<code>period=2ms</code>、<code>learn_interval=10ms</code></li>
+        <li><b>評価基準</b>: <code>VAE@6000</code>・<code>init-h</code>・<code>init-h@vae</code> の 3 対照（<code>pca</code> は参考表示のみ）</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="tag">実行コマンド（BP / PC-ALM）</div>
+      <h3>標準基盤の単体再現コマンド</h3>
+      <pre class="code"># BP 版 (exp.vision.pa)
+python -m exp.vision.pa --hires-data 5e80d07769f5 \
+  --shape t8c8 --arm G2 --norm hybrid \
+  --enc-width 512 --enc-blocks 8 --pred-blocks 1 \
+  --s-max 8 --lr 1e-3 --pa-lr 3e-4 --beta 1.0 \
+  --steps 6000 --batch 128 --seed 0 \
+  --checkpoint-blocks --out runs/g2-bp-s512
+
+# PC-ALM 版 (exp.vision.pa_pc) — 引数完全互換
+python -m exp.vision.pa_pc --hires-data 5e80d07769f5 \
+  --shape t8c8 --arm G2 --norm hybrid \
+  --enc-width 512 --enc-blocks 8 --pred-blocks 1 \
+  --s-max 8 --lr 1e-3 --pa-lr 3e-4 --beta 1.0 \
+  --steps 6000 --batch 128 --seed 0 \
+  --checkpoint-blocks --out runs/g2-pc-s512</pre>
+    </div>
+  </div>
+
+  <div class="prose">
+    <h3>8.1 高速化・大規模モデル実測ベンチマーク（<code>v2s4</code>〜<code>v2s6</code>, RTX 4090 24 GiB 単体）</h3>
+    <p><code>--enc-mask-token + --precision bf16 + --compile</code> を組み合わせることで、精度を保ったまま大幅な高速化と省メモリ化を達成し、単一の 24 GiB GPU 上で最大 1.02B パラメータの長期学習まで実行できるようになりました。</p>
+  </div>
+
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>段階・構成</th><th>エンコーダ規模</th><th>バッチ (mb) / step</th><th>速度 (ms/step)</th><th class="num">Peak VRAM</th><th>主な到達指標（Held-out Zurich）</th></tr></thead>
+      <tbody>
+        <tr><td><code>v2s3</code> BP FP32 eager</td><td><code>512×8</code> (26.5M)</td><td>128 / 6k</td><td>961.7 (1.00×)</td><td class="num">17.55 GiB</td><td>柱 3 <code>-0.775 / -0.257</code>（seed=2）</td></tr>
+        <tr><td><code>v2s3</code> PC-ALM FP32 eager</td><td><code>512×8</code> (26.5M)</td><td>128 / 6k</td><td>1409.8 (1.00×)</td><td class="num">19.17 GiB</td><td>柱 3 <code>-0.763 / -0.253</code></td></tr>
+        <tr class="hl"><td><code>v2s4</code> BP MT + BF16</td><td><code>512×8</code> (26.5M)</td><td>128 / 6k</td><td><b>364.8 (2.49× vs MT-FP32)</b></td><td class="num"><b>10.45 GiB</b></td><td>柱 3 <code>-0.812 / -0.268</code>・固定 <code>-0.5218</code></td></tr>
+        <tr class="hl"><td><code>v2s4</code> PC-ALM MT + BF16</td><td><code>512×8</code> (26.5M)</td><td>128 / 6k</td><td><b>709.2 (1.90× vs TF32)</b></td><td class="num"><b>12.14 GiB</b></td><td>柱 3 <code>-0.795 / -0.260</code>・固定 <code>-0.5229</code></td></tr>
+        <tr><td><code>v2s6</code> BP MT + BF16 + compile</td><td><code>512×8</code> (26.5M)</td><td>128 / 60k</td><td>304.6</td><td class="num">9.02 GiB</td><td>柱 3 <b><code>-0.929 / -0.501</code></b></td></tr>
+        <tr><td><code>v2s6</code> PC-ALM MT + BF16 + compile</td><td><code>512×8</code> (26.5M)</td><td>128 / 30k</td><td>426.8</td><td class="num">12.15 GiB</td><td>柱 3 <code>-0.890 / -0.457</code>・固定 <code>-0.5303</code></td></tr>
+        <tr class="hl"><td><code>v2s6</code> BP MT + BF16 + compile</td><td><code>1024×24</code> (304M)</td><td>32 / 50k</td><td>355.2</td><td class="num">8.65 GiB</td><td>自己和 <b><code>-1.003</code></b>・固定 <code>-0.5547</code></td></tr>
+        <tr class="hl"><td><code>v2s6</code> BP MT + BF16 + compile</td><td><code>1536×36</code> (<b>1.02B</b>)</td><td>32 (mb=16) / 20k</td><td>672.3</td><td class="num"><b>20.14 GiB</b></td><td>固定 <b><code>-0.5732</code></b>・<i>R</i><sup>2</sup> = <b><code>0.597</code></b></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>役割</th><th>実装ファイル</th><th>対応する理論オラクルテスト</th></tr></thead>
+      <tbody>
+        <tr><td>128 px データ準備・時刻整合検証</td><td><code>exp/lib/tours/walking_tours.py</code>, <code>exp/vision/hi128.py</code></td><td><code>tests/vision/test_hi128.py</code></td></tr>
+        <tr><td>1 段目 Tubelet VAE &amp; β-ELBO</td><td><code>exp/vision/tok_vae.py</code>, <code>exp/lib/elbo.py</code></td><td><code>tests/vision/test_tok_vae.py</code></td></tr>
+        <tr><td>2 段目 PA（BP・<code>HybridNorm</code>・<code>G2</code>・評価コード）</td><td><code>exp/vision/pa.py</code>, <code>exp/vision/jepa.py</code>, <code>exp/vision/fnd_jepa.py</code></td><td><code>tests/vision/test_pa.py</code></td></tr>
+        <tr><td>3 ノード局所 PC-ALM</td><td><code>exp/vision/pa_pc.py</code>, <code>mujou/src/mujou/pc/functional.py</code></td><td><code>tests/vision/test_pa_pc.py</code></td></tr>
+        <tr><td>3 本柱評価・白色化・リッジ・minGRU</td><td><code>exp/vision/fnd_dyn.py</code>, <code>exp/vision/fnd_guard.py</code>, <code>exp/lib/{dynpred,gru_dyn,midpoint,linear_dyn}.py</code></td><td><code>tests/vision/test_fnd_dyn.py</code>, <code>test_fnd_guard.py</code></td></tr>
+        <tr><td>予測デコード・±10.4s 可視化（Panels A–D）</td><td><code>exp/vision/viz_vae_pa.py</code>, <code>exp/vision/report/build_viz_vae_pa.py</code></td><td><code>tests/vision/test_viz_vae_pa.py</code></td></tr>
+        <tr><td>Fleet 並列投入・3 本柱ワーカー・非 PCA 判定</td><td><code>exp/vision/results/vae_pa/{worker,eval_v2_pillars,judge_v2}.py</code></td><td><code>tests/vision/results/vae_pa/test_v2_ops.py</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+</main>
+
+<script>
+(() => {
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, parent) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, v);
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+  const rootEl = document.documentElement;
+  document.getElementById('theme-toggle').addEventListener('click', () => {
+    const cur = rootEl.getAttribute('data-theme');
+    const sysDark = matchMedia('(prefers-color-scheme: dark)').matches;
+    const next = cur ? (cur === 'dark' ? 'light' : 'dark') : (sysDark ? 'light' : 'dark');
+    rootEl.setAttribute('data-theme', next);
+  });
+
+  function addArrow(svg, id, color) {
+    let defs = svg.querySelector('defs');
+    if (!defs) defs = el('defs', {}, svg);
+    const m = el('marker', {id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse'}, defs);
+    el('path', {d: 'M0,0 L10,5 L0,10 z', fill: color}, m);
+  }
+  function box(svg, x, y, w, h, fill, stroke, t1, t2, t3) {
+    el('rect', {x, y, width: w, height: h, rx: 7, fill, stroke, 'stroke-width': 1.4}, svg);
+    let t = el('text', {x: x + w / 2, y: y + 21, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 12}, svg); t.textContent = t1;
+    if (t2) { t = el('text', {x: x + w / 2, y: y + 39, 'text-anchor': 'middle', 'font-size': 10.5, class: 'mc'}, svg); t.textContent = t2; }
+    if (t3) { t = el('text', {x: x + w / 2, y: y + 56, 'text-anchor': 'middle', 'font-size': 10, class: 'sub'}, svg); t.textContent = t3; }
+  }
+  function arrow(svg, x1, y1, x2, y2, color, mid, dash = '') {
+    el('line', {x1, y1, x2, y2, stroke: color, 'stroke-width': 1.7, 'stroke-dasharray': dash, 'marker-end': `url(#${mid})`}, svg);
+  }
+
+  // ---- Fig 1: Tensor Shape Flow ----
+  {
+    const svg = document.getElementById('d-shapes');
+    addArrow(svg, 's-g', 'var(--ink-3)'); addArrow(svg, 's-b', 'var(--s1)'); addArrow(svg, 's-p', 'var(--s4)');
+    box(svg, 8, 22, 134, 68, 'var(--n-in)', 'var(--ink-3)', '入力 x (uint8)', '(B, 8, 3, 128, 128)', '0.8 秒 (D=393,216)');
+    box(svg, 168, 22, 160, 68, 'var(--n-vae)', 'var(--s3)', 'TubeletVAE.posterior', 't8c8: (B,4,16,16,8)', 't16c32: (B,4,8,8,32)');
+    box(svg, 358, 22, 146, 68, 'var(--n-vae)', 'var(--s3)', 'merge + detach', '(B, 256, 32)', '両形状共通 (8,192)');
+    box(svg, 534, 22, 154, 68, 'var(--n-enc)', 'var(--s1)', 'PAEncoder (8層)', '(B, V, 512)', 'HybridNorm, 可視のみ');
+    box(svg, 718, 22, 152, 68, 'var(--n-pred)', 'var(--s2)', 'Predictor (1層)', '(B, 256, 32)', 'マスク位置で L2 損失');
+
+    arrow(svg, 142, 56, 165, 56, 'var(--ink-3)', 's-g');
+    arrow(svg, 328, 56, 355, 56, 'var(--ink-3)', 's-g');
+    arrow(svg, 504, 56, 531, 56, 'var(--s1)', 's-b');
+    arrow(svg, 688, 56, 715, 56, 'var(--s1)', 's-b');
+
+    let t = el('text', {x: 518, y: 15, 'text-anchor': 'middle', 'font-size': 9.8, fill: 'var(--bad)'}, svg); t.textContent = '勾配遮断';
+    // Target path
+    box(svg, 8, 132, 134, 56, 'var(--n-in)', 'var(--ink-3)', 'x_target (G2)', '(B, 8, 3, 128, 128)', 'シフト Δ·8 frame');
+    box(svg, 358, 132, 146, 56, 'var(--n-vae)', 'var(--s3)', 'no_grad posterior', 'y_target (B,256,32)', 'VAE へ勾配ゼロ');
+    arrow(svg, 142, 160, 355, 160, 'var(--ink-3)', 's-g', '4 3');
+    el('path', {d: 'M504,160 L794,160 L794,93', fill: 'none', stroke: 'var(--ink-3)', 'stroke-width': 1.5, 'stroke-dasharray': '4 3', 'marker-end': 'url(#s-g)'}, svg);
+    t = el('text', {x: 650, y: 153, 'text-anchor': 'middle', 'font-size': 10, class: 'm'}, svg); t.textContent = 'L_PA = mean_U ‖ŷ − y_target‖² / 32';
+
+    // Eval readout
+    el('path', {d: 'M611,90 L611,200', fill: 'none', stroke: 'var(--s4)', 'stroke-width': 1.6, 'stroke-dasharray': '4 3', 'marker-end': 'url(#s-p)'}, svg);
+    box(svg, 390, 203, 480, 64, 'var(--n-out)', 'var(--s4)', '評価時（Predictor は外し、PAEncoder の素出力を直接読む）', '柱1・2 (h_fn): (B, 256, 512) → flat (B, 131072)   |   柱3 (h_halves): (B, 128, 512) → flat (B, 65536)', '1,024 次元 PCA → 64 次元 Whitener → 2 点線形 / minGRU / 128 px 半画面補完');
+  }
+
+  // ---- Fig 2: PANormBlock 4 Modes ----
+  {
+    const svg = document.getElementById('d-norm');
+    const modes = [
+      [10, 'Pre-LN (基準)', 'var(--rule)', 'var(--panel)',
+        'h₁ = LN(x)', 'y = x + Attn(h₁)', 'h₂ = LN(y)', "x' = y + FFN(h₂)", '末尾: LN(x)'],
+      [228, 'Peri-LN (ICML 2025)', 'var(--rule)', 'var(--panel)',
+        'h₁ = RMS(x)', 'y = x + RMS(Attn(h₁))', 'h₂ = RMS(y)', "x' = y + RMS(FFN(h₂))", '入口/末尾: RMS'],
+      [446, 'HybridNorm ★標準採用', 'var(--s1)', 'var(--n-enc)',
+        'Q̃,K̃,Ṽ = RMS_hd(Q,K,V)', 'y = x + Attn(Q̃,K̃,Ṽ)', 'h₂ = y（Pre-LN なし）', "x' = RMS(y + FFN(y))", '末尾: Identity()'],
+      [664, 'Pre-QK', 'var(--rule)', 'var(--panel)',
+        'h₁ = RMS(x), Q̃,K̃=RMS', 'y = x + Attn(Q̃,K̃,V)', 'h₂ = RMS(y)', "x' = y + FFN(h₂)", 'proj/fc2: ×1/√(2L)'],
+    ];
+    for (const [x, title, stroke, bg, l1, l2, l3, l4, l5] of modes) {
+      el('rect', {x, y: 12, width: 206, height: 210, rx: 8, fill: bg, stroke, 'stroke-width': stroke === 'var(--s1)' ? 2 : 1.2}, svg);
+      let t = el('text', {x: x + 103, y: 36, 'text-anchor': 'middle', 'font-weight': 700, 'font-size': 12.2, fill: stroke === 'var(--s1)' ? 'var(--s1)' : 'var(--ink)'}, svg);
+      t.textContent = title;
+      [l1, l2, l3, l4].forEach((ln, i) => {
+        el('rect', {x: x + 12, y: 50 + i * 36, width: 182, height: 28, rx: 4, fill: 'var(--panel)', stroke: 'var(--rule)'}, svg);
+        const tx = el('text', {x: x + 103, y: 68 + i * 36, 'text-anchor': 'middle', 'font-size': 10.2, class: 'mc'}, svg);
+        tx.textContent = ln;
+      });
+      t = el('text', {x: x + 103, y: 207, 'text-anchor': 'middle', 'font-size': 10.5, class: 'sub'}, svg);
+      t.textContent = l5;
+    }
+  }
+
+  // ---- Fig 3: Arm G2 3-Way Masking ----
+  {
+    const svg = document.getElementById('d-g2');
+    addArrow(svg, 'g2-a', 'var(--s1)');
+    const drawStack = (x, y, label, fill, stroke, hideTube) => {
+      el('rect', {x, y, width: 132, height: 52, rx: 6, fill, stroke, 'stroke-width': 1.4}, svg);
+      if (hideTube) {
+        el('rect', {x: x + 46, y: y + 8, width: 52, height: 36, rx: 3, fill: 'var(--n-pred)', stroke: 'var(--s2)', 'stroke-dasharray': '3 2'}, svg);
+        const mt = el('text', {x: x + 72, y: y + 30, 'text-anchor': 'middle', 'font-size': 9.5, fill: 'var(--s2)', 'font-weight': 700}, svg);
+        mt.textContent = 'tube 隠蔽';
+      }
+      const lt = el('text', {x: x + 66, y: y + (hideTube ? -5 : 30), 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700}, svg);
+      lt.textContent = label;
+    };
+    const lanes = [
+      [14, 'kind = 0 (確率 1/3): 未来外挿', '現在 x (256 可視)', '未来 x_target (+d stack)', 'ℓ = +(log₂ d + 1.0) ∈ [+1, +4]', false, 'var(--s1)'],
+      [98, 'kind = 1 (確率 1/3): 過去外挿', '現在 x (256 可視)', '過去 x_target (−d stack)', 'ℓ = −(log₂ d + 1.0) ∈ [−4, −1]', false, 'var(--s4)'],
+      [182, 'kind = 2 (確率 1/3): 全時刻空間穴埋め', 'x (長方形外が可視)', '同一 x (長方形内を予測)', 'Δ = 0, ℓ = 0.0 (面積 25〜75%)', true, 'var(--s3)'],
+    ];
+    for (const [y, title, lIn, lOut, note, isTube, col] of lanes) {
+      el('rect', {x: 8, y, width: 864, height: 72, rx: 8, fill: 'var(--bg)', stroke: 'var(--rule)'}, svg);
+      let t = el('text', {x: 22, y: y + 26, 'font-weight': 700, 'font-size': 12.2, fill: col}, svg); t.textContent = title;
+      t = el('text', {x: 22, y: y + 48, 'font-size': 10.5, class: 'm'}, svg); t.textContent = note;
+      drawStack(296, y + 10, lIn, 'var(--n-enc)', 'var(--s1)', isTube);
+      arrow(svg, 430, y + 36, 488, y + 36, 'var(--s1)', 'g2-a');
+      t = el('text', {x: 459, y: y + 28, 'text-anchor': 'middle', 'font-size': 9.8, class: 'm'}, svg); t.textContent = 'PA (1層)';
+      drawStack(492, y + 10, lOut, 'var(--n-pred)', 'var(--s2)', isTube);
+      t = el('text', {x: 642, y: y + 32, 'font-size': 10.8, class: 'sub'}, svg);
+      t.textContent = isTube ? 'enc_hidden = pred_mask = tube' : 'enc_hidden = False, pred_mask = True';
+      t = el('text', {x: 642, y: y + 52, 'font-size': 10.2, class: 'm'}, svg);
+      t.textContent = isTube ? '全 4 時刻で同じ空間長方形を隠す' : '入力 0.8s 全可視 → train/eval 同一分布';
+    }
+  }
+
+  // ---- Fig 4: 3-Node PC-ALM Topology & 5-Tick Timeline ----
+  {
+    const svg = document.getElementById('d-pc');
+    addArrow(svg, 'pc-g', 'var(--ink-3)'); addArrow(svg, 'pc-b', 'var(--s1)');
+    box(svg, 12, 16, 134, 72, 'var(--n-in)', 'var(--ink-3)', 'PAInput', 'x, x_target, u, ε', 'period = 2 ms');
+    box(svg, 186, 16, 188, 72, 'var(--n-vae)', 'var(--s3)', 'VAENode', 'ELBO のみ局所更新', '上流 credit ポートなし');
+    box(svg, 422, 16, 198, 72, 'var(--n-enc)', 'var(--s1)', 'PAEncoderNode', '状態 (r, λ) 緩和', 'E = −⟨h_ctx, r+λ⟩');
+    box(svg, 668, 16, 200, 72, 'var(--n-pred)', 'var(--s2)', 'PAPredictorNode', 'leaf h_ctx で局所微分', 'g_in を返送 & 自重み更新');
+
+    arrow(svg, 146, 52, 183, 52, 'var(--ink-3)', 'pc-g');
+    arrow(svg, 374, 52, 419, 52, 'var(--ink-3)', 'pc-g');
+    let t = el('text', {x: 396, y: 42, 'text-anchor': 'middle', 'font-size': 9.8, class: 'm'}, svg); t.textContent = 'detach';
+    t = el('text', {x: 396, y: 70, 'text-anchor': 'middle', 'font-size': 9.5, fill: 'var(--bad)'}, svg); t.textContent = '片方向';
+
+    arrow(svg, 620, 40, 665, 40, 'var(--s1)', 'pc-b');
+    arrow(svg, 668, 66, 623, 66, 'var(--s1)', 'pc-b', '5 3');
+    t = el('text', {x: 644, y: 31, 'text-anchor': 'middle', 'font-size': 9.8, class: 'm'}, svg); t.textContent = 'h, y';
+    t = el('text', {x: 644, y: 82, 'text-anchor': 'middle', 'font-size': 9.8, fill: 'var(--s1)'}, svg); t.textContent = 'credit g_in';
+
+    // 5-tick timeline
+    el('rect', {x: 12, y: 112, width: 856, height: 136, rx: 8, fill: 'var(--bg)', stroke: 'var(--rule)'}, svg);
+    t = el('text', {x: 26, y: 136, 'font-weight': 700, 'font-size': 12}, svg);
+    t.textContent = '1 バッチ = 5 ティック（10 ms）で全 3 ノードが BP と同一の更新を行う流れ';
+    const ticks = [
+      ['Tick 1 (2 ms)', 'PAInput が送信', 'x, x_target, mask'],
+      ['Tick 2 (4 ms)', 'VAENode が順伝播', 'detach μ, μ_tgt'],
+      ['Tick 3 (6 ms)', 'PAEncoder が順伝播', 'h_ctx 送信 (r=λ=0)'],
+      ['Tick 4 (8 ms)', 'PAPredictor が微分', 'credit g_in を返送'],
+      ['Tick 5 (10 ms)', 'デッドビート緩和 & 更新', 'δ = −g_in, 全3ノード更新'],
+    ];
+    ticks.forEach(([tk, a, b], i) => {
+      const tx = 24 + i * 168;
+      const hi = i === 4;
+      el('rect', {x: tx, y: 150, width: 156, height: 82, rx: 6, fill: hi ? 'var(--n-enc)' : 'var(--panel)', stroke: hi ? 'var(--s1)' : 'var(--rule)', 'stroke-width': hi ? 1.8 : 1.1}, svg);
+      let s = el('text', {x: tx + 78, y: 171, 'text-anchor': 'middle', 'font-size': 10.5, class: 'mc', 'font-weight': 700}, svg); s.textContent = tk;
+      s = el('text', {x: tx + 78, y: 193, 'text-anchor': 'middle', 'font-size': 10.8, 'font-weight': hi ? 700 : 400}, svg); s.textContent = a;
+      s = el('text', {x: tx + 78, y: 214, 'text-anchor': 'middle', 'font-size': 9.8, class: 'm'}, svg); s.textContent = b;
+    });
+  }
+
+  // ---- Fig 5: Evaluation Pipeline ----
+  {
+    const svg = document.getElementById('d-eval');
+    addArrow(svg, 'ev-g', 'var(--ink-3)'); addArrow(svg, 'ev-b', 'var(--s1)');
+    box(svg, 10, 76, 134, 72, 'var(--n-in)', 'var(--ink-3)', '非重複 stack 列', '0.8 秒刻み', 'Zurich: カット除外');
+    box(svg, 174, 76, 148, 72, 'var(--n-enc)', 'var(--s1)', '表現抽出', 'h_fn / h_halves', '131,072 / 65,536 次元');
+    box(svg, 352, 76, 152, 72, 'var(--n-out)', 'var(--s4)', 'PCA → Whitener', '1024 → k=64 (256)', 'ref 5,998 stack で学習');
+
+    arrow(svg, 144, 112, 171, 112, 'var(--ink-3)', 'ev-g');
+    arrow(svg, 322, 112, 349, 112, 'var(--s1)', 'ev-b');
+
+    box(svg, 548, 12, 320, 62, 'var(--n-enc)', 'var(--s1)', '柱 1・2: 未来 / 過去予測（fnd_dyn）', '2 点線形 & minGRU (Δ = 0.8〜25.6 s)', 'mean_log(R_copy), mean_log(R_clim), 和');
+    box(svg, 548, 92, 320, 62, 'var(--n-vae)', 'var(--s3)', '柱 3: 128 px 空間穴埋め（fnd_guard now）', 'L↔R, T↔B 4 ペア（共通 Whitener, リーク 0）', '4 ペア平均 log R_copy, log R_clim');
+    box(svg, 548, 172, 320, 62, 'var(--n-pred)', 'var(--s2)', '固定ターゲット交差予測 & 内容（c/pca）', 'X[:, :256] → VAE@6000[:, :64]（同一分母）', '全モデル共通の分母で未来・過去を比較');
+
+    el('path', {d: 'M504,112 L526,112 L526,43 L545,43', fill: 'none', stroke: 'var(--s1)', 'stroke-width': 1.6, 'marker-end': 'url(#ev-b)'}, svg);
+    arrow(svg, 504, 112, 545, 123, 'var(--s1)', 'ev-b');
+    el('path', {d: 'M504,112 L526,112 L526,203 L545,203', fill: 'none', stroke: 'var(--s1)', 'stroke-width': 1.6, 'marker-end': 'url(#ev-b)'}, svg);
+  }
+})();
+</script>
+</html>
