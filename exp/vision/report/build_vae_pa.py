@@ -47,6 +47,9 @@ V2_JUDGES = (
     ("v2s1b", "vae-pa-v2-s1b/v2-s1b-judge-zurich.json"),
     ("v2s2", "vae-pa-v2-s2/v2-s2-judge-zurich.json"),
     ("v2s3", "vae-pa-v2-s3/v2-s3-judge-zurich.json"),
+    ("v2s4", "vae-pa-v2-s4/v2-s4-judge-zurich.json"),
+    ("v2s5", "vae-pa-v2-s5/v2-s5-judge-zurich.json"),
+    ("v2s6", "vae-pa-v2-s6/v2-s6-judge-zurich.json"),
 )
 
 CURVE_RUNS = {
@@ -62,6 +65,25 @@ CURVE_RUNS = {
     "v2g2_s512_b2": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-s512-b2",
     "v2g2_t16": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-t16",
     "v2g2_pb": "vae-pa-v2-s3/runs/v2g2-hyb-pb1-pb",
+    # v2s4: mask token & precision
+    "v2s4_pc_mt_bf16": "vae-pa-v2-s4/runs/v2s4-pc-mt-bf16",
+    "v2s4_pc_tf32": "vae-pa-v2-s4/runs/v2s4-pc-tf32",
+    "v2s4_bp_mt_fp32": "vae-pa-v2-s4/runs/v2s4-bp-mt-fp32",
+    "v2s4_bp_mt_bf16": "vae-pa-v2-s4/runs/v2s4-bp-mt-bf16",
+    "v2s4_bp_tf32": "vae-pa-v2-s4/runs/v2s4-bp-tf32",
+    # v2s5: lower batch + compile + max scale (87M -> 1.02B)
+    "v2s5_bp_g1b": "vae-pa-v2-s5/runs/v2s5-bp-g1b-b32mb16",
+    "v2s5_bp_h631": "vae-pa-v2-s5/runs/v2s5-bp-h631-b32",
+    "v2s5_pc_l304": "vae-pa-v2-s5/runs/v2s5-pc-l304-b32",
+    "v2s5_bp_l304": "vae-pa-v2-s5/runs/v2s5-bp-l304-b32",
+    "v2s5_bp_b87": "vae-pa-v2-s5/runs/v2s5-bp-b87-b64",
+    # v2s6: long-run horizon scaling (30k-60k steps)
+    "v2s6_bp_h631_30k": "vae-pa-v2-s6/runs/v2s6-bp-h631-30k",
+    "v2s6_bp_g1b_20k": "vae-pa-v2-s6/runs/v2s6-bp-g1b-20k",
+    "v2s6_bp_l304_50k": "vae-pa-v2-s6/runs/v2s6-bp-l304-50k",
+    "v2s6_bp_b87_60k": "vae-pa-v2-s6/runs/v2s6-bp-b87-60k",
+    "v2s6_bp_s512_60k": "vae-pa-v2-s6/runs/v2s6-bp-s512-60k",
+    "v2s6_pc_s512_30k": "vae-pa-v2-s6/runs/v2s6-pc-s512-30k",
 }
 
 RECON_IMAGES = {
@@ -94,30 +116,84 @@ def _round_pillars(p: dict[str, Any] | None) -> dict[str, Any] | None:
     return {k: _round_score(v) for k, v in p.items()}
 
 
-def _encode_jpg(path: Path, size: int = 384, quality: int = 46) -> str:
-    """Resize a recon PNG grid and return a base64 JPEG data URL."""
-    with Image.open(path) as im:
-        im = im.convert("RGB")
-        if max(im.size) > size:
-            im.thumbnail((size, size), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=quality, optimize=True)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{b64}"
+def _encode_png(path: Path) -> str:
+    """Return a native-resolution lossless PNG data URL without resizing."""
+    if path.suffix.lower() == ".png":
+        raw = path.read_bytes()
+    else:
+        with Image.open(path) as im:
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="PNG", optimize=True)
+        raw = buf.getvalue()
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"data:image/png;base64,{b64}"
 
 
-def _train_curve(run_dir: Path) -> dict[str, list[Any]]:
-    steps: list[int] = []
-    elbo: list[float | None] = []
-    pa: list[float | None] = []
-    for ln in (run_dir / "train.jsonl").read_text().splitlines():
-        if not ln.strip():
-            continue
-        row = json.loads(ln)
-        steps.append(int(row["step"]))
-        elbo.append(_r(float(row["elbo"]), 4))
-        pa.append(_r(float(row["pa"]), 4))
-    return {"step": steps, "elbo": elbo, "pa": pa}
+def _downsample_indices(n: int, max_points: int) -> list[int]:
+    if n <= max_points:
+        return list(range(n))
+    idxs = sorted({round(i * (n - 1) / (max_points - 1)) for i in range(max_points)})
+    if idxs[-1] != n - 1:
+        idxs.append(n - 1)
+    return idxs
+
+
+def _train_curve(run_dir: Path, max_points: int = 120) -> dict[str, Any]:
+    rows = [
+        json.loads(ln)
+        for ln in (run_dir / "train.jsonl").read_text().splitlines()
+        if ln.strip()
+    ]
+    sel = _downsample_indices(len(rows), max_points) if rows else []
+    steps = [int(rows[i]["step"]) for i in sel]
+    elbo = [_r(float(rows[i]["elbo"]), 4) for i in sel]
+    pa = [_r(float(rows[i]["pa"]), 4) for i in sel]
+    loss = [
+        _r(float(rows[i]["loss"]), 4) if rows[i].get("loss") is not None else None
+        for i in sel
+    ]
+
+    out: dict[str, Any] = {"step": steps, "loss": loss, "elbo": elbo, "pa": pa}
+    if rows:
+        last = rows[-1]
+        final_step = int(last["step"])
+        sec = float(last["sec"]) if last.get("sec") is not None else None
+        mem = float(last["max_mem"]) if last.get("max_mem") is not None else None
+        out["perf"] = {
+            "final_step": final_step,
+            "wall_sec": _r(sec, 5),
+            "ms_per_step": (
+                _r(sec * 1000.0 / final_step, 4)
+                if sec is not None and final_step > 0
+                else None
+            ),
+            "max_mem_gb": _r(mem, 4),
+        }
+
+    val_path = run_dir / "val.jsonl"
+    if val_path.exists():
+        vrows = [
+            json.loads(ln) for ln in val_path.read_text().splitlines() if ln.strip()
+        ]
+        vsel = _downsample_indices(len(vrows), max_points) if vrows else []
+        out["val_step"] = [int(vrows[i]["step"]) for i in vsel]
+        out["val_mse"] = [
+            _r(float(vrows[i]["val_mse"]), 4)
+            if vrows[i].get("val_mse") is not None
+            else None
+            for i in vsel
+        ]
+        out["val_rel"] = [
+            _r(float(vrows[i]["val_rel"]), 4)
+            if vrows[i].get("val_rel") is not None
+            else None
+            for i in vsel
+        ]
+        out["rank"] = [
+            _r(float(vrows[i]["rank"]), 3) if vrows[i].get("rank") is not None else None
+            for i in vsel
+        ]
+    return out
 
 
 def _load_gru(d: Path) -> list[dict[str, Any]]:
@@ -195,29 +271,46 @@ def _extract_v2_stage(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     }
     runs_out: list[dict[str, Any]] = []
     for r in raw["runs"]:
-        v6 = r.get("val_6000") or {}
+        final_step = int(r.get("final_step", 6000))
+        v_final = r.get("val_6000") or {}
         pls = r.get("pillars") or {}
-        pa6 = r["pa"].get("6000") or r["pa"].get(6000)
+        pa_dict = r.get("pa", {})
+        vae_dict = r.get("vae", {})
+        pa_final = pa_dict.get(str(final_step)) or pa_dict.get(final_step)
+        vae_final = vae_dict.get(str(final_step)) or vae_dict.get(final_step)
+        pa_6k = pa_dict.get("6000") or pa_dict.get(6000) or pa_final
+        vae_6k = vae_dict.get("6000") or vae_dict.get(6000) or vae_final
+        pa_by_step = {
+            str(k): _round_score(v) for k, v in pa_dict.items() if v is not None
+        }
+        vae_by_step = {
+            str(k): _round_score(v) for k, v in vae_dict.items() if v is not None
+        }
         runs_out.append(
             {
                 "name": r["name"],
                 "shape": r["shape"],
                 "arm": r["arm"],
                 "lr": r["lr"],
+                "final_step": final_step,
                 "passed_screen": bool(r.get("passed_screen")),
                 "passed_3pillar": bool(r.get("passed_3pillar")),
-                "c_pca": _r(pa6.get("c_pca"), 4) if pa6 else None,
-                "pa6000": _round_score(pa6),
-                "vae6000": _round_score(r["vae"].get("6000") or r["vae"].get(6000)),
+                "c_pca": _r(pa_final.get("c_pca"), 4) if pa_final else None,
+                "pa6000": _round_score(pa_6k),
+                "vae6000": _round_score(vae_6k),
+                "pa_final": _round_score(pa_final),
+                "vae_final": _round_score(vae_final),
+                "pa_by_step": pa_by_step,
+                "vae_by_step": vae_by_step,
                 "ctrl": _round_score(r.get("init_h_at_vae")),
                 "pillars": {
                     k: _round_pillars(pls.get(k))
                     for k in ("pa_final", "vae_final", "init_h", "init_h_at_vae")
                 },
-                "val_mse": _r(v6.get("val_mse"), 4),
-                "used": v6.get("used"),
-                "val_rel": _r(v6.get("val_rel"), 4),
-                "rank": _r(v6.get("rank"), 3),
+                "val_mse": _r(v_final.get("val_mse"), 4),
+                "used": v_final.get("used"),
+                "val_rel": _r(v_final.get("val_rel"), 4),
+                "rank": _r(v_final.get("rank"), 3),
             }
         )
     return ref, {"runs": runs_out}
@@ -297,9 +390,18 @@ def extract(runs: Path) -> dict[str, Any]:
             ref_v2 = r_ref
         v2[key] = stage_obj
 
-    # Fixed-target cross-prediction summary (v2s2 + v2s3)
+    # Fixed-target cross-prediction summary (v2s2 + v2s3, plus v2s4..v2s6)
     ft_path = runs / "vae-pa-v2-s3" / "diag_k256" / "summary.json"
     fixed_target = json.loads(ft_path.read_text()) if ft_path.exists() else {}
+    ft_by_wave = {}
+    for wkey, wdir in (
+        ("v2s4", "vae-pa-v2-s4"),
+        ("v2s5", "vae-pa-v2-s5"),
+        ("v2s6", "vae-pa-v2-s6"),
+    ):
+        wp = runs / wdir / "diag_k256" / "summary.json"
+        if wp.exists():
+            ft_by_wave[wkey] = json.loads(wp.read_text())
 
     # Training curves for matched BP vs PC-ALM pairs (v1 and v2)
     curves = {
@@ -451,7 +553,7 @@ def extract(runs: Path) -> dict[str, Any]:
         )
 
     images = {
-        k: _encode_jpg(runs / rel)
+        k: _encode_png(runs / rel)
         for k, rel in RECON_IMAGES.items()
         if (runs / rel).exists()
     }
@@ -463,6 +565,7 @@ def extract(runs: Path) -> dict[str, Any]:
         "state_val": state_val,
         "v2": v2,
         "fixed_target": fixed_target,
+        "fixed_target_waves": ft_by_wave,
         "curves": curves,
         "zurich": {"lags_sec": lags_sec, "rows": zurich_rows, "pairs": pair_rows},
         "img": images,

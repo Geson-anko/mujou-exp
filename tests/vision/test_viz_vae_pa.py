@@ -1,6 +1,10 @@
 """Unit and synthetic oracle tests for ``exp.vision.viz_vae_pa``."""
 
+import base64
+import io
+import json
 import math
+from pathlib import Path
 
 import torch
 from PIL import Image
@@ -120,18 +124,38 @@ class TestVizVaePa:
         assert pa_a["count"] == 24
         assert len(pa_a["scenes"]) == 24
         assert all(
-            s["strip"].startswith("data:image/jpeg;base64,") for s in pa_a["scenes"]
+            s["strip"].startswith("data:image/png;base64,") for s in pa_a["scenes"]
+        )
+        # Pixel-exact lossless native-resolution check on scene 0 GT tile (128x128).
+        raw_a0 = base64.b64decode(
+            pa_a["scenes"][0]["strip"].removeprefix("data:image/png;base64,")
+        )
+        strip_a0 = Image.open(io.BytesIO(raw_a0))
+        assert strip_a0.size == (3 * pa.SIZE + 2 * 2, pa.SIZE)
+        expected_gt0 = viz_vae_pa._tensor_to_pil(
+            (vid[int(starts[pa_a["scenes"][0]["anchor"]])].float() + 0.5) / 256.0
+        )
+        assert (
+            strip_a0.crop((0, 0, pa.SIZE, pa.SIZE)).tobytes() == expected_gt0.tobytes()
         )
         img_a.save(tmp_path / "a.png")
         assert Image.open(tmp_path / "a.png").size == img_a.size
 
         pa_b, img_b = viz_vae_pa.extract_panel_b(m_t8, vid, starts, keep, scene_count=2)
         assert len(pa_b["conditions"]) == 9
+        assert all(
+            it["strip"].startswith("data:image/png;base64,")
+            for sc in pa_b["scenes"]
+            for it in sc["items"]
+        )
         assert all(math.isfinite(v["mean_psnr"]) for v in pa_b["summary"].values())
         img_b.save(tmp_path / "b.png")
 
         pa_d, img_d = viz_vae_pa.extract_panel_d(m_t8, vid, starts, keep, scene_count=2)
         assert len(pa_d["rows"]) == 4
+        assert all(
+            r["strip"].startswith("data:image/png;base64,") for r in pa_d["rows"]
+        )
         assert set(pa_d["summary"]) == {"left", "top"}
         img_d.save(tmp_path / "d.png")
 
@@ -174,7 +198,51 @@ class TestVizVaePa:
         assert pa_c["deltas"] == list(viz_vae_pa.PANEL_C_DISPLAY_DELTAS)
         assert len(pa_c["scenes"]) == 2
         for sc in pa_c["scenes"]:
-            assert sc["gt_strip"].startswith("data:image/jpeg;base64,")
-            assert sc["gru_strip"].startswith("data:image/jpeg;base64,")
+            assert sc["gt_strip"].startswith("data:image/png;base64,")
+            assert sc["pa_strip"].startswith("data:image/png;base64,")
+            assert sc["lin_strip"].startswith("data:image/png;base64,")
+            assert sc["gru_strip"].startswith("data:image/png;base64,")
             assert len(sc["pc_gt"]) == 13 and len(sc["pc_gru"]) == 13
         img_c.save(tmp_path / "c.png")
+
+
+def test_build_viz_preserves_lossless_png_without_size_limit(tmp_path: Path) -> None:
+    """``build_viz_vae_pa.main`` preserves large PNG data URLs verbatim without limits."""
+    from exp.vision.report import build_viz_vae_pa
+
+    rng = torch.Generator().manual_seed(0)
+    # 550x550 uniform RGB noise yields > 1.05 MB PNG base64 (> old 1 MiB cap).
+    arr = torch.randint(0, 256, (550, 550, 3), generator=rng, dtype=torch.uint8).numpy()
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="PNG")
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    assert len(url) > 1_024_000
+
+    summary_p = tmp_path / "viz_summary.json"
+    summary_p.write_text(
+        json.dumps({"ckpt": "test", "panel_a": {"tiles": [{"img": url}]}})
+    )
+    tpl_p = tmp_path / "tpl.html"
+    tpl_p.write_text("<html><script>const D=/*__DATA__*/;</script></html>")
+    out_p = tmp_path / "out.html"
+
+    build_viz_vae_pa.main(
+        ["--summary", str(summary_p), "--template", str(tpl_p), "--out", str(out_p)]
+    )
+    assert out_p.exists()
+    assert out_p.stat().st_size > 1_024_000
+    assert url in out_p.read_text()
+
+
+def test_build_vae_pa_encode_png_lossless(tmp_path: Path) -> None:
+    """``build_vae_pa._encode_png`` embeds exact raw PNG bytes without resizing."""
+    from exp.vision.report import build_vae_pa
+
+    rng = torch.Generator().manual_seed(1)
+    arr = torch.randint(0, 256, (256, 512, 3), generator=rng, dtype=torch.uint8).numpy()
+    png_p = tmp_path / "sample.png"
+    Image.fromarray(arr).save(png_p, format="PNG")
+    url = build_vae_pa._encode_png(png_p)
+    assert url.startswith("data:image/png;base64,")
+    decoded = base64.b64decode(url.removeprefix("data:image/png;base64,"))
+    assert decoded == png_p.read_bytes()

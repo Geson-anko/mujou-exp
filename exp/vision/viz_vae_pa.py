@@ -274,31 +274,27 @@ def _tensor_to_pil(img: Tensor) -> Image.Image:
     return Image.fromarray(arr.numpy(), mode="RGB")
 
 
-def _pil_to_b64_jpeg(
-    img: Image.Image, *, quality: int = 58, resize: tuple[int, int] | None = None
-) -> str:
-    if resize is not None and img.size != resize:
-        img = img.resize(resize, Image.Resampling.BILINEAR)
+def _pil_to_b64_png(img: Image.Image) -> str:
+    """Encode a PIL RGB image as a lossless PNG data URI."""
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=quality, optimize=True)
-    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    img.save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def _strip_to_b64(
     frames: Sequence[Tensor],
     *,
-    cell: int = 72,
-    quality: int = 56,
     pad: int = 2,
     bg: tuple[int, int, int] = (24, 28, 36),
 ) -> str:
-    """Pack a horizontal sequence of ``(3, H, W)`` images into one compact JPEG data URI."""
-    w = len(frames) * cell + max(0, len(frames) - 1) * pad
-    canvas = Image.new("RGB", (w, cell), bg)
-    for idx, fr in enumerate(frames):
-        tile = _tensor_to_pil(fr).resize((cell, cell), Image.Resampling.BILINEAR)
-        canvas.paste(tile, (idx * (cell + pad), 0))
-    return _pil_to_b64_jpeg(canvas, quality=quality)
+    """Pack a horizontal sequence of ``(3, H, W)`` images into a native lossless PNG data URI."""
+    tiles = [_tensor_to_pil(fr) for fr in frames]
+    cell_w, cell_h = tiles[0].size
+    w = len(tiles) * cell_w + max(0, len(tiles) - 1) * pad
+    canvas = Image.new("RGB", (w, cell_h), bg)
+    for idx, tile in enumerate(tiles):
+        canvas.paste(tile, (idx * (cell_w + pad), 0))
+    return _pil_to_b64_png(canvas)
 
 
 def _abs_diff_vis(a: Tensor, b: Tensor, gain: float = 4.0) -> Tensor:
@@ -321,7 +317,6 @@ def extract_panel_a(
     keep_mask: Tensor,
     *,
     count: int = 24,
-    jpeg_cell: int = 64,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Extract frame-0 reconstructions of ``count`` diverse Zurich scenes."""
     picks = select_diverse_indices(keep_mask, count)
@@ -353,7 +348,7 @@ def extract_panel_a(
     rows = math.ceil(len(picks) / cols)
     n_models = len(models)
     row_blocks = 1 + n_models  # GT + each model per scene
-    cell_png = 112
+    cell_png = pa.SIZE
     w_png = cols * (cell_png * row_blocks + 8) + 20
     h_png = 44 + rows * (cell_png + 24)
     sheet = Image.new("RGB", (w_png, h_png), (18, 21, 28))
@@ -374,16 +369,16 @@ def extract_panel_a(
         draw.text((x0, y0), f"#{s_idx + 1} t={t_sec:.1f}s", fill=(180, 195, 215))
         imgs_scene = [gt_f0[s_idx], *(recons[m.label][s_idx] for m in models)]
         for k, im in enumerate(imgs_scene):
-            pil = _tensor_to_pil(im).resize(
-                (cell_png, cell_png), Image.Resampling.BILINEAR
-            )
+            pil = _tensor_to_pil(im)
+            if pil.size != (cell_png, cell_png):
+                pil = pil.resize((cell_png, cell_png), Image.Resampling.BILINEAR)
             sheet.paste(pil, (x0 + k * cell_png, y0 + 14))
         scenes_json.append(
             {
                 "index": s_idx,
                 "anchor": int(anc),
                 "t_sec": round(t_sec, 1),
-                "strip": _strip_to_b64(imgs_scene, cell=jpeg_cell, quality=50, pad=2),
+                "strip": _strip_to_b64(imgs_scene, pad=2),
             }
         )
 
@@ -418,7 +413,6 @@ def extract_panel_b(
     keep_mask: Tensor,
     *,
     scene_count: int = 4,
-    jpeg_cell: int = 60,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Decode ``PAPredictor`` predictions across future, past, and spatial tube."""
     anchors = select_diverse_indices(keep_mask, scene_count, edge_pad=max(PANEL_B_LAGS))
@@ -448,7 +442,7 @@ def extract_panel_b(
         key: {"token_mse": [], "psnr": []} for key, _, _, _ in conditions
     }
 
-    cell = 96
+    cell = pa.SIZE
     row_h = cell + 26
     pad = 4
     w_png = 220 + (4 * (cell + pad)) + 16
@@ -495,9 +489,7 @@ def extract_panel_b(
             psnr_val = float(res["psnr"][0])
             agg[key]["token_mse"].append(tok_mse)
             agg[key]["psnr"].append(psnr_val)
-            strip_b64 = _strip_to_b64(
-                [inp_img, pred_img, gt_img, diff_img], cell=jpeg_cell, quality=50
-            )
+            strip_b64 = _strip_to_b64([inp_img, pred_img, gt_img, diff_img])
             scene_items.append(
                 {
                     "key": key,
@@ -518,9 +510,9 @@ def extract_panel_b(
                     fill=(155, 172, 195),
                 )
                 for k, im in enumerate([inp_img, pred_img, gt_img, diff_img]):
-                    pil = _tensor_to_pil(im).resize(
-                        (cell, cell), Image.Resampling.BILINEAR
-                    )
+                    pil = _tensor_to_pil(im)
+                    if pil.size != (cell, cell):
+                        pil = pil.resize((cell, cell), Image.Resampling.BILINEAR)
                     sheet.paste(pil, (220 + k * (cell + pad), y_cursor + 4))
                 y_cursor += row_h
         rows_json.append(
@@ -773,7 +765,6 @@ def extract_panel_c(
     starts: Tensor,
     *,
     anchor_count: int = 3,
-    jpeg_cell: int = 54,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Extract +/-10.4 s decoded timeline strips + error curves + PC1-4 trajectories."""
     zur_seq = vae_bundle.sets["zurich"]
@@ -815,7 +806,7 @@ def extract_panel_c(
     lin_horizon_psnr: dict[int, list[float]] = {d: [] for d in deltas if d != 0}
 
     # Precompute PNG canvas (strips for first 2 anchors + bottom curves)
-    cell = 66
+    cell = pa.SIZE
     pad = 2
     strip_w = len(deltas) * (cell + pad)
     w_png = max(980, 120 + strip_w + 16)
@@ -929,9 +920,9 @@ def extract_panel_c(
             ):
                 draw.text((16, y_row + 22), r_lbl, fill=(210, 220, 235))
                 for idx_col, fr in enumerate(frames_row):
-                    pil = _tensor_to_pil(fr).resize(
-                        (cell, cell), Image.Resampling.BILINEAR
-                    )
+                    pil = _tensor_to_pil(fr)
+                    if pil.size != (cell, cell):
+                        pil = pil.resize((cell, cell), Image.Resampling.BILINEAR)
                     sheet.paste(pil, (112 + idx_col * (cell + pad), y_row))
                 y_row += cell + 4
             y_cur = y_row + 8
@@ -941,10 +932,10 @@ def extract_panel_c(
                 "scene": s_idx,
                 "anchor": anc,
                 "t_sec": round(t0 * 0.1, 1),
-                "gt_strip": _strip_to_b64(row_gt, cell=jpeg_cell, quality=48, pad=2),
-                "pa_strip": _strip_to_b64(row_pa, cell=jpeg_cell, quality=48, pad=2),
-                "lin_strip": _strip_to_b64(row_lin, cell=jpeg_cell, quality=48, pad=2),
-                "gru_strip": _strip_to_b64(row_gru, cell=jpeg_cell, quality=48, pad=2),
+                "gt_strip": _strip_to_b64(row_gt, pad=2),
+                "pa_strip": _strip_to_b64(row_pa, pad=2),
+                "lin_strip": _strip_to_b64(row_lin, pad=2),
+                "gru_strip": _strip_to_b64(row_gru, pad=2),
                 "pc_gt": pc_gt,
                 "pc_lin": pc_lin,
                 "pc_gru": pc_gru,
@@ -1055,14 +1046,13 @@ def extract_panel_d(
     keep_mask: Tensor,
     *,
     scene_count: int = 4,
-    jpeg_cell: int = 62,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Decode zero-leakage half-screen completion (left->right, top->bottom)."""
     picks = select_diverse_indices(keep_mask, scene_count)
     half_specs = (("left", "left -> right"), ("top", "top -> bottom"))
     rows_json: list[dict[str, Any]] = []
 
-    cell = 96
+    cell = pa.SIZE
     pad = 4
     w_png = 200 + 4 * (cell + pad) + 16
     h_png = 44 + len(picks) * len(half_specs) * (cell + 14)
@@ -1114,8 +1104,6 @@ def extract_panel_d(
                     "psnr": round(psnr_v, 2),
                     "strip": _strip_to_b64(
                         [masked_in, comp_img, gt_img, diff_img],
-                        cell=jpeg_cell,
-                        quality=52,
                     ),
                 }
             )
@@ -1126,7 +1114,9 @@ def extract_panel_d(
                 fill=(155, 172, 195),
             )
             for k, im in enumerate([masked_in, comp_img, gt_img, diff_img]):
-                pil = _tensor_to_pil(im).resize((cell, cell), Image.Resampling.BILINEAR)
+                pil = _tensor_to_pil(im)
+                if pil.size != (cell, cell):
+                    pil = pil.resize((cell, cell), Image.Resampling.BILINEAR)
                 sheet.paste(pil, (200 + k * (cell + pad), y_cur + 4))
             y_cur += cell + 14
 
