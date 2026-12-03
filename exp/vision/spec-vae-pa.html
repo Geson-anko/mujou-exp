@@ -147,12 +147,13 @@ pre.code {
   <div class="theme-row">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <a class="back-link" href="report-vae-pa.html">← 実験結果レポートへ戻る</a>
+      <a class="back-link" href="viz-vae-pa.html">予測・±10.4s ホライズン可視化 →</a>
       <span class="eyebrow">mujou-exp · exp/vision · Technical Specification</span>
     </div>
     <button type="button" class="theme-btn" id="theme-toggle">表示テーマ切替</button>
   </div>
   <h1>VAE → PA（v2 標準基盤）技術仕様・数式・テンソル形状リファレンス</h1>
-  <p class="lead">このページは、<a href="report-vae-pa.html">実験結果レポート</a>で確立した 2 段構成（<code>TubeletVAE → PA</code>、<code>HybridNorm</code>、汎化 2-stack マスク <code>G2</code>、<code>--pullback</code> なし、BP および 3 ノード局所 PC-ALM）を今後の研究基盤とするための実装仕様書です。データセットの生成・分割、全層のテンソル形状、VAE・PA・PC-ALM の数式とハイパーパラメータ、および 3 本柱・固定ターゲット評価の計算手順を、実際のコード（<code>exp/vision/</code>・<code>exp/lib/</code>・<code>mujou/</code>）と 1 対 1 に対応させて記載しています。</p>
+  <p class="lead">このページは<a href="report-vae-pa.html">実験結果レポート</a>で確立した 2 段構成（<code>TubeletVAE → PA</code>、<code>HybridNorm</code>、汎化 2-stack マスク <code>G2</code>、<code>--pullback</code> なし、BP および 3 ノード局所 PC-ALM）を今後の研究基盤とするための実装仕様書です。データセットの生成・分割、全層のテンソル形状、VAE・PA・PC-ALM の数式とハイパーパラメータ、および 3 本柱・固定ターゲット評価の計算手順を、実際のコード（<code>exp/vision/</code>・<code>exp/lib/</code>・<code>mujou/</code>）と 1 対 1 に対応させて記載しています。</p>
   <div class="meta">
     <span><b>標準構成</b> <code>G2</code> · <code>HybridNorm</code> · <code>512×8</code> · <code>pred-blocks=1</code> · <code>pullback=False</code></span>
     <span><b>データ版</b> <code>5e80d07769f5</code> (128 px, 10 fps)</span>
@@ -230,11 +231,11 @@ pre.code {
         <tr><td>tubelet 分割</td><td><code>tok_vae.to_tubelets</code></td><td><code>t8c8</code>: <code>(B·1024, 6, 8, 8)</code><br><code>t16c32</code>: <code>(B·256, 6, 16, 16)</code></td><td><code>float32</code></td><td>2 連続フレームの RGB を 6 ch に結合。バッチ軸へ展開し空間・時間リークなし</td></tr>
         <tr><td>VAE 事後分布</td><td><code>TubeletVAE.posterior</code></td><td><code>t8c8</code>: <code>μ, ℓ</code> 各 <code>(B, 4, 16, 16, 8)</code><br><code>t16c32</code>: <code>μ, ℓ</code> 各 <code>(B, 4, 8, 8, 32)</code></td><td><code>float32</code></td><td>どちらも 1 stack あたり 8,192 要素（圧縮率 1/48）</td></tr>
         <tr class="hl"><td>PA トークン化</td><td><code>tok_vae.merge(μ.detach())</code></td><td><b><code>(B, 256, 32)</code></b>（両形状共通）</td><td><code>float32</code></td><td>時間優先順 ω = <i>j</i>·64 + <i>r</i>·8 + <i>c</i>。<code>t8c8</code> は 2×2 近傍の 8 ch を <code>(2a+b)·8 + c</code> で 32 ch へ統合</td></tr>
-        <tr><td>PA 入力埋め込み</td><td><code>MuEmbed</code></td><td><code>(B, 256, W)</code> = <code>(128, 256, 512)</code></td><td><code>float32</code></td><td><code>Linear(32→W) + sincos_3d(4, 8, W)</code></td></tr>
-        <tr><td>可視抽出</td><td><code>context_index</code> + <code>take</code></td><td><code>(B, V, W)</code>（<i>V</i> ≤ 256）</td><td><code>float32</code></td><td><code>kind=0,1</code> は <i>V</i>=256、<code>kind=2</code> は非隠蔽トークンのみ抽出し最大可視数 <i>V</i> へパディング</td></tr>
-        <tr class="hl"><td>PA エンコーダ出力</td><td><code>PAEncoder</code>（8 層 <code>HybridNorm</code>）</td><td>学習時: <code>(B, V, 512)</code><br>評価 <code>h_fn</code>: <b><code>(B, 256, 512)</code> → flat <code>(B, 131072)</code></b></td><td><code>float32</code></td><td>評価時 <code>h_halves</code> は <code>half_keep</code> の 128 トークンのみ通し <code>(B, 65536)</code></td></tr>
-        <tr><td>PA 予測器入力</td><td><code>complete</code> / <code>Predictor</code></td><td><code>(B, 256, 256)</code></td><td><code>float32</code></td><td>可視位置は <code>embed(h)</code>、隠蔽位置は <code>mask_token</code> を配置し <code>st_positions(4, ell)</code> を加算</td></tr>
-        <tr><td>PA 予測出力</td><td><code>Predictor</code>（1 層 Pre-LN + <code>out</code>）</td><td><code>(B, 256, 32)</code></td><td><code>float32</code></td><td>ターゲット <code>y_target (B, 256, 32)</code> とのマスク付き L2 誤差を計算</td></tr>
+        <tr><td>PA 入力埋め込み</td><td><code>MuEmbed</code></td><td><code>(B, 256, W)</code> = <code>(128, 256, 512)</code></td><td><code>float32</code></td><td><code>Linear(32→W) + sincos_3d(4, 8, W)</code>。<code>--enc-mask-token</code> 指定時は遮蔽位置をエンコーダ固有の学習可能ベクトル <code>MuEmbed.mask_token</code> に置換</td></tr>
+        <tr><td>可視抽出</td><td><code>context_index</code> + <code>take</code>（既定）</td><td>既定: <code>(B, V, W)</code>（<i>V</i> ≤ 256）<br><code>--enc-mask-token</code>: <b><code>(B, 256, W)</code> 固定</b></td><td><code>float32</code> / <code>bf16</code></td><td>既定では非隠蔽のみ抽出。<code>--enc-mask-token</code> ではマスク率によらず全 256 トークン固定長でエンコーダを計算し、計算量とメモリ上限を一定に保つ</td></tr>
+        <tr class="hl"><td>PA エンコーダ出力</td><td><code>PAEncoder</code>（8 層 <code>HybridNorm</code>）</td><td>学習時: <code>(B, V or 256, 512)</code><br>評価 <code>h_fn</code>: <b><code>(B, 256, 512)</code> → flat <code>(B, 131072)</code></b></td><td><code>float32</code></td><td>評価時 <code>h_halves</code> は <code>half_keep</code> の 128 トークンのみを <code>(B, 65536)</code> として出力（反対側の入力は常にゼロ遮断）</td></tr>
+        <tr><td>PA 予測器入力</td><td><code>complete</code> / <code>_complete_pa</code></td><td><code>(B, 256, 256)</code></td><td><code>float32</code> / <code>bf16</code></td><td>可視位置には <code>Predictor.embed(h)</code> を用い、予測（隠蔽）位置は別個の学習可能ベクトル <code>Predictor.mask_token</code> に置換して <code>st_positions(4, ell)</code> を加算</td></tr>
+        <tr><td>PA 予測出力</td><td><code>Predictor</code>（1 層 Pre-LN + <code>out</code>）</td><td><code>(B, 256, 32)</code></td><td><code>float32</code></td><td>ターゲット <code>y_target (B, 256, 32)</code> と MSE。可視化時は <code>tok_vae.unmerge</code> → <code>vae.decode</code> で <code>(B, 8, 3, 128, 128)</code> の画素へ逆変換可能</td></tr>
       </tbody>
     </table>
   </div>
@@ -323,6 +324,13 @@ pre.code {
         </ul>
       </li>
       <li><b>最適化（AdamW）</b>: <code>betas = (0.9, 0.999)</code>, <code>eps = 1e-8</code>, <b><code>weight_decay = 0.0</code></b>。学習率スケジュール（<code>iid.lr_at</code>）は <code>warmup = 1000</code> step の線形昇温後、<code>steps = 6000</code> までコサイン減衰で 0 まで下げます。ピーク学習率は <b>VAE <code>lr = 1e-3</code></b>・<b>PA <code>pa_lr = 3e-4</code></b>。μP 倍率は <code>PAEncoder</code> 内部 <code>Linear</code> と <code>Predictor.embed</code> に <i>k<sub>w</sub></i><sup>−1</sup>（<i>W</i>=512 で 0.5 倍）、それ以外（VAE 全体・<code>MuEmbed</code>・norm・バイアス・<code>Predictor</code> ブロックおよび <code>out</code>）に 1.0 倍を掛けます。</li>
+    </ul>
+    <h3>4.4 固定長マスクトークン（<code>--enc-mask-token</code>）と演算精度（<code>--precision</code>）</h3>
+    <ul>
+      <li><b>エンコーダ側・予測器側で別個のマスクトークン（<code>--enc-mask-token</code>）</b>: <code>MuEmbed</code> にエンコーダ専用の <code>mask_token (W,)</code>（標準偏差 0.02 で独立初期化）を置き、遮蔽位置の入力ベクトルをゼロ埋めした上で <code>MuEmbed.mask_token</code> へ置換します。既定のトークン間引き方式と異なり、マスク率によらずエンコーダは常に全 256 トークン固定長で動作するため、計算量とピークメモリ上限が一定になります。さらに <code>PAEncoderNode</code> の出力後、<code>PAPredictorNode</code> 側でも遮蔽位置を予測専用の別ベクトル <code>Predictor.mask_token (256,)</code> で置き換えるため、エンコーダへの逆伝播は可視トークンのみを通ります（NaN 混入の遮断と BP との等価性は float64 オラクルで検証済み）。</li>
+      <li><b>演算精度ポリシー（<code>--precision fp32|tf32|bf16</code>）</b>: <code>fp32</code> では TF32 を無効にして完全決定論で動作し、<code>tf32</code> では CUDA matmul と cuDNN の TF32 を許可します。<code>bf16</code> では VAE の畳み込み・<code>PAEncoder</code>・<code>Predictor</code> の順伝播を bfloat16 autocast で実行しつつ、<b>β-ELBO（<code>neg_elbo</code> の NLL・KL・<code>log_sigma</code>）、PC-ALM の状態 <code>(r, λ)</code> と <code>relax_</code>、および AdamW によるパラメータ更新はすべて <code>float32</code> に保持</b>します。</li>
+      <li><b><code>torch.compile</code> と非同期 PC-ALM の事前ウォームアップ（<code>--compile</code>）</b>: <code>--compile</code> 指定時は VAE と PA モジュールを Inductor でグラフコンパイルします（<code>mode="default"</code>）。特に PC-ALM 版（<code>exp/vision/pa_pc.py</code>）では、<code>mujou.run_manually</code> が起動するマルチスレッドワーカー内で初回コンパイルが競合・デッドロックするのを防ぐため、ワーカー起動前の単一スレッド上で実バッチ形状を使ったダミーの順伝播と局所微分のウォームアップ（<code>_warmup_compile</code>）を完了させてから非同期実行へ移ります。</li>
+      <li><b>画素空間への逆射影デコード（<code>tok_vae.unmerge</code>）</b>: PA の出力トークン <code>(B, 256, 32)</code> に <code>unmerge(tokens, grid)</code>（<code>t8c8</code> で <code>grid=16</code> → <code>(B, 4, 16, 16, 8)</code>）と <code>vae.decode()</code> を順に適用すると、元の <code>(B, 8, 3, 128, 128)</code> の動画へ戻せます（可視化実装: <code>exp/vision/viz_vae_pa.py</code>）。</li>
     </ul>
   </div>
 </section>
@@ -518,6 +526,27 @@ python -m exp.vision.pa_pc --hires-data 5e80d07769f5 \
     </div>
   </div>
 
+  <div class="prose">
+    <h3>8.1 高速化・大規模モデル実測ベンチマーク（<code>v2s4</code>〜<code>v2s6</code>, RTX 4090 24 GiB 単体）</h3>
+    <p><code>--enc-mask-token + --precision bf16 + --compile</code> を組み合わせることで、精度を保ったまま大幅な高速化と省メモリ化を達成し、単一の 24 GiB GPU 上で最大 1.02B パラメータの長期学習まで実行できるようになりました。</p>
+  </div>
+
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>段階・構成</th><th>エンコーダ規模</th><th>バッチ (mb) / step</th><th>速度 (ms/step)</th><th class="num">Peak VRAM</th><th>主な到達指標（Held-out Zurich）</th></tr></thead>
+      <tbody>
+        <tr><td><code>v2s3</code> BP FP32 eager</td><td><code>512×8</code> (26.5M)</td><td>128 / 6k</td><td>961.7 (1.00×)</td><td class="num">17.55 GiB</td><td>柱 3 <code>-0.775 / -0.257</code>（seed=2）</td></tr>
+        <tr><td><code>v2s3</code> PC-ALM FP32 eager</td><td><code>512×8</code> (26.5M)</td><td>128 / 6k</td><td>1409.8 (1.00×)</td><td class="num">19.17 GiB</td><td>柱 3 <code>-0.763 / -0.253</code></td></tr>
+        <tr class="hl"><td><code>v2s4</code> BP MT + BF16</td><td><code>512×8</code> (26.5M)</td><td>128 / 6k</td><td><b>364.8 (2.49× vs MT-FP32)</b></td><td class="num"><b>10.45 GiB</b></td><td>柱 3 <code>-0.812 / -0.268</code>・固定 <code>-0.5218</code></td></tr>
+        <tr class="hl"><td><code>v2s4</code> PC-ALM MT + BF16</td><td><code>512×8</code> (26.5M)</td><td>128 / 6k</td><td><b>709.2 (1.90× vs TF32)</b></td><td class="num"><b>12.14 GiB</b></td><td>柱 3 <code>-0.795 / -0.260</code>・固定 <code>-0.5229</code></td></tr>
+        <tr><td><code>v2s6</code> BP MT + BF16 + compile</td><td><code>512×8</code> (26.5M)</td><td>128 / 60k</td><td>304.6</td><td class="num">9.02 GiB</td><td>柱 3 <b><code>-0.929 / -0.501</code></b></td></tr>
+        <tr><td><code>v2s6</code> PC-ALM MT + BF16 + compile</td><td><code>512×8</code> (26.5M)</td><td>128 / 30k</td><td>426.8</td><td class="num">12.15 GiB</td><td>柱 3 <code>-0.890 / -0.457</code>・固定 <code>-0.5303</code></td></tr>
+        <tr class="hl"><td><code>v2s6</code> BP MT + BF16 + compile</td><td><code>1024×24</code> (304M)</td><td>32 / 50k</td><td>355.2</td><td class="num">8.65 GiB</td><td>自己和 <b><code>-1.003</code></b>・固定 <code>-0.5547</code></td></tr>
+        <tr class="hl"><td><code>v2s6</code> BP MT + BF16 + compile</td><td><code>1536×36</code> (<b>1.02B</b>)</td><td>32 (mb=16) / 20k</td><td>672.3</td><td class="num"><b>20.14 GiB</b></td><td>固定 <b><code>-0.5732</code></b>・<i>R</i><sup>2</sup> = <b><code>0.597</code></b></td></tr>
+      </tbody>
+    </table>
+  </div>
+
   <div class="tablewrap">
     <table>
       <thead><tr><th>役割</th><th>実装ファイル</th><th>対応する理論オラクルテスト</th></tr></thead>
@@ -527,6 +556,7 @@ python -m exp.vision.pa_pc --hires-data 5e80d07769f5 \
         <tr><td>2 段目 PA（BP・<code>HybridNorm</code>・<code>G2</code>・評価コード）</td><td><code>exp/vision/pa.py</code>, <code>exp/vision/jepa.py</code>, <code>exp/vision/fnd_jepa.py</code></td><td><code>tests/vision/test_pa.py</code></td></tr>
         <tr><td>3 ノード局所 PC-ALM</td><td><code>exp/vision/pa_pc.py</code>, <code>mujou/src/mujou/pc/functional.py</code></td><td><code>tests/vision/test_pa_pc.py</code></td></tr>
         <tr><td>3 本柱評価・白色化・リッジ・minGRU</td><td><code>exp/vision/fnd_dyn.py</code>, <code>exp/vision/fnd_guard.py</code>, <code>exp/lib/{dynpred,gru_dyn,midpoint,linear_dyn}.py</code></td><td><code>tests/vision/test_fnd_dyn.py</code>, <code>test_fnd_guard.py</code></td></tr>
+        <tr><td>予測デコード・±10.4s 可視化（Panels A–D）</td><td><code>exp/vision/viz_vae_pa.py</code>, <code>exp/vision/report/build_viz_vae_pa.py</code></td><td><code>tests/vision/test_viz_vae_pa.py</code></td></tr>
         <tr><td>Fleet 並列投入・3 本柱ワーカー・非 PCA 判定</td><td><code>exp/vision/results/vae_pa/{worker,eval_v2_pillars,judge_v2}.py</code></td><td><code>tests/vision/results/vae_pa/test_v2_ops.py</code></td></tr>
       </tbody>
     </table>

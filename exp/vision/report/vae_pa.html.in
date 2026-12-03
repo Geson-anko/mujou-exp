@@ -95,7 +95,7 @@ nav.toc { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.9rem; }
 nav.toc a { color: var(--accent); text-decoration: none; }
 nav.toc a:hover, nav.toc a:focus-visible { text-decoration: underline; }
 
-.findings { display: grid; grid-template-columns: repeat(auto-fit, minmax(15.5rem, 1fr)); gap: 14px; }
+.findings { display: grid; grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr)); gap: 14px; }
 .finding { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .finding .k { font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink-3); letter-spacing: 0.06em; }
 
@@ -199,15 +199,15 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
 <main>
 <header class="hero">
   <div class="theme-row">
-    <div class="eyebrow">mujou-exp · exp/vision · 2026-11-29〜12-01</div>
+    <div class="eyebrow">mujou-exp · exp/vision · 2026-11-29〜12-03</div>
     <button type="button" class="theme-btn" id="theme-toggle">表示テーマ切替</button>
   </div>
   <h1>動画から滑らかな潜在空間と予測表現を同時に学び、PC-ALM で誤差逆伝播と並ぶか</h1>
-  <p class="lead">本レポートは街歩きの動画から「1 段目 VAE（ピクセル空間の細かなノイズを避けて滑らかな潜在空間を作る）」と「2 段目予測アーキテクチャ（PA）」を同時に学習し、さらにネットワーク全体をまたぐ誤差逆伝播（BP）を使わない局所学習則（PC-ALM）でも同じ表現を再現できるかを検証した記録です。v1（P1〜P3・<code>t16c32</code>）から、ヒューリスティックを外して原則に基づく正規化・汎化時空間予測・モデル規模の拡大（<code>512×8</code>）・3 本柱評価へ進めた v2（Stage 1a〜3）まで、前提知識がなくても全体を追えるように整理しました。</p>
+  <p class="lead">本レポートは街歩きの動画から「1 段目 VAE（ピクセル空間の細かなノイズを避けて滑らかな潜在空間を作る）」と「2 段目予測アーキテクチャ（PA）」を同時に学習し、さらにネットワーク全体をまたぐ誤差逆伝播（BP）を使わない局所学習則（PC-ALM）でも同じ表現を再現できるかを検証した記録です。v1（P1〜P3・<code>t16c32</code>）から、原則に基づく正規化と汎化 2-stack 予測、<code>--enc-mask-token</code> と <code>bf16</code> 化（<code>v2s4</code>）、<code>--compile</code> による <code>1.02B</code> 規模拡大（<code>v2s5</code>）、20k〜60k step の長距離学習（<code>v2s6</code>）まで、全 73 本の実験結果をまとめました。</p>
   <div class="meta">
     <span><b>学習則</b> BP・PC-ALM（<code>mujou.pc</code>）</span>
     <span><b>mujou</b> 2590bc13b5e6（本体変更なし）</span>
-    <span><b>run 数</b> 計 58 本（v1 33 本 + t16 5 本 + v2 20 本、各 6,000 step）</span>
+    <span><b>run 数</b> 計 73 本（全波確定: v1 33 本 + t16 5 本 + v2 s1a〜s6 35 本、6k〜60k step）</span>
     <span><b>計算</b> RTX 4090 × 4、RTX 4060 × 4、RTX 5070 Ti × 1</span>
   </div>
   <nav class="toc" aria-label="目次">
@@ -216,38 +216,52 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
     <a href="#method">2. 手法と構造</a>
     <a href="#metrics">3. 指標の見方と用語集</a>
     <a href="#recon">4. 入力と再構成</a>
-    <a href="#path">5. 全 58 本の道筋</a>
+    <a href="#path">5. 全 73 本の道筋</a>
     <a href="#v1">6. 第 I 部: v1 と t16c32</a>
     <a href="#v2-diag">7. 第 II 部: v2 基礎と診断</a>
     <a href="#v2-g2">8. 第 III 部: v2 G2・512×8・PC-ALM</a>
-    <a href="#verdict">9. 仮説の判定と課題</a>
+    <a href="#curves">9. 学習曲線エクスプローラ</a>
+    <a href="#v2-s45">10. 第 IV 部: v2s4 精度・マスク / v2s5 規模拡大</a>
+    <a href="#v2-s6">11. 第 V 部: v2s6 長距離学習（20k〜60k step）</a>
+    <a href="#verdict">12. 仮説の判定と課題</a>
     <a href="#repro">付録: 再現</a>
     <a href="spec-vae-pa.html"><b>別ページ: 技術仕様・数式・形状詳細 →</b></a>
+    <a href="viz-vae-pa.html"><b>別ページ: 予測デコード・±10.4s 可視化 →</b></a>
   </nav>
 </header>
 
 <section id="findings" aria-labelledby="h-findings">
-  <div class="sec-head"><div class="eyebrow">結論</div><h2 id="h-findings">分かったこと（4 つの要点）</h2></div>
+  <div class="sec-head"><div class="eyebrow">結論</div><h2 id="h-findings">分かったこと（6 つの要点）</h2></div>
   <div class="findings">
     <article class="finding">
-      <div class="k">1 · ヒューリスティックを外した原則的な構造</div>
+      <div class="k">1 · 原則に基づく構造 (v2s1a)</div>
       <h3><code>HybridNorm</code>＋標準 ViT 予測器＋素出力 <code>h_fn</code> で安定学習</h3>
-      <p>v1 で使った <code>LayerScale</code>・<code>LinearKoopmanPredictor</code>・<code>state_fn</code> 直交連結をすべて外し、原則に基づく正規化（<code>HybridNorm</code>, NeurIPS 2025）と薄い標準 ViT 予測器（<code>--pred-blocks 1</code>）、エンコーダ素出力 <code>h_fn</code> だけでスパイクを起こさず 6,000 step 学習できることを確認しました。</p>
+      <p>v1 で使った <code>LayerScale</code>・<code>LinearKoopmanPredictor</code>・<code>state_fn</code> 直交連結をすべて外しました。<code>HybridNorm</code>（NeurIPS 2025）と薄い標準 ViT 予測器（<code>--pred-blocks 1</code>）、エンコーダ素出力 <code>h_fn</code> だけで、スパイクを起こさず 6,000 step 学習できます。</p>
     </article>
     <article class="finding">
-      <div class="k">2 · 汎化 2-stack 予測 <code>G2</code> とスケーリング</div>
+      <div class="k">2 · 汎化 2-stack 予測 <code>G2</code> と <code>512×8</code> (v2s2〜s3)</div>
       <h3><code>G2</code>＋<code>512×8</code> で 3 本柱と固定ターゲットの両方を上回る</h3>
-      <p>未来外挿・過去外挿・全時刻空間穴埋めを 1/3 ずつ解くアーム <code>G2</code> により、<code>Gs</code> で <code>-0.80</code> 付近にとどまっていた自己予測和を <code>-0.868</code>（過去 <code>-0.877</code>）まで改善しました。128 px 空間穴埋めは <code>-0.764 / -0.254</code> に達し、固定ターゲット予測（<code>X → VAE@6000</code>）も未来・過去ともにすべての対照条件を上回り、規模を <code>256×4 → 512×8</code> へ広げると性能も単調に向上しました。</p>
+      <p>未来外挿・過去外挿・全時刻空間穴埋めを 1/3 ずつ解くアーム <code>G2</code> により、自己予測和を <code>-0.868/-0.877</code>（<code>seed=2</code> で <code>-0.881/-0.893</code>）まで改善しました。128 px 空間穴埋めは <code>-0.764/-0.254</code>（<code>seed=2</code> で <code>-0.775/-0.257</code>）に達し、固定ターゲット予測（<code>X → VAE@6000</code>）でも全対照を上回りました。</p>
     </article>
     <article class="finding">
-      <div class="k">3 · 局所学習則 PC-ALM の等価性（<code>512×8</code> 含む）</div>
-      <h3>ノード間 <code>.backward()</code> ゼロで最大規模まで BP と一致</h3>
-      <p>v1（<code>t8c8</code>・<code>t16c32</code>）・v2 <code>256×4</code>・最大規模 <b><code>512×8</code></b> のすべてで、3 ノード局所 PC-ALM（<code>VAENode → PAEncoderNode ⇄ PAPredictorNode</code>）が BP と一致しました。最大規模でも、柱 3 空間穴埋めは <code>-0.763/-0.253</code>（BP <code>-0.764/-0.254</code>、<code>0.001</code> 差）、固定ターゲット過去は <code>-0.5260</code>（BP <code>-0.5265</code>、<code>0.0005</code> 差）となり、BP と同等の結果を得ました。</p>
+      <div class="k">3 · 局所学習則 PC-ALM の等価性 (v1〜v2s4)</div>
+      <h3>ノード間 <code>.backward()</code> ゼロで最大規模・BF16 まで BP と一致</h3>
+      <p>3 ノード局所 PC-ALM（<code>VAENode → PAEncoderNode ⇄ PAPredictorNode</code>）は、<code>v2s3 512×8</code> の柱 3 で <code>-0.763/-0.253</code>（BP <code>-0.764/-0.254</code>、<code>0.001</code> 差）を記録しました。<code>v2s4</code> の <code>MT+BF16</code> でも柱 3 <code>-0.795/-0.260</code>、固定ターゲット <code>-0.5229/-0.5281</code>（BP <code>-0.5218/-0.5282</code>）と BP に並びます。</p>
     </article>
     <article class="finding">
-      <div class="k">4 · 評価上の制約とアブレーションの知見</div>
-      <h3>AR(1) 制約・<code>minGRU</code>・<code>t16c32</code>・<code>--pullback</code> の実測</h3>
-      <p>自己予測の <code>copy</code> 単体には高周波除去に伴う AR(1) 下界（(1+<i>ρ</i>)/2）があり、<code>minGRU</code>（L1〜L3）は検証動画（1 本）で <code>best=0</code> にとどまります。<code>v2s3</code> では <code>seed=2</code> が全指標の最良値（柱 3 <code>-0.775/-0.257</code>、固定ターゲット <code>-0.5208/-0.5335</code>）を更新した一方、<code>--pullback</code> は静止空間の穴埋めを上げる代償に時間予測和と実効ランクを落とし、動きに関する情報が失われる懸念を裏付けました。</p>
+      <div class="k">4 · <code>--enc-mask-token</code> と <code>bf16</code> 化 (v2s4)</div>
+      <h3>固定長マスク入力で精度向上、<code>bf16</code> で <code>2.49×</code> 高速化</h3>
+      <p>エンコーダへの固定長マスク入力（<code>--enc-mask-token</code>）により、柱 3 が <code>-0.756/-0.250 → -0.812/-0.268</code>、固定ターゲット未来が <code>-0.5119 → -0.5218〜-0.5229</code> へ向上しました。さらに <code>bf16</code> 化により、<code>fp32</code> と同等の精度を保ったまま BP で <code>2.49×</code>（PC-ALM で <code>1.90×</code>）の高速化と VRAM 約 40% の削減を達成しました。</p>
+    </article>
+    <article class="finding">
+      <div class="k">5 · 単一 GPU <code>1.02B</code> 到達と規模拡大 (v2s5)</div>
+      <h3>4090 単体 <code>20.14 GiB</code> で <code>1.02B</code> 学習、<code>304M@12k</code> で柱 3 更新</h3>
+      <p><code>--compile + bf16</code> により、24 GiB の RTX 4090 単体で <code>1.02B</code> モデル（<code>B=32/mb=16</code>、<code>20.14 GiB</code>）を学習できました。<code>B=32</code> の 6k step では総サンプル数が 1/4 と少なく学習途上でしたが、12k step へ延ばすと <code>304M@12k</code> が柱 3 で <code>-0.859/-0.342</code>（<code>val_rel = 0.837</code>）、<code>87M@12k</code> が <code>val_rel = 0.822</code>・自己予測和 <code>-0.951/-0.955</code> を達成しました。</p>
+    </article>
+    <article class="finding">
+      <div class="k">6 · 長距離学習と規模スケーリング則 (v2s6)</div>
+      <h3>和 <code>-1.003</code>（304M@50k）・空間 <code>-0.929</code>・固定ターゲット <code>-0.5732</code>（1.02B）</h3>
+      <p><code>304M@50k</code> が自己予測和 <code>-1.003</code>（<code>clim = -0.625 / -0.622</code>）で初の <code>-1.00</code> 切りを達成し、<code>26.5M@60k</code> が柱 3 で <code>-0.929 / -0.501</code> に到達しました。さらに固定ターゲット（<code>X → VAE@6000</code>）と同一 stack <i>R</i><sup>2</sup> は、<code>26.5M@60k</code>（<code>-0.5199, R²=0.399</code>）→ <code>87M@60k</code>（<code>-0.5375, R²=0.433</code>）→ <code>304M@50k</code>（<code>-0.5547, R²=0.538</code>）→ <code>1.02B@20k</code>（<code>-0.5732, R²=0.597</code>）へとモデル規模に応じて単調に向上しました。</p>
     </article>
   </div>
 </section>
@@ -411,7 +425,7 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
 </section>
 
 <section id="path" aria-labelledby="h-path">
-  <div class="sec-head"><div class="eyebrow">5 · 実験の道筋</div><h2 id="h-path">P0 から v2 Stage 3 までの全 58 本の検証フロー</h2></div>
+  <div class="sec-head"><div class="eyebrow">5 · 実験の道筋</div><h2 id="h-path">P0 から v2 Stage 6 までの全 73 本の検証フロー</h2></div>
   <ol class="timeline">
     <li><div class="when">P0 · データ検証</div><div class="what"><b>128 px データの整合確認</b>: 既存の 64 px データと同一動画・同一フレーム番号であることを単体テスト（<code>test_hi128.py</code>）で検証。</div></li>
     <li><div class="when">P1 · 8 本 (BP)</div><div class="what"><b>初期の同時学習</b>: <code>t8c8</code> / <code>t16c32</code> × マスク × 学習率の 8 本を実行。VAE は崩壊せず収束したが、PA は 0/8 不合格（<code>c/pca = 1.27〜1.44</code>）。</div></li>
@@ -422,7 +436,10 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
     <li><div class="when">v2 Stage 1b · 5 本</div><div class="what"><b><code>512×8</code> スケーリングと <code>vis_weight</code></b>: 純粋スケーリング（<code>512×8</code>）が 128 px 空間穴埋め（柱 3）で <code>-0.742 / -0.233</code> を記録し、すべての対照と参考 <code>pca</code> を上回った一方、柱 1・2 は和 <code>-0.80</code> 付近で頭打ち。</div></li>
     <li><div class="when">ゼロ学習診断</div><div class="what"><b>原因の特定とセカンドオピニオン</b>: 固定ターゲット交差予測（<code>X → VAE@6000</code>）により、<code>Gs</code> は間引いた単一 stack 内の補完しか解かず cross-stack 予測で <code>VAE@6000</code> に負けていたことを特定。</div></li>
     <li><div class="when">v2 Stage 2 · 5 本</div><div class="what"><b>汎化 2-stack 予測アーム <code>G2</code> 導入</b>: 1/3 未来密 2-stack・1/3 過去密 2-stack・1/3 全時刻空間穴埋めと薄い標準 ViT 予測器（<code>--pred-blocks 1</code>）で、和の壁を下回る <code>-0.868/-0.877</code> と固定ターゲット全勝を達成。PC-ALM（<code>256×4</code>）も BP と一致。</div></li>
-    <li><div class="when">v2 Stage 3 · 5 本</div><div class="what"><b>最終検証（<code>v2s3</code>）</b>: <b>PC-ALM <code>512×8</code></b>・<code>seed=2</code> 再現・<code>β=2.0 × 512×8</code>・<code>t16c32 × G2</code>・<code>--pullback</code> アブレーションの 5 本を全 5 ホスト 9 GPU で完走。</div></li>
+    <li><div class="when">v2 Stage 3 · 5 本</div><div class="what"><b><code>512×8</code> 本検証（<code>v2s3</code>）</b>: <b>PC-ALM <code>512×8</code></b>・<code>seed=2</code> 再現・<code>β=2.0 × 512×8</code>・<code>t16c32 × G2</code>・<code>--pullback</code> アブレーションの 5 本を完走。</div></li>
+    <li><div class="when">v2 Stage 4 · 5 本</div><div class="what"><b><code>--enc-mask-token</code> と精度比較（<code>v2s4</code>）</b>: 固定長マスク入力で柱 3（<code>-0.812/-0.268</code>）と固定ターゲット（<code>-0.5218〜-0.5229</code>）を改善。<code>bf16</code> で精度を保ったまま BP <code>2.49×</code>・PC-ALM <code>1.90×</code> に高速化。</div></li>
+    <li><div class="when">v2 Stage 5 · 5 本</div><div class="what"><b><code>--compile</code> と <code>1.02B</code> 規模拡大（<code>v2s5</code>）</b>: 小バッチ＋<code>--compile + bf16</code> により、単一 RTX 4090 上で <b><code>1.02B</code>（<code>20.14 GiB</code>）</b> の学習に成功。<code>304M@12k</code> が柱 3 で <code>-0.859/-0.342</code>・固定ターゲットで <code>-0.5479</code>、<code>87M@12k</code> が和 <code>-0.951/-0.955</code> を達成。</div></li>
+    <li><div class="when">v2 Stage 6 · 5 本</div><div class="what"><b>20k〜60k 長距離学習（<code>v2s6</code>）</b>: <code>304M@50k</code> が自己予測和 <code>-1.003</code>、<code>26.5M@60k</code> が柱 3 <code>-0.929/-0.501</code>、<code>1.02B@20k</code> が固定ターゲット未来 <b><code>-0.5732</code></b>（<i>R</i><sup>2</sup> = <code>0.597</code>）に到達し、規模と長期訓練の相乗効果を実証。</div></li>
   </ol>
 </section>
 
@@ -511,21 +528,6 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
   </figure>
 
   <figure>
-    <div class="fig-title">図 9: PC-ALM vs BP の 6,000 step 学習曲線（ELBO・PA 予測損失）</div>
-    <div class="seg" id="curve-seg" role="group" aria-label="学習曲線ペア切替">
-      <button type="button" data-key="v2_512" aria-pressed="true">v2 G2 512×8 (PC-ALM vs BP)</button>
-      <button type="button" data-key="v2_256" aria-pressed="false">v2 G2 256×4 (PC-ALM vs BP)</button>
-      <button type="button" data-key="v1_ds8" aria-pressed="false">v1 Ds (PC-ALM vs BP)</button>
-      <button type="button" data-key="v2_abl" aria-pressed="false">v2s3 アブレーション 4 本</button>
-    </div>
-    <div class="duo">
-      <div class="chart" id="c-curve-elbo"></div>
-      <div class="chart" id="c-curve-pa"></div>
-    </div>
-    <figcaption>青実線が PC-ALM（<code>mujou.pc</code>）、橙破線が対応する BP です。<code>256×4</code> だけでなく最大規模の <b><code>512×8</code></b> でも、1 段目 ELBO と 2 段目 PA 損失の曲線が 6,000 step 全体にわたってほぼ重なり、スパイクや発散は一切ありません。</figcaption>
-  </figure>
-
-  <figure>
     <div class="fig-title">表 2: v2 Stage 2 &amp; Stage 3（アーム <code>G2</code> 全 10 本）Held-out Zurich 総合結果表</div>
     <div class="tablewrap"><table id="t-v2-g2"></table></div>
     <figcaption>上段は基準・対照行（<code>pca</code> は参考表示のみ）、中段は Stage 2（<code>v2s2</code>）、下段は Stage 3（<code>v2s3</code>）です。固定ターゲット欄は標準 <code>t8c8</code> <code>VAE@6000</code> に対する <code>k=256</code> の <code>copy</code>（未来 / 過去）、括弧内は各 run 自身の <code>VAE@6000</code> に対する値です。</figcaption>
@@ -543,8 +545,113 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
   </div>
 </section>
 
+<section id="curves" aria-labelledby="h-curves">
+  <div class="sec-head"><div class="eyebrow">9 · 学習曲線エクスプローラ</div><h2 id="h-curves">ELBO・PA 損失・検証推移・Held-out Zurich プローブ推移</h2></div>
+  <div class="prose">
+    <p>v1 から最新の <code>v2s6</code>（20k〜60k step 長距離学習）まで、7 つの実験グループの訓練ログ・検証指標・Zurich 線形プローブ推移を同じ画面で切り替えながら比較できます。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 9: 学習曲線エクスプローラ（ELBO・PA 損失・検証推移・Zurich プローブ推移）</div>
+    <div class="seg" id="curve-seg" role="group" aria-label="学習曲線グループ切替">
+      <button type="button" data-key="v2s6" aria-pressed="true">v2s6 長距離 (20k–60k)</button>
+      <button type="button" data-key="v2s5" aria-pressed="false">v2s5 規模拡大 (87M–1.02B)</button>
+      <button type="button" data-key="v2s4" aria-pressed="false">v2s4 精度・マスク (FP32/TF32/BF16)</button>
+      <button type="button" data-key="v2_512" aria-pressed="false">v2s2/s3 512×8 (PC vs BP)</button>
+      <button type="button" data-key="v2_256" aria-pressed="false">v2s2 256×4 (PC vs BP)</button>
+      <button type="button" data-key="v1_ds8" aria-pressed="false">v1 Ds (PC vs BP)</button>
+      <button type="button" data-key="v2_abl" aria-pressed="false">v2s3 アブレーション</button>
+    </div>
+    <div class="duo">
+      <div class="chart" id="c-curve-elbo"></div>
+      <div class="chart" id="c-curve-pa"></div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center">
+      <div class="seg" id="curve-val-seg" role="group" aria-label="検証指標切替">
+        <button type="button" data-key="val_rel" aria-pressed="true">検証: val_rel（相対誤差）</button>
+        <button type="button" data-key="val_mse" aria-pressed="false">val_mse</button>
+        <button type="button" data-key="rank" aria-pressed="false">実効ランク rank</button>
+      </div>
+      <div class="seg" id="curve-zur-seg" role="group" aria-label="Zurich 推移方向切替">
+        <button type="button" data-key="fut_clim" aria-pressed="true">Zurich: 未来 clim</button>
+        <button type="button" data-key="past_clim" aria-pressed="false">過去 clim</button>
+        <button type="button" data-key="fut_copy" aria-pressed="false">未来 copy</button>
+      </div>
+    </div>
+    <div class="duo">
+      <div class="chart" id="c-curve-val"></div>
+      <div class="chart" id="c-curve-zur"></div>
+    </div>
+    <p class="small muted" id="curve-zur-note"></p>
+    <figcaption>訓練ログ（<code>train.jsonl</code>）の 1 段目 ELBO・2 段目 PA 損失に加え、<code>val.jsonl</code> の検証指標（<code>val_rel</code>・<code>val_mse</code>・実効ランク <code>rank</code>）およびチェックポイントごとの Held-out Zurich 線形プローブ推移を表示します。<code>val_rel</code> と <code>val_mse</code> は初期化直後（step 0）の大きな値（約 6,500〜152,000 / 約 0.34）を除き、学習開始後（step &gt; 0）の収束推移を見やすくしています。右下パネルの破線は <code>VAE@final</code> です。グラフ上をホバーすると各ステップの値が表示されます。</figcaption>
+  </figure>
+</section>
+
+<section id="v2-s45" aria-labelledby="h-v2-s45">
+  <div class="sec-head"><div class="eyebrow">10 · 第 IV 部（v2s4・v2s5）</div><h2 id="h-v2-s45"><code>v2s4</code>（固定長マスク入力と精度比較）と <code>v2s5</code>（<code>--compile</code> と 1.02B 規模拡大）</h2></div>
+  <div class="prose">
+    <p><code>v2s3</code> までと同じ <code>HybridNorm + G2 + t8c8 + pred_blocks=1</code> の構成を基準に、<code>v2s4</code>（5 本）ではエンコーダへ固定長トークン列を渡す <code>--enc-mask-token</code> と数値精度（<code>fp32</code> / <code>tf32</code> / <code>bf16</code>）を BP・PC-ALM の両方で検証しました。続く <code>v2s5</code>（5 本）では <code>--enc-mask-token + bf16 + --compile</code> を使い、バッチサイズを下げながらモデル規模を <code>87M</code>（<code>768×12</code>）・<code>304M</code>（<code>1024×24</code>）・<code>631M</code>（<code>1280×32</code>）・<code>1.02B</code>（<code>1536×36</code>）まで引き上げました。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">図 10: <code>v2s4</code>〜<code>v2s6</code> の 3 本柱比較（Held-out Zurich、素出力 <code>h_fn</code> / <code>h_halves</code>、左ほど良い）</div>
+    <div class="dots" id="c-v2-s45-dots"></div>
+    <figcaption>比較基準として <code>VAE@6000</code>・<code>init-h</code>・参考 <code>pca</code> と <code>v2s3 512×8</code>（26.5M）を上に並べました。<code>v2s4</code> の <code>--enc-mask-token</code> から <code>v2s5/s6</code> の長距離学習（<code>304M@50k</code> で和 <code>-1.003</code>、<code>26.5M@60k</code> で柱 3 <code>-0.929</code>）へと進むにつれ、性能が段階的に大きく伸びています。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">図 11: <code>v2s4</code>〜<code>v2s6</code> 固定ターゲット交差予測（<code>X[:, :256] → VAE@6000[:, :64]</code>、左ほど良い）</div>
+    <div class="seg" id="ft-s45-seg" role="group" aria-label="v2s4〜v2s6 固定ターゲット条件切替">
+      <button type="button" data-key="zurich_future" aria-pressed="true">Held-out Zurich · 未来</button>
+      <button type="button" data-key="zurich_past" aria-pressed="false">Held-out Zurich · 過去</button>
+      <button type="button" data-key="val_future" aria-pressed="false">Val · 未来</button>
+      <button type="button" data-key="val_past" aria-pressed="false">Val · 過去</button>
+    </div>
+    <div class="dots" id="c-ft-s45-dots"></div>
+    <p class="small muted" id="ft-s45-note"></p>
+    <figcaption>全モデルを共通の分母（標準 <code>t8c8 VAE@6000</code> の上位 64 次元）で直接比較しています。<code>v2s4</code> の <code>--enc-mask-token</code> から <code>v2s5 304M@12k</code>（<code>-0.5479</code>）、<code>v2s6 304M@50k</code>（<code>-0.5547</code>）・<code>1.02B@20k</code>（<code>-0.5732</code>）にかけて、モデル規模と訓練量に応じて予測誤差が一貫して減少しています。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">表 3: 計算速度・高速化倍率・Peak VRAM の推移（<code>v2s3</code> FP32 → <code>v2s4</code> BF16 → <code>v2s5/s6</code> <code>--compile</code> 1.02B）</div>
+    <div class="tablewrap"><table id="t-v2-perf"></table></div>
+    <figcaption><code>D.curves[*].perf</code> から集計した学習時間・<code>ms/step</code>・Peak VRAM（GiB）です。対 FP32 速度比は、BP 系では <code>v2s3/s2</code> BP <code>512×8</code>（FP32 eager: <code>959.9 ms/step</code>）、PC-ALM 系では <code>v2s3</code> PC-ALM <code>512×8</code>（FP32 eager: <code>1410.0 ms/step</code>）を基準に比較しています。なお <code>v2s5/s6</code> の <code>87M</code>・<code>304M</code>・<code>631M</code>・<code>1.02B</code> は大規模化のため <code>B=64</code> または <code>B=32</code> で測定しています。</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">表 4: <code>v2s4</code>・<code>v2s5</code> 全 10 本の 3 本柱・固定ターゲット・検証指標まとめ</div>
+    <div class="tablewrap"><table id="t-v2-s45"></table></div>
+    <figcaption>固定ターゲット欄は標準 <code>t8c8 VAE@6000</code> に対する <code>k=256</code> の <code>copy</code>（Zurich 未来 / 過去）です。</figcaption>
+  </figure>
+
+  <div class="prose" id="v2s45-analysis">
+    <h3><code>v2s4</code>・<code>v2s5</code> から分かったこと</h3>
+    <ul>
+      <li><b><code>--enc-mask-token</code> による表現改善</b>: エンコーダへ常に固定長トークン列を渡すことで、<code>v2s4</code> の柱 3 空間穴埋めは <code>-0.756/-0.250</code>（<code>v2s4-bp-tf32</code>）から <b><code>-0.812/-0.268</code></b>（<code>v2s4-bp-mt-bf16</code>）へ向上しました。固定ターゲット交差予測（Zurich 未来）も <code>-0.5119</code> から <b><code>-0.5218〜-0.5229</code></b> へ改善しています。</li>
+      <li><b><code>bf16</code> と <code>fp32</code> の精度一致および高速化</b>: <code>v2s4-bp-mt-bf16</code> は <code>v2s4-bp-mt-fp32</code> と柱 2 和（ともに <code>-0.905〜-0.906</code>）・固定ターゲット（<code>-0.5218/-0.5282</code> vs <code>-0.5224/-0.5283</code>）・<code>val_mse</code>（<code>0.0073</code>）で一致しました。BP では <code>908.9 → 364.7 ms/step</code> の <b><code>2.49×</code></b> 高速化（VRAM <code>17.55 → 10.45 GiB</code>、約 40% 削減）、PC-ALM でも <code>TF32</code> 比で <code>1349.0 → 709.2 ms/step</code> の <b><code>1.90×</code></b> 高速化（VRAM <code>21.26 → 12.14 GiB</code>、約 43% 削減）を達成しました。PC-ALM 版の <code>v2s4-pc-mt-bf16</code> も固定ターゲットで <code>-0.5229/-0.5281</code> を記録し、BP と同等です。</li>
+      <li><b>単一 24 GiB GPU 上での <code>1.02B</code> 規模到達</b>: <code>v2s5</code> では <code>--compile + bf16</code> と <code>--micro-batch 16</code> により、最大 <b><code>1.02B</code>（<code>1536×36</code>）</b> モデルを単一の RTX 4090 上で Peak VRAM <b><code>20.14 GiB</code></b> に収めて学習できました。</li>
+      <li><b><code>6k@B=32</code> の学習量不足と <code>12k</code> での伸長</b>: <code>B=32</code> で 6,000 step 回した 3 本（<code>1.02B</code>・<code>631M</code>・<code>PC-ALM 304M</code>）の総サンプル数は 192,000 件で、<code>v2s4</code>（<code>B=128 × 6k = 768,000</code> 件）の 1/4 にとどまります。そのため 6k 時点では検証相対誤差が <code>val_rel = 0.871〜0.875</code> にとどまり、まだ学習途上にありました。一方、ステップ数を 12k へ延ばすと <b><code>304M@12k</code>（<code>B=32</code>）</b> は <b><code>val_rel = 0.8375</code>・柱 3 <code>-0.859 / -0.342</code></b>、<b><code>87M@12k</code>（<code>B=64</code>、768,000 件）</b> は <b><code>val_rel = 0.8224</code>・自己予測和 <code>-0.951 / -0.955</code></b> まで伸び、ステップ数の不足が主要因であることを裏付けました。</li>
+    </ul>
+  </div>
+</section>
+
+<section id="v2-s6" aria-labelledby="h-v2-s6">
+  <div class="sec-head"><div class="eyebrow">11 · 第 V 部（v2s6: 長距離学習・確定）</div><h2 id="h-v2-s6"><code>v2s6</code>（20k〜60k step 長距離学習）による規模則と収束到達点</h2></div>
+  <div class="prose">
+    <p><code>v2s5</code> で確認した学習量不足を解消するため、<code>v2s6</code>（5 本）では <code>--enc-mask-token + bf16 + --compile + --warmup 2000</code> の条件下で、<code>1.02B</code>（20k）・<code>304M</code>（50k）・<code>87M</code>（60k）・<code>26.5M</code>（BP 60k / PC-ALM 30k）の長期学習を実行し、全 5 本について訓練・3 本柱評価・固定ターゲット交差予測を完了しました。</p>
+  </div>
+
+  <figure>
+    <div class="fig-title">表 5: <code>v2s6</code> 長距離学習（20k〜60k step）の最終結果・3 本柱・固定ターゲット・Zurich 推移</div>
+    <div class="tablewrap"><table id="t-v2-s6"></table></div>
+    <figcaption>訓練ログ・Held-out Zurich 3 本柱（柱 1 未来・柱 2 過去・柱 3 空間穴埋め）・標準 <code>t8c8 VAE@6000</code> 宛の固定ターゲット交差予測（<code>k=256</code> 未来 / 過去・同一 stack <i>R</i><sup>2</sup>）をまとめた最終結果です。</figcaption>
+  </figure>
+
+  <div class="prose" id="v2s6-summary"></div>
+</section>
+
 <section id="verdict" aria-labelledby="h-verdict">
-  <div class="sec-head"><div class="eyebrow">9 · 仮説の総合判定と課題</div><h2 id="h-verdict">事前設定した 5 つの仮説（H1〜H5）の判定と今後の課題</h2></div>
+  <div class="sec-head"><div class="eyebrow">12 · 仮説の総合判定と課題</div><h2 id="h-verdict">事前設定した仮説（H1〜H6）の判定と今後の課題</h2></div>
   <div class="tablewrap">
     <table>
       <thead><tr><th>仮説</th><th>検証内容</th><th>判定</th><th>根拠（実測サマリ）</th></tr></thead>
@@ -559,25 +666,31 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
           <td><b>H2</b></td>
           <td><code>LayerScale</code> を外しても原則に基づく正規化で安定かつ高性能に学習できるか</td>
           <td><span class="chip ok">支持</span></td>
-          <td><code>HybridNorm</code>（NeurIPS 2025）が <code>Peri-LN</code>・<code>Pre-LN</code>・<code>Pre-QK</code> を全指標で上回り、<code>256×4</code>・<code>512×8</code> ともにすべてスパイクゼロで収束。</td>
+          <td><code>HybridNorm</code>（NeurIPS 2025）が <code>Peri-LN</code>・<code>Pre-LN</code>・<code>Pre-QK</code> を全指標で上回り、<code>256×4</code>・<code>512×8</code>・<code>1.02B</code> までスパイクゼロで収束。</td>
         </tr>
         <tr>
           <td><b>H3</b></td>
-          <td>ヒューリスティックなしで、エンコーダ規模拡大（<code>256×4 → 512×8</code>）により性能が伸びるか</td>
+          <td>ヒューリスティックなしで、エンコーダ規模拡大（<code>256×4 → 512×8 → 1.02B</code>）により性能が伸びるか</td>
           <td><span class="chip ok">支持</span></td>
-          <td>柱 3 空間穴埋め（<code>-0.713/-0.206 → -0.764/-0.254</code>、<code>seed=2</code> で <code>-0.775/-0.257</code>）、自己予測和（<code>-0.838 → -0.868〜-0.881</code>）、固定ターゲット（未来 <code>-0.5082 → -0.5139〜-0.5208</code>、過去 <code>-0.5147 → -0.5265〜-0.5335</code>）がすべて単調向上。</td>
+          <td><code>256×4 → 512×8</code>（<code>v2s2/s3</code>）に続き、<code>v2s6</code> で <code>304M@50k</code> が自己予測和 <code>-1.003</code>、<code>1.02B@20k</code> が固定ターゲット未来 <b><code>-0.5732</code></b>・<i>R</i><sup>2</sup> = <b><code>0.597</code></b> を達成し、大規模モデルの明確な優位を確認した。</td>
         </tr>
         <tr>
           <td><b>H4</b></td>
           <td>VAE の <code>--beta</code>・形状（<code>t8c8</code> vs <code>t16c32</code>）・<code>--pullback</code> の影響を切分けられるか</td>
           <td><span class="chip ok">検証完了</span></td>
-          <td><code>β=2.0</code> は <code>256×4</code> で小幅改善する一方 <code>512×8</code> では <code>β=1.0</code> が最良。<code>t16c32</code> は <code>G2</code> の時間予測で <code>t8c8 (256×4)</code> を上回り、<code>t8c8</code> はパッチの空間的な細かさで柱 3 に有利。<code>--pullback</code> は空間穴埋めを上げる反面、時間和・実効ランク・対自身 VAE 固定ターゲットを悪化させ、純粋な規模拡大に及ばなかった。</td>
+          <td><code>512×8</code> では <code>β=1.0</code> が最良。<code>t16c32</code> は <code>G2</code> の時間予測で <code>t8c8 (256×4)</code> を上回り、<code>t8c8</code> は空間パッチの細かさで柱 3 に有利。<code>--pullback</code> は空間穴埋めを上げる反面、時間和・実効ランク・対自身 VAE 固定ターゲットを悪化させた。</td>
         </tr>
         <tr>
           <td><b>H5</b></td>
-          <td>厳密局所・非同期 PC-ALM（<code>mujou.pc</code>）が v2 の <code>G2</code>・<code>512×8</code> でも BP と同等か</td>
+          <td>厳密局所・非同期 PC-ALM（<code>mujou.pc</code>）が v2 の <code>G2</code>・<code>512×8</code>・<code>BF16</code> でも BP と同等か</td>
           <td><span class="chip ok">支持</span></td>
-          <td><code>256×4</code>（<code>v2s2</code>）と最大規模 <code>512×8</code>（<code>v2s3</code>: 柱 3 <code>-0.763/-0.253</code> vs <code>-0.764/-0.254</code>、固定ターゲット過去 <code>-0.5260</code> vs <code>-0.5265</code>）の双方で BP とほぼ一致。</td>
+          <td><code>256×4</code>（<code>v2s2</code>）、<code>512×8</code>（<code>v2s3</code>: 柱 3 <code>-0.763/-0.253</code> vs <code>-0.764/-0.254</code>）、<code>MT+BF16</code>（<code>v2s4</code>: 固定ターゲット <code>-0.5229/-0.5281</code> vs <code>-0.5218/-0.5282</code>）、および 30k 長期（<code>v2s6-pc-s512-30k</code>: 柱 3 <code>-0.890/-0.457</code>）のすべてで安定して一致した。</td>
+        </tr>
+        <tr>
+          <td><b>H6</b></td>
+          <td><code>--enc-mask-token + bf16 + --compile</code> と長距離学習（<code>12k〜60k</code>）が精度と計算効率をさらに伸ばすか</td>
+          <td id="h6-chip-cell"><span class="chip ok">支持（v2s4〜v2s6）</span></td>
+          <td id="h6-evidence-cell"><code>v2s4</code> では <code>MT+BF16</code> により柱 3 <code>-0.812/-0.268</code> と BP <code>2.49×</code> 高速化を達成。さらに <code>v2s6</code> で <code>304M@50k</code> が自己予測和 <code>-1.003</code>、<code>26.5M@60k</code> が柱 3 <code>-0.929/-0.501</code>、<code>1.02B@20k</code> が固定ターゲット <code>-0.5732</code>（<i>R</i><sup>2</sup> = <code>0.597</code>）に達し、高速化と長期訓練の相乗効果を実証した。</td>
         </tr>
       </tbody>
     </table>
@@ -586,9 +699,9 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
   <div class="prose">
     <h3>残る課題と次の展開</h3>
     <ul>
-      <li><b>自己予測 <code>copy</code> 指標の AR(1) 構造と評価設計</b>: 素出力 <code>h_fn</code> が高周波ノイズを除去するほど自己予測 <code>copy</code> 単体は AR(1) 下界に近づきます。今後は「固定ターゲット交差予測（<code>X → VAE@6000</code>）」や「下流タスク（128 px 空間穴埋めや行動・物体プローブ）」を主指標として標準化するのが妥当です。</li>
-      <li><b><code>minGRU</code> 評価データの拡張</b>: 現行の 1 動画検証セットでは L1〜L3 すべて <code>best = 0</code>（線形初期化）に戻るため、非線型ダイナミクスの差を測るには検証動画の多様化や正則化調整が課題です。</li>
-      <li><b>オンライン継続学習ストリームへの接続</b>: 本実験ではミニバッチ同時学習（6,000 step）で 3 ノード PC-ALM の等価性を確認しました。次の段階は <code>mujou</code> 本来の単一ストリーム非同期継続学習（batch 1・長期ストリーム）へ <code>HybridNorm + G2</code> の 3 ノード構成を載せることです。</li>
+      <li><b>自己予測 <code>copy</code> 指標の AR(1) 構造と評価設計</b>: 素出力 <code>h_fn</code> が高周波ノイズを除去するほど自己予測 <code>copy</code> 単体は AR(1) 下界に近づきます。<code>v2s5〜v2s6</code> の検証を踏まえ、「固定ターゲット交差予測（<code>X → VAE@6000</code>）」や「128 px 空間穴埋め・下流プローブ」を主指標として運用するのが妥当と結論づけました。</li>
+      <li><b><code>minGRU</code> 評価データの拡張</b>: 現行の 1 動画検証セットでは L1〜L3 すべて <code>best = 0</code>（線形初期化）に戻るため、非線型ダイナミクスの差を測るには検証動画の多様化や正則化調整が必要です。</li>
+      <li><b>次期展開：単一ストリームのオンライン継続学習への接続</b>: 一連の実験では i.i.d. バッチ上で <code>HybridNorm + G2 + --enc-mask-token + bf16 + --compile</code> および 3 ノード PC-ALM の有効性と規模則を確立しました。次の段階では V0〜V17 のストリーム VAE の知見（<code>StackedTourFrames</code> の単一ストリーム / <code>chunk c=10</code>・時定数 optimizer）をもとに、因果 FIFO バッファから学ぶオンライン継続学習 <code>VAE → PA</code> へ進みます。</li>
     </ul>
   </div>
 </section>
@@ -599,15 +712,15 @@ pre.cmd { background: var(--panel); border: 1px solid var(--rule); border-radius
     <ul>
       <li><b>計画書</b>: <code>exp/vision/plans/vae-pa.md</code>（v1）、<code>exp/vision/plans/vae-pa-v2.md</code>（v2）</li>
       <li><b>結果数値の記録</b>: <code>exp/vision/results/vae_pa/README.md</code></li>
-      <li><b>実装</b>: <code>exp/vision/tok_vae.py</code>、<code>exp/vision/pa.py</code>、<code>exp/vision/pa_pc.py</code>、<code>exp/vision/results/vae_pa/worker.py</code>、<code>eval_v2_pillars.py</code>、<code>judge_v2.py</code></li>
+      <li><b>実装</b>: <code>exp/vision/tok_vae.py</code>、<code>exp/vision/pa.py</code>、<code>exp/vision/pa_pc.py</code>、<code>exp/vision/results/vae_pa/worker.py</code>、<code>eval_v2_pillars.py</code>、<code>judge_v2.py</code>、<code>diag_v2_ft.py</code></li>
       <li><b>mujou submodule SHA</b>: <code>2590bc13b5e6be91edb2d99b4abff037562a4ad3</code>（無改変） / <b>128 px データ版</b>: <code>5e80d07769f5</code></li>
-      <li><b>NAS ログ</b>: <code>/nas/geson/mujou-exp/runs/vae-pa{,-p2,-p2b,-p2c,-p2d,-p3,-p3-t16,-v2-s1a,-v2-s1b,-v2-s2,-v2-s3}</code></li>
+      <li><b>NAS ログ</b>: <code>/nas/geson/mujou-exp/runs/vae-pa{,-p2,-p2b,-p2c,-p2d,-p3,-p3-t16,-v2-s1a,-v2-s1b,-v2-s2,-v2-s3,-v2-s4,-v2-s5,-v2-s6}</code></li>
     </ul>
   </div>
-  <pre class="cmd"># v2 Stage 3 (5 本) の初期化と 3 本柱評価・判定
-python -m exp.vision.results.vae_pa.worker init --root /nas/geson/mujou-exp/runs/vae-pa-v2-s3 --preset v2s3
-python -m exp.vision.results.vae_pa.eval_v2_pillars --root /nas/geson/mujou-exp/runs/vae-pa-v2-s3 --host std-00 --gpu 0
-python -m exp.vision.results.vae_pa.judge_v2 --root /nas/geson/mujou-exp/runs/vae-pa-v2-s3 --set zurich
+  <pre class="cmd"># v2 Stage 4〜6 の初期化・3 本柱評価・判定・固定ターゲット診断
+python -m exp.vision.results.vae_pa.worker init --root /nas/geson/mujou-exp/runs/vae-pa-v2-s6 --preset v2s6
+python -m exp.vision.results.vae_pa.eval_v2_pillars --root /nas/geson/mujou-exp/runs/vae-pa-v2-s6 --host std-00 --gpu 0
+python -m exp.vision.results.vae_pa.judge_v2 --root /nas/geson/mujou-exp/runs/vae-pa-v2-s6 --set zurich
 
 # この HTML レポートの再生成（NAS 上でデータ抽出 → ローカルで描画）
 python -m exp.vision.report.build_vae_pa --runs /nas/geson/mujou-exp/runs --extract-only /tmp/vae_pa_data.json
@@ -694,6 +807,21 @@ uv run python -m exp.vision.report.build_vae_pa --data /tmp/vae_pa_data.json</pr
       t.textContent = opts.xfmt ? opts.xfmt(xt) : String(xt);
     }
     el('rect', {x: m.l, y: m.t, width: iw, height: ih, fill: 'none', stroke: 'var(--rule)'}, svg);
+    if (opts.refs) {
+      for (const rf of opts.refs) {
+        if (rf.y == null || rf.y < opts.ymin || rf.y > opts.ymax) continue;
+        const ry = yMap(rf.y);
+        el('line', {
+          x1: m.l, x2: W - m.r, y1: ry, y2: ry,
+          stroke: rf.color || 'var(--ink-3)', 'stroke-width': 1.4,
+          'stroke-dasharray': rf.dash || '4 3', opacity: 0.85
+        }, svg);
+        if (rf.label) {
+          const lb = el('text', {x: W - m.r - 4, y: ry - 4, 'text-anchor': 'end', 'font-size': 9.5, fill: rf.color || 'var(--ink-3)'}, svg);
+          lb.textContent = rf.label;
+        }
+      }
+    }
     if (opts.ylabel) {
       const yl = el('text', {x: 6, y: 13, 'font-size': 11, class: 'lbl'}, svg);
       yl.textContent = opts.ylabel;
@@ -706,7 +834,8 @@ uv run python -m exp.vision.report.build_vae_pa --data /tmp/vae_pa_data.json</pr
       const pts = [];
       for (let i = 0; i < s.xs.length; i++) {
         if (s.ys[i] == null) continue;
-        pts.push(`${xMap(s.xs[i]).toFixed(1)},${yMap(s.ys[i]).toFixed(1)}`);
+        const px = xMap(s.xs[i]), py = yMap(s.ys[i]);
+        pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
       }
       if (pts.length) {
         el('polyline', {
@@ -714,10 +843,20 @@ uv run python -m exp.vision.report.build_vae_pa --data /tmp/vae_pa_data.json</pr
           'stroke-width': s.width || 2.1, 'stroke-dasharray': s.dash || '', opacity: s.opacity || 1
         }, svg);
       }
+      if (opts.dots) {
+        for (let i = 0; i < s.xs.length; i++) {
+          if (s.ys[i] == null) continue;
+          el('circle', {
+            cx: xMap(s.xs[i]).toFixed(1), cy: yMap(s.ys[i]).toFixed(1),
+            r: 3.1, fill: s.color, stroke: 'var(--panel)', 'stroke-width': 1.1, opacity: s.opacity || 1
+          }, svg);
+        }
+      }
     }
     const cross = el('line', {x1: 0, x2: 0, y1: m.t, y2: m.t + ih, stroke: 'var(--ink-3)', 'stroke-dasharray': '3 3', visibility: 'hidden'}, svg);
     const hit = el('rect', {x: m.l, y: m.t, width: iw, height: ih, fill: 'transparent'}, svg);
-    const refXs = opts.series[0]?.xs || [];
+    const refXs = [...new Set(opts.series.flatMap(s => s.xs))].sort((a, b) => a - b);
+    const snapTol = (opts.xmax - opts.xmin) * 0.035;
     hit.addEventListener('pointermove', ev => {
       if (!refXs.length) return;
       const rc = svg.getBoundingClientRect();
@@ -732,9 +871,16 @@ uv run python -m exp.vision.report.build_vae_pa --data /tmp/vae_pa_data.json</pr
       cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('visibility', 'visible');
       const lines = [`<b>step ${xv}</b>`];
       for (const s of opts.series) {
-        const idx = s.xs.indexOf(xv);
-        const yv = idx >= 0 ? s.ys[idx] : s.ys[bi];
-        if (yv != null) lines.push(`<span style="color:${s.color}">●</span> ${s.label}: ${fmt(yv, opts.digits ?? 3)}`);
+        if (!s.xs.length || xv > s.xs[s.xs.length - 1] + 1e-9) continue;
+        let si = -1, sbd = Infinity;
+        for (let i = 0; i < s.xs.length; i++) {
+          if (s.ys[i] == null) continue;
+          const d = Math.abs(s.xs[i] - xv);
+          if (d < sbd) { sbd = d; si = i; }
+        }
+        if (si >= 0 && sbd <= snapTol) {
+          lines.push(`<span style="color:${s.color}">●</span> ${s.label}: ${fmt(s.ys[si], opts.digits ?? 3)}`);
+        }
       }
       showTip(ev, lines.join('<br>'));
     });
@@ -1196,48 +1342,437 @@ uv run python -m exp.vision.report.build_vae_pa --data /tmp/vae_pa_data.json</pr
     drawFT('zurich_future');
   }
 
-  // ---- Fig 9: Training Curves (PC-ALM vs BP & v2s3) ----
+  // ---- Fig 9: Interactive Learning Curve Explorer ----
   {
     const GROUPS = {
+      v2s6: [
+        {k: 'v2s6_bp_g1b_20k', stage: 'v2s6', run: 'v2s6-bp-g1b-20k', label: 'BP 1.02B (20k)', color: 'var(--s4)', width: 2.5},
+        {k: 'v2s6_bp_l304_50k', stage: 'v2s6', run: 'v2s6-bp-l304-50k', label: 'BP 304M (50k)', color: 'var(--s2)', width: 2.4},
+        {k: 'v2s6_bp_b87_60k', stage: 'v2s6', run: 'v2s6-bp-b87-60k', label: 'BP 87M (60k)', color: 'var(--s5)', width: 2.2},
+        {k: 'v2s6_bp_s512_60k', stage: 'v2s6', run: 'v2s6-bp-s512-60k', label: 'BP 26.5M (60k)', color: 'var(--s3)', dash: '5 3', width: 2.0},
+        {k: 'v2s6_pc_s512_30k', stage: 'v2s6', run: 'v2s6-pc-s512-30k', label: 'PC-ALM 26.5M (30k)', color: 'var(--s1)', width: 2.4},
+      ],
+      v2s5: [
+        {k: 'v2s5_bp_g1b', stage: 'v2s5', run: 'v2s5-bp-g1b-b32mb16', label: 'BP 1.02B (6k, B32/mb16)', color: 'var(--s4)', width: 2.5},
+        {k: 'v2s5_bp_h631', stage: 'v2s5', run: 'v2s5-bp-h631-b32', label: 'BP 631M (6k, B32)', color: 'var(--s5)', width: 2.3},
+        {k: 'v2s5_pc_l304', stage: 'v2s5', run: 'v2s5-pc-l304-b32', label: 'PC-ALM 304M (6k, B32)', color: 'var(--s1)', width: 2.4},
+        {k: 'v2s5_bp_l304', stage: 'v2s5', run: 'v2s5-bp-l304-b32', label: 'BP 304M (12k, B32)', color: 'var(--s2)', dash: '6 4', width: 2.2},
+        {k: 'v2s5_bp_b87', stage: 'v2s5', run: 'v2s5-bp-b87-b64', label: 'BP 87M (12k, B64)', color: 'var(--s3)', width: 2.2},
+      ],
+      v2s4: [
+        {k: 'v2s4_pc_mt_bf16', stage: 'v2s4', run: 'v2s4-pc-mt-bf16', label: 'PC-ALM MT BF16', color: 'var(--s1)', width: 2.5},
+        {k: 'v2s4_bp_mt_bf16', stage: 'v2s4', run: 'v2s4-bp-mt-bf16', label: 'BP MT BF16', color: 'var(--s2)', dash: '6 4', width: 2.2},
+        {k: 'v2s4_bp_mt_fp32', stage: 'v2s4', run: 'v2s4-bp-mt-fp32', label: 'BP MT FP32', color: 'var(--s4)', width: 2.1},
+        {k: 'v2s4_pc_tf32', stage: 'v2s4', run: 'v2s4-pc-tf32', label: 'PC-ALM TF32', color: 'var(--s3)', width: 2.0},
+        {k: 'v2s4_bp_tf32', stage: 'v2s4', run: 'v2s4-bp-tf32', label: 'BP TF32', color: 'var(--s5)', dash: '4 3', width: 2.0},
+      ],
       v2_512: [
-        {k: 'v2g2_pc_512', label: 'PC-ALM G2 512×8', color: 'var(--s1)', width: 2.5},
-        {k: 'v2g2_bp_512', label: 'BP G2 512×8', color: 'var(--s2)', dash: '6 4', width: 2.2},
+        {k: 'v2g2_pc_512', stage: 'v2s3', run: 'v2g2-pc-hyb-pb1-s512', label: 'PC-ALM G2 512×8', color: 'var(--s1)', width: 2.5},
+        {k: 'v2g2_bp_512', stage: 'v2s2', run: 'v2g2-hyb-pb1-s512', label: 'BP G2 512×8', color: 'var(--s2)', dash: '6 4', width: 2.2},
       ],
       v2_256: [
-        {k: 'v2g2_pc_256', label: 'PC-ALM G2 256×4', color: 'var(--s1)', width: 2.5},
-        {k: 'v2g2_bp_256', label: 'BP G2 256×4', color: 'var(--s2)', dash: '6 4', width: 2.2},
+        {k: 'v2g2_pc_256', stage: 'v2s2', run: 'v2g2-pc-hyb-pb1', label: 'PC-ALM G2 256×4', color: 'var(--s1)', width: 2.5},
+        {k: 'v2g2_bp_256', stage: 'v2s2', run: 'v2g2-hyb-pb1', label: 'BP G2 256×4', color: 'var(--s2)', dash: '6 4', width: 2.2},
       ],
       v1_ds8: [
         {k: 'pc_ds8hi_s0', label: 'PC-ALM v1 Ds', color: 'var(--s1)', width: 2.5},
         {k: 'bp_ds8hi_s0', label: 'BP v1 Ds', color: 'var(--s2)', dash: '6 4', width: 2.2},
       ],
       v2_abl: [
-        {k: 'v2g2_s512_s2', label: '512×8 seed=2', color: 'var(--s1)', width: 2.2},
-        {k: 'v2g2_s512_b2', label: '512×8 β=2.0', color: 'var(--s5)', width: 2.2},
-        {k: 'v2g2_t16', label: 't16c32 G2', color: 'var(--s3)', width: 2.0},
-        {k: 'v2g2_pb', label: '--pullback G2', color: 'var(--s4)', dash: '4 3', width: 2.0},
+        {k: 'v2g2_s512_s2', stage: 'v2s3', run: 'v2g2-hyb-pb1-s512-s2', label: '512×8 seed=2', color: 'var(--s1)', width: 2.2},
+        {k: 'v2g2_s512_b2', stage: 'v2s3', run: 'v2g2-hyb-pb1-s512-b2', label: '512×8 β=2.0', color: 'var(--s5)', width: 2.2},
+        {k: 'v2g2_t16', stage: 'v2s3', run: 'v2g2-hyb-pb1-t16', label: 't16c32 G2', color: 'var(--s3)', width: 2.0},
+        {k: 'v2g2_pb', stage: 'v2s3', run: 'v2g2-hyb-pb1-pb', label: '--pullback G2', color: 'var(--s4)', dash: '4 3', width: 2.0},
       ],
     };
-    const drawC = key => {
-      const specs = GROUPS[key].filter(s => D.curves[s.k]);
+
+    const yTicks = (lo, hi, n = 4) => {
+      const span = Math.max(hi - lo, 1e-6);
+      const rawStep = span / n;
+      const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+      const norm = rawStep / mag;
+      const niceNorm = norm <= 1.2 ? 1 : norm <= 2.2 ? 2 : norm <= 5.5 ? 5 : 10;
+      const step = niceNorm * mag;
+      const start = Math.floor(lo / step) * step;
+      let end = Math.ceil(hi / step) * step;
+      if (end <= start) end = start + step;
+      const ticks = [];
+      for (let v = start; v <= end + step * 0.25; v += step) {
+        ticks.push(Number(v.toPrecision(4)));
+      }
+      return {ymin: start, ymax: end, yticks: ticks};
+    };
+
+    const stepTicks = xmax => {
+      const cand = [6000, 12000, 20000, 30000, 50000, 60000];
+      const xm = cand.find(c => xmax <= c * 1.01) || Math.ceil(xmax / 5000) * 5000;
+      const n = xm === 50000 ? 5 : 4;
+      const xticks = Array.from({length: n + 1}, (_, i) => Math.round(xm * i / n));
+      return {xmax: xm, xticks};
+    };
+
+    const xFmt = x => (x >= 10000 ? `${+(x / 1000).toFixed(1)}k` : String(x));
+    let curGroup = GROUPS.v2s6.some(s => D.curves?.[s.k]) ? 'v2s6' : 'v2_512';
+    let curValMetric = 'val_rel';
+    let curZurMetric = 'fut_clim';
+
+    if (curGroup !== 'v2s6') {
+      document.querySelectorAll('#curve-seg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.key === curGroup)));
+    }
+
+    const drawAllCurves = () => {
+      const specs = (GROUPS[curGroup] || []).filter(s => D.curves?.[s.k]);
+      const elHost = document.getElementById('c-curve-elbo');
+      const paHost = document.getElementById('c-curve-pa');
+      const valHost = document.getElementById('c-curve-val');
+      const zurHost = document.getElementById('c-curve-zur');
+      const zurNote = document.getElementById('curve-zur-note');
+      if (!specs.length) {
+        for (const h of [elHost, paHost, valHost, zurHost]) {
+          h.innerHTML = '<p class="muted small">このグループの学習曲線データはまだ抽出されていません。</p>';
+        }
+        zurNote.textContent = '';
+        return;
+      }
       const lg = specs.map(s => ({label: s.label, color: s.color, dash: s.dash, width: s.width}));
-      lineChart(document.getElementById('c-curve-elbo'), {
+      const maxX = Math.max(...specs.flatMap(s => D.curves[s.k].step || [6000]));
+      const {xmax, xticks} = stepTicks(maxX);
+
+      const elboVals = specs.flatMap(s => (D.curves[s.k].elbo || []).filter(v => v != null));
+      const elboR = elboVals.length ? yTicks(Math.min(...elboVals), Math.min(1.2, Math.max(...elboVals)), 4) : {ymin: -1.15, ymax: 1.0, yticks: [-1.0, -0.5, 0, 0.5, 1.0]};
+      lineChart(elHost, {
         series: specs.map(s => ({label: s.label, color: s.color, dash: s.dash, width: s.width, xs: D.curves[s.k].step, ys: D.curves[s.k].elbo})),
-        xmin: 0, xmax: 6000, ymin: -1.15, ymax: 1.0,
-        xticks: [0, 1500, 3000, 4500, 6000], yticks: [-1.0, -0.5, 0, 0.5, 1.0],
+        xmin: 0, xmax, xticks, xfmt: xFmt, ...elboR,
         xlabel: 'step', ylabel: '1 段目 VAE ELBO（低いほど良い）', digits: 3, legend: lg, aria: 'ELBO 学習曲線'
       });
-      const allPa = specs.flatMap(s => D.curves[s.k].pa.filter(v => v != null));
-      const ymax = allPa.length && Math.max(...allPa) > 1.25 ? 1.5 : 1.2;
-      lineChart(document.getElementById('c-curve-pa'), {
+
+      const paVals = specs.flatMap(s => (D.curves[s.k].pa || []).filter(v => v != null));
+      const paR = paVals.length ? yTicks(Math.max(0.2, Math.min(...paVals)), Math.min(1.6, Math.max(...paVals)), 4) : {ymin: 0.2, ymax: 1.2, yticks: [0.2, 0.5, 0.8, 1.1]};
+      lineChart(paHost, {
         series: specs.map(s => ({label: s.label, color: s.color, dash: s.dash, width: s.width, xs: D.curves[s.k].step, ys: D.curves[s.k].pa})),
-        xmin: 0, xmax: 6000, ymin: 0.2, ymax,
-        xticks: [0, 1500, 3000, 4500, 6000], yticks: ymax > 1.3 ? [0.2, 0.6, 1.0, 1.4] : [0.2, 0.5, 0.8, 1.1],
+        xmin: 0, xmax, xticks, xfmt: xFmt, ...paR,
         xlabel: 'step', ylabel: '2 段目 PA 予測損失（低いほど良い）', digits: 3, legend: lg, aria: 'PA 予測損失学習曲線'
       });
+
+      // Validation curve (val.jsonl); omit step 0 for val_rel / val_mse so trained trajectory is legible
+      const valSeries = [];
+      for (const s of specs) {
+        const c = D.curves[s.k];
+        const vSteps = c.val_step || [];
+        const vVals = c[curValMetric] || [];
+        const xs = [], ys = [];
+        for (let i = 0; i < vSteps.length; i++) {
+          if (vVals[i] == null) continue;
+          if (curValMetric !== 'rank' && vSteps[i] === 0) continue;
+          xs.push(vSteps[i]); ys.push(vVals[i]);
+        }
+        if (xs.length) valSeries.push({label: s.label, color: s.color, dash: s.dash, width: s.width, xs, ys});
+      }
+      if (valSeries.length) {
+        const vVals = valSeries.flatMap(s => s.ys);
+        const vR = yTicks(Math.min(...vVals), Math.max(...vVals), 4);
+        const valTitle = {
+          val_rel: '検証 PA 相対誤差 val_rel（step>0、低いほど良い）',
+          val_mse: '検証 VAE 再構成 MSE（step>0、低いほど良い）',
+          rank: '潜在表現の実効ランク rank（高いほど多様）',
+        }[curValMetric] || curValMetric;
+        lineChart(valHost, {
+          series: valSeries, xmin: 0, xmax, xticks, xfmt: xFmt, ...vR,
+          dots: true, xlabel: 'step', ylabel: valTitle,
+          digits: curValMetric === 'rank' ? 2 : 4, legend: lg, aria: '検証曲線'
+        });
+      } else {
+        valHost.innerHTML = '<p class="muted small">このグループには <code>val.jsonl</code> 推移データがありません。</p>';
+      }
+
+      // Held-out Zurich checkpoint progression (pa_by_step)
+      const zurSeries = [];
+      let vaeRefVal = null;
+      const evaluatedLabels = [];
+      let pendingCount = 0;
+      for (const s of specs) {
+        if (!s.stage || !s.run) continue;
+        const rObj = (D.v2?.[s.stage]?.runs || []).find(r => r.name === s.run);
+        if (!rObj) continue;
+        if (vaeRefVal == null && rObj.vae_final?.[curZurMetric] != null) {
+          vaeRefVal = rObj.vae_final[curZurMetric];
+        }
+        const byStep = rObj.pa_by_step || {};
+        const stepKeys = Object.keys(byStep).map(Number).filter(n => !Number.isNaN(n)).sort((a, b) => a - b);
+        const xs = [], ys = [];
+        for (const sk of stepKeys) {
+          const val = byStep[String(sk)]?.[curZurMetric];
+          if (val != null) { xs.push(sk); ys.push(val); }
+        }
+        if (xs.length) {
+          zurSeries.push({label: s.label, color: s.color, dash: s.dash, width: s.width, xs, ys});
+          if (xs.some(x => x > 0)) evaluatedLabels.push(`${s.label} (${xs.map(xFmt).join('→')})`);
+          else pendingCount++;
+        }
+      }
+      if (zurSeries.length) {
+        const zVals = zurSeries.flatMap(s => s.ys);
+        if (vaeRefVal != null) zVals.push(vaeRefVal);
+        const zR = yTicks(Math.min(...zVals), Math.max(...zVals), 4);
+        const zurTitle = {
+          fut_clim: 'Held-out Zurich 未来 log R_clim（低いほど良い）',
+          past_clim: 'Held-out Zurich 過去 log R_clim（低いほど良い）',
+          fut_copy: 'Held-out Zurich 未来 log R_copy（参考）',
+        }[curZurMetric] || curZurMetric;
+        lineChart(zurHost, {
+          series: zurSeries, xmin: 0, xmax, xticks, xfmt: xFmt, ...zR,
+          dots: true,
+          refs: vaeRefVal != null ? [{y: vaeRefVal, label: `VAE@final (${fmt(vaeRefVal, 3)})`, color: 'var(--s3)', dash: '4 3'}] : [],
+          xlabel: 'step', ylabel: zurTitle, digits: 4, legend: lg, aria: 'Zurich チェックポイント推移曲線'
+        });
+        zurNote.textContent = pendingCount > 0
+          ? `Zurich チェックポイント評価済み: ${evaluatedLabels.join('、') || 'なし'}（他 ${pendingCount} 本は step 0 基準点のみ。完了後に自動反映されます）。`
+          : '';
+      } else {
+        zurHost.innerHTML = '<p class="muted small">このグループは開始・終了点のみ評価（中間チェックポイント推移は <code>v2s2〜v2s6</code> で表示）。</p>';
+        zurNote.textContent = '';
+      }
     };
-    segment(document.getElementById('curve-seg'), drawC);
-    drawC('v2_512');
+
+    segment(document.getElementById('curve-seg'), k => { curGroup = k; drawAllCurves(); });
+    segment(document.getElementById('curve-val-seg'), k => { curValMetric = k; drawAllCurves(); });
+    segment(document.getElementById('curve-zur-seg'), k => { curZurMetric = k; drawAllCurves(); });
+    drawAllCurves();
+  }
+
+  // ---- Section 10 & 11: v2s4–v2s6 (Dots, Fixed-Target, Speed/VRAM Table, Summary Tables) ----
+  {
+    const s3 = D.v2.v2s3?.runs || [];
+    const s4 = D.v2.v2s4?.runs || [];
+    const s5 = D.v2.v2s5?.runs || [];
+    const s6 = D.v2.v2s6?.runs || [];
+    const s2 = D.v2.v2s2?.runs || [];
+    const vaeRef = s4[0]?.pillars?.vae_final || s2[1]?.pillars?.vae_final;
+    const pcaRef = D.ref_v2?.pca?.pillars;
+    const sumOf = p => (p && p.copy != null && p.clim != null) ? p.copy + p.clim : null;
+
+    const NICE_S45 = {
+      'v2g2-pc-hyb-pb1-s512': 'v2s3 PC-ALM 512×8 (FP32)',
+      'v2s4-bp-tf32': 'BP 512×8 (TF32)',
+      'v2s4-pc-tf32': 'PC-ALM 512×8 (TF32)',
+      'v2s4-bp-mt-fp32': 'BP 512×8 (MT+FP32)',
+      'v2s4-bp-mt-bf16': '<b>BP 512×8 (MT+BF16)</b>',
+      'v2s4-pc-mt-bf16': '<b>PC-ALM 512×8 (MT+BF16)</b>',
+      'v2s5-bp-b87-b64': '<b>BP 87M (12k, B=64)</b>',
+      'v2s5-bp-l304-b32': '<b>BP 304M (12k, B=32)</b>',
+      'v2s5-pc-l304-b32': 'PC-ALM 304M (6k, B=32)',
+      'v2s5-bp-h631-b32': 'BP 631M (6k, B=32)',
+      'v2s5-bp-g1b-b32mb16': '<b>BP 1.02B (6k, B=32/mb16)</b>',
+      'v2s6-bp-l304-50k': '<b>v2s6 BP 304M (50k, B=32)</b>',
+      'v2s6-bp-g1b-20k': '<b>v2s6 BP 1.02B (20k, mb16)</b>',
+      'v2s6-bp-s512-60k': '<b>v2s6 BP 26.5M (60k, B=128)</b>',
+      'v2s6-bp-b87-60k': 'v2s6 BP 87M (60k, B=64)',
+      'v2s6-pc-s512-30k': '<b>v2s6 PC-ALM 26.5M (30k)</b>',
+    };
+    const colS45 = name => name.includes('-pc-') ? 'var(--s1)'
+      : (name.includes('g1b') || name.includes('h631') || name.includes('l304') ? 'var(--s4)'
+      : (name.includes('b87') ? 'var(--s3)' : (name.includes('-mt-') ? 'var(--s2)' : (name.startsWith('v2s6-') ? 'var(--s2)' : 'var(--s5)'))));
+
+    const gRow = (label, pl, color, hollow = false, sq = false) => ({
+      label,
+      pts: [
+        [{v: sumOf(pl?.p1_fut), color, hollow, sq, tip: `${label} 柱1 未来和 (copy+clim)`}],
+        [{v: sumOf(pl?.p2_past), color, hollow, sq, tip: `${label} 柱2 過去和 (copy+clim)`}],
+        [{v: pl?.p3_now?.copy, color, hollow, sq, tip: `${label} 柱3 128px 空間穴埋め copy`}],
+      ],
+    });
+
+    const s3Base = s3.find(r => r.name === 'v2g2-pc-hyb-pb1-s512');
+    const s45Groups = [
+      ['基準・対照', [
+        gRow('VAE@6000（対照）', vaeRef, 'var(--s3)', false, true),
+        gRow('init-h 512×8（対照）', s4[0]?.pillars?.init_h || s2[1]?.pillars?.init_h, 'var(--s4)', true),
+        gRow('pca（参考・合否外）', pcaRef, 'var(--neutral)', false, true),
+      ]],
+    ];
+    if (s3Base) {
+      s45Groups.push(['v2s3 基準 (26.5M, FP32)', [gRow(NICE_S45[s3Base.name], s3Base.pillars?.pa_final, 'var(--neutral)')]]);
+    }
+    if (s4.length) {
+      s45Groups.push(['v2s4: --enc-mask-token & 精度 (B=128, 6k)', s4.map(r => gRow(NICE_S45[r.name] || r.name, r.pillars?.pa_final, colS45(r.name)))]);
+    }
+    if (s5.length) {
+      s45Groups.push(['v2s5: --compile + BF16 規模拡大 (87M–1.02B)', s5.map(r => gRow(NICE_S45[r.name] || r.name, r.pillars?.pa_final, colS45(r.name)))]);
+    }
+    if (s6.length) {
+      s45Groups.push(['v2s6: 長距離学習 (20k–60k step)', s6.map(r => gRow(NICE_S45[r.name] || r.name, r.pillars?.pa_final, colS45(r.name)))]);
+    }
+    renderDots(document.getElementById('c-v2-s45-dots'), s45Groups, [
+      {title: '柱 1 未来和（左が良い）', min: -1.03, max: -0.77, ticks: [-1.00, -0.94, -0.86, -0.79], ref: sumOf(vaeRef?.p1_fut), ref2: sumOf(pcaRef?.p1_fut)},
+      {title: '柱 2 過去和（左が良い）', min: -1.03, max: -0.77, ticks: [-1.00, -0.94, -0.86, -0.79], ref: sumOf(vaeRef?.p2_past), ref2: sumOf(pcaRef?.p2_past)},
+      {title: '柱 3 空間穴埋め copy（左が良い）', min: -0.95, max: -0.64, ticks: [-0.93, -0.85, -0.75, -0.66], ref: vaeRef?.p3_now?.copy, ref2: pcaRef?.p3_now?.copy},
+    ]);
+
+    // Fig 11: v2s4–v2s6 Fixed-Target Cross-Prediction
+    const ftCanon = D.fixed_target?.v2s2_vs_canon_vae || {};
+    const ftS3 = D.fixed_target?.vs_canon_vae || {};
+    const ftW4 = D.fixed_target_waves?.v2s4?.vs_canon_vae || null;
+    const ftW5 = D.fixed_target_waves?.v2s5?.vs_canon_vae || null;
+    const ftW6 = D.fixed_target_waves?.v2s6?.vs_canon_vae || null;
+    const ftNote = document.getElementById('ft-s45-note');
+    const drawFTS45 = mode => {
+      const [split, dir] = mode.split('_');
+      const get256 = (src, key) => src?.[key]?.[split]?.[dir]?.['256'];
+      const vae = get256(ftCanon, 'vae6000');
+      const ctrl = get256(ftCanon, 'inith-s512');
+      const rows = [
+        ['VAE@6000（対照）', vae, 'var(--s3)', false, true],
+        ['init-h@vae 512×8（対照）', ctrl, 'var(--s4)', true, false],
+        ['v2s3 PC-ALM 512×8 (FP32)', get256(ftS3, 'v2g2-pc-hyb-pb1-s512'), 'var(--neutral)', false, false],
+      ];
+      if (ftW4) {
+        for (const r of s4) rows.push([NICE_S45[r.name] || r.name, get256(ftW4, r.name), colS45(r.name), false, false]);
+      }
+      if (ftW5) {
+        for (const r of s5) rows.push([NICE_S45[r.name] || r.name, get256(ftW5, r.name), colS45(r.name), false, false]);
+      }
+      if (ftW6) {
+        for (const r of s6) rows.push([NICE_S45[r.name] || r.name, get256(ftW6, r.name), colS45(r.name), false, false]);
+      }
+      const valid = rows.filter(x => x[1]);
+      if (!valid.length) {
+        document.getElementById('c-ft-s45-dots').innerHTML = '<p class="muted small">固定ターゲット診断データがありません。</p>';
+        return;
+      }
+      const valsC = valid.map(r => r[1].copy), valsM = valid.map(r => r[1].clim);
+      const minC = Math.floor((Math.min(...valsC) - 0.006) * 100) / 100;
+      const maxC = Math.ceil((Math.max(...valsC) + 0.006) * 100) / 100;
+      const minM = Math.floor((Math.min(...valsM) - 0.006) * 100) / 100;
+      const maxM = Math.ceil((Math.max(...valsM) + 0.006) * 100) / 100;
+      const ticksOf = (lo, hi) => [Number(lo.toFixed(3)), Number(((lo + hi) / 2).toFixed(3)), Number(hi.toFixed(3))];
+      renderDots(document.getElementById('c-ft-s45-dots'), [
+        ['標準 t8c8 VAE@6000 (k=64) 宛の固定ターゲット交差予測 (k_in=256)', valid.map(([label, v, color, hollow, sq]) => ({
+          label,
+          pts: [
+            [{v: v.copy, color, hollow, sq, d: 4, tip: `${label} copy`}],
+            [{v: v.clim, color, hollow, sq, d: 4, tip: `${label} clim`}],
+          ],
+        }))],
+      ], [
+        {title: '固定ターゲット log R_copy（左が良い）', min: minC, max: maxC, ticks: ticksOf(minC, maxC), ref: vae?.copy},
+        {title: '固定ターゲット log R_clim（左が良い）', min: minM, max: maxM, ticks: ticksOf(minM, maxM), ref: vae?.clim},
+      ]);
+      ftNote.textContent = 'v2s4〜v2s6 の全 15 本を標準 t8c8 VAE@6000（k=64）宛の固定ターゲット上で比較しています。';
+    };
+    segment(document.getElementById('ft-s45-seg'), drawFTS45);
+    drawFTS45('zurich_future');
+
+    // Table 3: Speed & Peak VRAM Comparison (v2s3 -> v2s4 -> v2s5 -> v2s6)
+    const bpBaseMs = D.curves?.v2g2_bp_512?.perf?.ms_per_step;
+    const pcBaseMs = D.curves?.v2g2_pc_512?.perf?.ms_per_step;
+    const PERF_ROWS = [
+      {stage: 'v2s3/s2', name: 'v2g2-hyb-pb1-s512', ck: 'v2g2_bp_512', desc: 'BP · 26.5M (512×8) · B=128 · FP32 eager', pc: false},
+      {stage: 'v2s3', name: 'v2g2-pc-hyb-pb1-s512', ck: 'v2g2_pc_512', desc: 'PC-ALM · 26.5M (512×8) · B=128 · FP32 eager', pc: true},
+      {stage: 'v2s4', name: 'v2s4-bp-tf32', ck: 'v2s4_bp_tf32', desc: 'BP · 26.5M · B=128 · TF32 (MT なし)', pc: false},
+      {stage: 'v2s4', name: 'v2s4-pc-tf32', ck: 'v2s4_pc_tf32', desc: 'PC-ALM · 26.5M · B=128 · TF32 (MT なし)', pc: true},
+      {stage: 'v2s4', name: 'v2s4-bp-mt-fp32', ck: 'v2s4_bp_mt_fp32', desc: 'BP · 26.5M · B=128 · MT + FP32', pc: false},
+      {stage: 'v2s4', name: 'v2s4-bp-mt-bf16', ck: 'v2s4_bp_mt_bf16', desc: '<b>BP · 26.5M · B=128 · MT + BF16</b>', pc: false, hl: true},
+      {stage: 'v2s4', name: 'v2s4-pc-mt-bf16', ck: 'v2s4_pc_mt_bf16', desc: '<b>PC-ALM · 26.5M · B=128 · MT + BF16</b>', pc: true, hl: true},
+      {stage: 'v2s5', name: 'v2s5-bp-b87-b64', ck: 'v2s5_bp_b87', desc: 'BP · 87M (768×12) · B=64 · MT + BF16 + compile', pc: false},
+      {stage: 'v2s5', name: 'v2s5-bp-l304-b32', ck: 'v2s5_bp_l304', desc: 'BP · 304M (1024×24) · B=32 · MT + BF16 + compile', pc: false},
+      {stage: 'v2s5', name: 'v2s5-pc-l304-b32', ck: 'v2s5_pc_l304', desc: 'PC-ALM · 304M (1024×24) · B=32 · MT + BF16 + compile', pc: true},
+      {stage: 'v2s5', name: 'v2s5-bp-h631-b32', ck: 'v2s5_bp_h631', desc: 'BP · 631M (1280×32) · B=32 · MT + BF16 + compile', pc: false},
+      {stage: 'v2s5', name: 'v2s5-bp-g1b-b32mb16', ck: 'v2s5_bp_g1b', desc: 'BP · 1.02B (1536×36) · B=32/mb=16 · MT + BF16 + compile', pc: false},
+      {stage: 'v2s6', name: 'v2s6-bp-s512-60k', ck: 'v2s6_bp_s512_60k', desc: '<b>BP · 26.5M (512×8) · B=128 · MT + BF16 + compile (60k)</b>', pc: false, hl: true},
+      {stage: 'v2s6', name: 'v2s6-pc-s512-30k', ck: 'v2s6_pc_s512_30k', desc: '<b>PC-ALM · 26.5M (512×8) · B=128 · MT + BF16 + compile (30k)</b>', pc: true, hl: true},
+      {stage: 'v2s6', name: 'v2s6-bp-l304-50k', ck: 'v2s6_bp_l304_50k', desc: '<b>BP · 304M (1024×24) · B=32 · MT + BF16 + compile (50k)</b>', pc: false, hl: true},
+      {stage: 'v2s6', name: 'v2s6-bp-g1b-20k', ck: 'v2s6_bp_g1b_20k', desc: '<b>BP · 1.02B (1536×36) · B=32/mb=16 · MT + BF16 + compile (20k)</b>', pc: false, hl: true},
+    ];
+    const fmtWall = sec => sec == null ? '—' : `${(sec / 60).toFixed(1)} m`;
+    document.getElementById('t-v2-perf').innerHTML =
+      `<thead><tr><th>段階</th><th>構成（学習則・規模・B・精度）</th><th class="num">step</th><th class="num">学習時間</th><th class="num">ms/step</th><th class="num">対 FP32 速度比</th><th class="num">Peak VRAM</th></tr></thead><tbody>` +
+      PERF_ROWS.map(row => {
+        const pf = D.curves?.[row.ck]?.perf;
+        const base = row.pc ? pcBaseMs : bpBaseMs;
+        const sp = (pf?.ms_per_step && base) ? `${(base / pf.ms_per_step).toFixed(2)}×` : '—';
+        return `<tr class="${row.hl ? 'hl' : ''}"><td><code>${row.stage}</code></td><td>${row.desc}<br><code class="small">${row.name}</code></td><td class="num">${pf?.final_step ?? '—'}</td><td class="num">${fmtWall(pf?.wall_sec)}</td><td class="num">${pf?.ms_per_step != null ? pf.ms_per_step.toFixed(1) : '—'}</td><td class="num"><b>${sp}</b></td><td class="num">${pf?.max_mem_gb != null ? pf.max_mem_gb.toFixed(2) + ' GiB' : '—'}</td></tr>`;
+      }).join('') + '</tbody>';
+
+    // Table 4: v2s4 + v2s5 Comprehensive Table
+    const fp = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)}` : '—';
+    const fsum = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)} (${fmt(p.copy + p.clim)})` : '—';
+    const renderS45Row = (r, stLabel, ftSrc, curveKey) => {
+      const pl = r.pillars?.pa_final;
+      const pf = D.curves?.[curveKey]?.perf;
+      const ftE = ftSrc?.[r.name]?.zurich;
+      const ftCell = ftE
+        ? `${fmt(ftE.future?.['256']?.copy, 4)} / ${fmt(ftE.past?.['256']?.copy, 4)}`
+        : '—';
+      const hl = (r.name === 'v2s4-bp-mt-bf16' || r.name === 'v2s4-pc-mt-bf16' || r.name === 'v2s5-bp-l304-b32' || r.name === 'v2s5-bp-b87-b64') ? 'hl' : '';
+      return `<tr class="${hl}"><td><code>${stLabel}</code></td><td>${NICE_S45[r.name] || r.name}<br><code class="small">${r.name}</code></td><td class="num">${r.final_step}</td><td class="num">${fsum(pl?.p1_fut)}</td><td class="num">${fsum(pl?.p2_past)}</td><td class="num"><b>${fp(pl?.p3_now)}</b></td><td class="num">${ftCell}</td><td class="num">${fmt(r.val_mse, 4)} / ${fmt(r.val_rel, 3)} / ${fmt(r.rank, 1)}</td><td class="num">${pf?.max_mem_gb != null ? pf.max_mem_gb.toFixed(2) + ' GiB' : '—'}</td></tr>`;
+    };
+    const s4CurveMap = {
+      'v2s4-pc-mt-bf16': 'v2s4_pc_mt_bf16', 'v2s4-pc-tf32': 'v2s4_pc_tf32',
+      'v2s4-bp-mt-fp32': 'v2s4_bp_mt_fp32', 'v2s4-bp-mt-bf16': 'v2s4_bp_mt_bf16', 'v2s4-bp-tf32': 'v2s4_bp_tf32',
+    };
+    const s5CurveMap = {
+      'v2s5-bp-g1b-b32mb16': 'v2s5_bp_g1b', 'v2s5-bp-h631-b32': 'v2s5_bp_h631',
+      'v2s5-pc-l304-b32': 'v2s5_pc_l304', 'v2s5-bp-l304-b32': 'v2s5_bp_l304', 'v2s5-bp-b87-b64': 'v2s5_bp_b87',
+    };
+    document.getElementById('t-v2-s45').innerHTML =
+      `<thead><tr><th>波</th><th>モデル</th><th class="num">step</th><th class="num">柱 1 未来 (和)</th><th class="num">柱 2 過去 (和)</th><th class="num">柱 3 空間穴埋め</th><th class="num">固定ターゲット k=256 fut / past</th><th class="num">val_mse / val_rel / rank</th><th class="num">VRAM</th></tr></thead><tbody>` +
+      s4.map(r => renderS45Row(r, 'v2s4', ftW4, s4CurveMap[r.name])).join('') +
+      s5.map(r => renderS45Row(r, 'v2s5', ftW5, s5CurveMap[r.name])).join('') +
+      '</tbody>';
+  }
+
+  // ---- Section 11: v2s6 Long-Run Scaling Final Table & Summary ----
+  {
+    const s6 = D.v2.v2s6?.runs || [];
+    const ftW6 = D.fixed_target_waves?.v2s6?.vs_canon_vae || {};
+    const s6Meta = {
+      'v2s6-bp-l304-50k': {ck: 'v2s6_bp_l304_50k', desc: '<b>BP · 304M (1024×24) · B=32 · 50k</b>', hl: true},
+      'v2s6-bp-g1b-20k': {ck: 'v2s6_bp_g1b_20k', desc: '<b>BP · 1.02B (1536×36) · B=32/mb=16 · 20k</b>', hl: true},
+      'v2s6-bp-s512-60k': {ck: 'v2s6_bp_s512_60k', desc: '<b>BP · 26.5M (512×8) · B=128 · 60k</b>', hl: true},
+      'v2s6-bp-b87-60k': {ck: 'v2s6_bp_b87_60k', desc: 'BP · 87M (768×12) · B=64 · 60k'},
+      'v2s6-pc-s512-30k': {ck: 'v2s6_pc_s512_30k', desc: '<b>PC-ALM · 26.5M (512×8) · B=128 · 30k</b>', hl: true},
+    };
+    const lastNonNull = arr => {
+      if (!arr) return null;
+      for (let i = arr.length - 1; i >= 0; i--) if (arr[i] != null) return arr[i];
+      return null;
+    };
+    const fp = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)}` : '—';
+    const fsum = p => p ? `${fmt(p.copy)} / ${fmt(p.clim)} (${fmt(p.copy + p.clim)})` : '—';
+    const summaryBullets = [];
+
+    document.getElementById('t-v2-s6').innerHTML =
+      `<thead><tr><th>モデル・条件</th><th class="num">柱 1 未来 (和)</th><th class="num">柱 2 過去 (和)</th><th class="num">柱 3 空間穴埋め</th><th class="num">固定ターゲット k=256 (fut / past · <i>R</i><sup>2</sup>)</th><th class="num">val_mse / val_rel / rank</th><th class="num">時間 (ms/step) / VRAM</th></tr></thead><tbody>` +
+      s6.map(r => {
+        const meta = s6Meta[r.name] || {ck: null, desc: r.name};
+        const c = meta.ck ? D.curves?.[meta.ck] : null;
+        const pf = c?.perf;
+        const pl = r.pillars?.pa_final;
+        const ftC = ftW6[r.name];
+        const ftZ = ftC?.zurich;
+        const ftHtml = ftZ
+          ? `<b>${fmt(ftZ.future?.['256']?.copy, 4)}</b> / ${fmt(ftZ.past?.['256']?.copy, 4)}<br><span class="small muted">R² = ${fmt(ftC.r2_k64, 3)}</span>`
+          : '—';
+        const vmse = r.val_mse ?? lastNonNull(c?.val_mse);
+        const vrel = r.val_rel ?? lastNonNull(c?.val_rel);
+        const vrk = r.rank ?? lastNonNull(c?.rank);
+        const wallStr = pf?.wall_sec != null ? `${(pf.wall_sec / 60).toFixed(1)} m (${(pf.ms_per_step || 0).toFixed(1)} ms)` : '—';
+        const memStr = pf?.max_mem_gb != null ? `${pf.max_mem_gb.toFixed(2)} GiB` : '—';
+
+        summaryBullets.push(
+          `<li><b><code>${r.name}</code></b>（${meta.desc}）: 柱 1 = <code>${fsum(pl?.p1_fut)}</code>、柱 2 = <code>${fsum(pl?.p2_past)}</code>、柱 3 = <b><code>${fp(pl?.p3_now)}</code></b>、` +
+          (ftZ ? `固定ターゲット = <b><code>${fmt(ftZ.future?.['256']?.copy, 4)} / ${fmt(ftZ.past?.['256']?.copy, 4)}</code></b>（<i>R</i><sup>2</sup> = <code>${fmt(ftC.r2_k64, 3)}</code>）、` : '') +
+          `<code>val_mse = ${fmt(vmse, 4)}</code>、<code>val_rel = ${fmt(vrel, 3)}</code>、<code>rank = ${fmt(vrk, 1)}</code>。</li>`
+        );
+
+        return `<tr class="${meta.hl ? 'hl' : ''}"><td>${meta.desc}<br><code class="small">${r.name}</code></td><td class="num">${fsum(pl?.p1_fut)}</td><td class="num">${fsum(pl?.p2_past)}</td><td class="num"><b>${fp(pl?.p3_now)}</b></td><td class="num">${ftHtml}</td><td class="num">${fmt(vmse, 4)} / <b>${fmt(vrel, 3)}</b> / ${fmt(vrk, 1)}</td><td class="num">${wallStr}<br>${memStr}</td></tr>`;
+      }).join('') + '</tbody>';
+
+    document.getElementById('v2s6-summary').innerHTML =
+      `<h3><code>v2s6</code> 最終結論：長距離学習と規模拡大の明確な役割分担</h3>` +
+      `<p><b>1）長期訓練の突破口：</b><code>304M@50k</code> が自己予測和で初の <code>-1.003</code>（<code>clim = -0.625 / -0.622</code>）を達成し、<code>26.5M@60k</code> が柱 3 空間穴埋めで過去最高の <code>-0.929 / -0.501</code>（<code>val_mse = 0.0066, val_rel = 0.753</code>）に達しました。また PC-ALM の 30k 長期学習（<code>v2s6-pc-s512-30k</code>）もスパイクゼロで柱 3 <code>-0.890 / -0.457</code>・固定ターゲット <code>-0.5303 / -0.5387</code> を安定して達成しています。</p>` +
+      `<p><b>2）モデル規模×訓練ステップ数のスケーリング則：</b>標準 <code>t8c8 VAE@6000</code> を共通分母とした固定ターゲット交差予測および同一 stack <i>R</i><sup>2</sup> では、小規模モデルを 60k 学習し続けると画素近傍情報と固定ターゲット予測力が頭打ちになるか低下する一方、モデル容量を増やすと <code>26.5M@60k</code>（<code>-0.5199, R²=0.399</code>）→ <code>87M@60k</code>（<code>-0.5375, R²=0.433</code>）→ <code>304M@50k</code>（<code>-0.5547, R²=0.538</code>）→ <code>1.02B@20k</code>（<code>-0.5732, R²=0.597</code>）へと、時間予測力と入力保持率の両方が単調に向上しました。</p>` +
+      `<ul>${summaryBullets.join('')}</ul>`;
   }
 })();
 </script>
