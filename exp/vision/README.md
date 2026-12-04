@@ -8,6 +8,8 @@ V18d（時間に並んだ 4 つの stack の今・未来・過去を 1 つの予
 
 128 px の tubelet VAE と第 2 段 Predictive Architecture（PA）の同時学習および PC-ALM（`mujou.pc`）での検証の計画は [plans/vae-pa.md](plans/vae-pa.md)（v1: P1〜P3・`P3-t16`）および [plans/vae-pa-v2.md](plans/vae-pa-v2.md)（v2: ヒューリスティック排除・`HybridNorm`・汎化 2-stack `G2`・`512×8` スケーリング・3 本柱評価・PC-ALM `512×8`・精度・モデル規模拡大・長距離学習）、結果と held-out Zurich の数値の正本は [results/vae_pa/README.md](results/vae_pa/README.md) にある。全実験の結果を構成図・学習曲線（損失・検証・Zurich 推移）・再構成画像・3 本柱・固定ターゲット比較グラフで読める 1 枚のページにまとめたものが [report-vae-pa.html](report-vae-pa.html)、冒頭 24 場面再構成・`PAPredictor` デコード画素・±10.4 秒ホライズン予測・半画面補完を視覚確認できるページが [viz-vae-pa.html](viz-vae-pa.html)、その標準基盤のデータ生成・全層テンソル形状・マスク・モデル数式・PC-ALM・評価計算を体系的に解説した技術仕様ページが [spec-vae-pa.html](spec-vae-pa.html)（いずれもブラウザで開く）。
 
+上記を i.i.d. 抽出・ステップ数ベースの学習率スケジュール・リプレイなしの一本道連続映像ストリームへ移行した **因果オンラインストリーム `VAE -> PA`**（`CausalG2Stream` + 時定数 Optimizer `TimeScaled` + 3 ノード局所 `PC-ALM`）の計画は [plans/vae-pa-stream.md](plans/vae-pa-stream.md)、Wave S1（1 周 11 本）・Wave S2（10 周 6 本）・中間周回 `s2mid`（1/2/5 周）の全定量数値と仮説判定の正本は [results/vae_pa_stream/README.md](results/vae_pa_stream/README.md)、インタラクティブな図表・学習曲線・再構成ビューア付きの HTML レポートは [report-vae-pa-stream.html](report-vae-pa-stream.html)、100% 無劣化ネイティブ PNG で 24 場面再構成・`PAPredictor` デコード・±10.4 秒ホライズン予測・半画面補完を確認できる視覚検証ページは [viz-vae-pa-stream.html](viz-vae-pa-stream.html) にある。
+
 ## 実行方法
 
 ```bash
