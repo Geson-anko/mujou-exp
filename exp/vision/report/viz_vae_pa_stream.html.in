@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ストリーム VAE → PA 視覚検証 (Panels A–D)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700;900&display=swap">
+<style>
+:root {
+  --bg: #f3f5f8; --panel: #ffffff; --ink: #13171e; --ink-2: #4b5462; --ink-3: #6f7886;
+  --rule: #d7dce4; --grid: #e6e9ee; --accent: #2a78d6;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #6250d6; --s5: #c98114;
+  --good: #0a7d0a; --bad: #c03434;
+  --font-display: "Zen Kaku Gothic New", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  --font-body: "Zen Kaku Gothic New", "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111418; --panel: #181c22; --ink: #e8ebef; --ink-2: #b3bac5; --ink-3: #8b94a1;
+    --rule: #2b313a; --grid: #232830; --accent: #3987e5;
+    --s1: #4b96f0; --s2: #eb7342; --s3: #28b985; --s4: #9587f5; --s5: #e6a83a;
+    --good: #4cc24c; --bad: #ec6b6b; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111418; --panel: #181c22; --ink: #e8ebef; --ink-2: #b3bac5; --ink-3: #8b94a1;
+  --rule: #2b313a; --grid: #232830; --accent: #3987e5;
+  --s1: #4b96f0; --s2: #eb7342; --s3: #28b985; --s4: #9587f5; --s5: #e6a83a;
+  --good: #4cc24c; --bad: #ec6b6b; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink); font-family: var(--font-body);
+  font-size: 15.5px; line-height: 1.82; margin: 0; padding: 0 18px 72px;
+  -webkit-font-smoothing: antialiased;
+}
+main { max-width: 66rem; margin: 0 auto; display: flex; flex-direction: column; gap: 48px; }
+h1, h2, h3 { font-family: var(--font-display); line-height: 1.36; margin: 0; }
+h1 { font-weight: 900; font-size: clamp(1.65rem, 4vw, 2.4rem); }
+h2 { font-weight: 900; font-size: 1.4rem; }
+h3 { font-weight: 700; font-size: 1.04rem; }
+p { margin: 0; }
+code, .mono, .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+code { background: var(--grid); padding: 0.05em 0.35em; border-radius: 3px; font-size: 0.86em; }
+section { display: flex; flex-direction: column; gap: 16px; }
+.eyebrow { font-family: var(--font-mono); font-size: 0.77rem; letter-spacing: 0.08em; color: var(--ink-3); text-transform: uppercase; }
+.sec-head { display: flex; flex-direction: column; gap: 5px; border-top: 2px solid var(--ink); padding-top: 14px; }
+.prose { display: flex; flex-direction: column; gap: 10px; max-width: 50rem; color: var(--ink-2); }
+.small { font-size: 0.86rem; }
+.muted { color: var(--ink-2); }
+
+header.hero { padding-top: 38px; display: flex; flex-direction: column; gap: 14px; }
+.nav-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.nav-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill {
+  font: inherit; font-size: 0.82rem; background: var(--panel); color: var(--ink-2);
+  border: 1px solid var(--rule); border-radius: 999px; padding: 3px 13px; cursor: pointer; text-decoration: none;
+}
+.pill.link { color: var(--accent); font-weight: 700; }
+.pill.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 700; }
+nav.toc { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.9rem; }
+nav.toc a { color: var(--accent); text-decoration: none; }
+nav.toc a:hover { text-decoration: underline; }
+
+.sheet-bar {
+  background: var(--panel); border: 1px solid var(--rule); border-radius: 8px;
+  padding: 12px 16px; display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center;
+  justify-content: space-between;
+}
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; }
+.card .k { font-family: var(--font-mono); font-size: 0.75rem; color: var(--ink-3); }
+.card .v { font-family: var(--font-mono); font-size: 1.25rem; font-weight: 700; margin-top: 2px; }
+
+.grid-a { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 10px; }
+.tile-card {
+  background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 9px 10px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.tile-card img, .strip-box img { width: 100%; height: auto; display: block; border-radius: 3px; image-rendering: auto; }
+.tile-meta { display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--ink-2); }
+
+.grid-bd { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: 12px; }
+.strip-box {
+  background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.strip-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 0.82rem; gap: 8px; }
+.col-legend { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-3); padding: 0 4px; }
+
+.horizon-wrap { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; overflow-x: auto; }
+.horizon-grid { min-width: 780px; display: flex; flex-direction: column; gap: 6px; }
+.horizon-row { display: grid; grid-template-columns: 6.6rem 1fr; gap: 10px; align-items: center; }
+.horizon-row img { width: 100%; height: auto; display: block; border-radius: 3px; }
+.horizon-ticks { display: grid; grid-template-columns: repeat(13, 1fr); gap: 2px; text-align: center; font-family: var(--font-mono); font-size: 0.72rem; color: var(--ink-3); }
+.horizon-ticks span.extrap { color: var(--s5); font-weight: 700; }
+
+.chart-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(26rem, 1fr)); gap: 14px; }
+.chart-box { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px; }
+svg.plot { width: 100%; height: auto; display: block; }
+svg text { font-family: var(--font-mono); font-size: 10px; fill: var(--ink-3); }
+</style>
+<body>
+<main>
+<header class="hero">
+  <div class="nav-bar">
+    <div class="nav-links">
+      <a class="pill link" href="report-vae-pa-stream.html">← ストリーム実験レポート</a>
+      <a class="pill link" href="report-vae-pa.html">i.i.d. 版実験レポート</a>
+      <a class="pill link" href="viz-vae-pa.html">i.i.d. 版視覚検証</a>
+    </div>
+    <button class="pill" id="themeBtn" type="button">テーマ切替</button>
+  </div>
+  <h1>ストリーム VAE → PA 視覚検証 (Panels A–D)</h1>
+  <p class="lead">厳密因果オンライン <code>G2</code> ストリームから学習した <code>VAE → PA</code>（BP 10 周・3 ノード局所 <code>PC-ALM</code> 10 周・<code>87M</code> 10 周・真の <code>B=1</code> 2 周）と i.i.d. 基準（<code>v2s6 60k</code>）を、未見動画 Zurich 上の無劣化なネイティブ 128 px PNG を用いて 4 種のパネルで比較します。</p>
+  <div class="sheet-bar">
+    <div class="controls" id="sheetCtrl"></div>
+    <span class="small muted" id="sheetDesc"></span>
+  </div>
+  <nav class="toc">
+    <a href="#panel-a">Panel A: 24 場面再構成</a>
+    <a href="#panel-b">Panel B: PAPredictor デコード</a>
+    <a href="#panel-c">Panel C: ±10.4s ホライズン</a>
+    <a href="#panel-d">Panel D: 半画面空間補完</a>
+  </nav>
+</header>
+
+<section id="panel-a">
+  <div class="sec-head">
+    <span class="eyebrow">PANEL A / MULTI-SCENE RECONSTRUCTION</span>
+    <h2>24 場面の冒頭フレーム再構成（100% 無劣化 128×128 ネイティブ解像度）</h2>
+  </div>
+  <div class="prose">
+    <p>Zurich 全編からカットを跨がない 24 箇所のスタック（各 0.8 秒）を抽出し、原画像（GT）と各モデルの VAE 再構成画像を並べて比較しました。Sheet A では BP 10 周・<code>PC-ALM</code> 10 周・<code>87M</code> 10 周の一致度を、Sheet B では 10 周・2 周（<code>B=1</code>）・i.i.d. <code>60k</code> の画質差を直接確認できます。</p>
+  </div>
+  <div class="cards" id="cardsA"></div>
+  <div class="controls" id="ctrlA"></div>
+  <div class="grid-a" id="gridA"></div>
+</section>
+
+<section id="panel-b">
+  <div class="sec-head">
+    <span class="eyebrow">PANEL B / PAPREDICTOR VAE DECODE</span>
+    <h2><code>PAPredictor</code> 予測トークンの画素デコード（未来・過去・空間補完）</h2>
+  </div>
+  <div class="prose">
+    <p><code>PAPredictor</code> の出力トークンを <code>tok_vae.unmerge</code> と <code>vae.decode</code> で画素空間へ復元した画像です。左から「マスク入力」「予測復元」「Ground Truth」「絶対誤差 ×4」を表示します。</p>
+  </div>
+  <div class="controls" id="ctrlB"></div>
+  <div class="cards" id="summaryB"></div>
+  <div class="grid-bd" id="gridB"></div>
+</section>
+
+<section id="panel-c">
+  <div class="sec-head">
+    <span class="eyebrow">PANEL C / +-10.4S HORIZON</span>
+    <h2>±10.4 秒ホライズン予測（Ground Truth vs <code>PAPredictor</code> vs 線形 vs <code>minGRU</code>）</h2>
+  </div>
+  <div class="prose">
+    <p>アンカー時刻 <i>t</i> = 0.0 s を基準に過去 −10.4 s から未来 +10.4 s までの予測を並べています。<code>PAPredictor</code> は学習範囲（±6.4 s、白字）と外挿範囲（±8.0 s, ±10.4 s、橙字）の両方を直接出力しました。</p>
+  </div>
+  <div class="controls" id="ctrlC"></div>
+  <div class="horizon-wrap" id="horizonWrap"></div>
+  <div class="chart-row" id="chartsC"></div>
+</section>
+
+<section id="panel-d">
+  <div class="sec-head">
+    <span class="eyebrow">PANEL D / ZERO-LEAK SPATIAL COMPLETION</span>
+    <h2>第 3 の柱：半画面ゼロリーク空間補完（left → right / top → bottom）</h2>
+  </div>
+  <div class="prose">
+    <p>反対側半面のトークンを明示的にゼロ遮断した状態で未知領域を予測し、画素空間へデコードした比較です。モデル切替ボタンで、同一場面のまま <code>87M 10L</code>（Sheet A）や <code>IID-BP-60k</code>（Sheet B）に表示を切り替えられます。</p>
+  </div>
+  <div class="controls" id="ctrlD"></div>
+  <div class="cards" id="summaryD"></div>
+  <div class="grid-bd" id="gridD"></div>
+</section>
+</main>
+
+<script>
+const DATA = /*__DATA__*/;
+
+const rootEl = document.documentElement;
+const themeBtn = document.getElementById("themeBtn");
+themeBtn.onclick = () => {
+  const cur = rootEl.getAttribute("data-theme");
+  const next = cur === "dark" ? "light" : cur === "light" ? "" : "dark";
+  if (next) rootEl.setAttribute("data-theme", next); else rootEl.removeAttribute("data-theme");
+};
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = String(text);
+  return n;
+}
+
+let activeSheet = "stream";
+const sheetMeta = {
+  stream: ["Sheet A: ストリーム内比較 (BP 10L / PC-ALM 10L / 87M 10L)", "因果オンライン 10 周（480,000 動画秒）の学習則・規模比較"],
+  vs_iid: ["Sheet B: ストリーム対 i.i.d. (BP 10L / B=1 2L / IID 60k)", "長期ストリーム 10 周・真の B=1 2 周・i.i.d. 基準の直接比較"],
+};
+
+function makeSvgPlot(title, xs, series, { yMin = 0, yMax = 1.25, refLines = [0.5, 1.0] } = {}) {
+  const W = 460, H = 225, pl = 42, pr = 14, pt = 28, pb = 34;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.classList.add("plot");
+  const tx = (x) => pl + (x - Math.min(...xs)) / Math.max(Math.max(...xs) - Math.min(...xs), 1e-6) * (W - pl - pr);
+  const ty = (y) => (H - pb) - (Math.max(yMin, Math.min(yMax, y)) - yMin) / Math.max(yMax - yMin, 1e-6) * (H - pt - pb);
+
+  const ttl = document.createElementNS(ns, "text");
+  ttl.setAttribute("x", pl); ttl.setAttribute("y", 16); ttl.style.fontWeight = "700"; ttl.style.fill = "var(--ink)";
+  ttl.textContent = title;
+  svg.appendChild(ttl);
+
+  refLines.forEach((rv) => {
+    if (rv < yMin || rv > yMax) return;
+    const ln = document.createElementNS(ns, "line");
+    ln.setAttribute("x1", pl); ln.setAttribute("x2", W - pr);
+    ln.setAttribute("y1", ty(rv)); ln.setAttribute("y2", ty(rv));
+    ln.setAttribute("stroke", "var(--rule)"); ln.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(ln);
+    const lb = document.createElementNS(ns, "text");
+    lb.setAttribute("x", 4); lb.setAttribute("y", ty(rv) + 3); lb.textContent = rv.toFixed(1);
+    svg.appendChild(lb);
+  });
+
+  if (Math.min(...xs) < 0 && Math.max(...xs) > 0) {
+    const zl = document.createElementNS(ns, "line");
+    zl.setAttribute("x1", tx(0)); zl.setAttribute("x2", tx(0));
+    zl.setAttribute("y1", pt); zl.setAttribute("y2", H - pb);
+    zl.setAttribute("stroke", "var(--ink-3)"); zl.setAttribute("stroke-dasharray", "2 2");
+    svg.appendChild(zl);
+  }
+
+  let lx = pl;
+  series.forEach(({ label, ys, color, dash }) => {
+    const pathD = xs.map((x, i) => `${i === 0 ? "M" : "L"}${tx(x).toFixed(1)},${ty(ys[i]).toFixed(1)}`).join(" ");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", pathD); p.setAttribute("fill", "none"); p.setAttribute("stroke", color); p.setAttribute("stroke-width", "2");
+    if (dash) p.setAttribute("stroke-dasharray", dash);
+    svg.appendChild(p);
+    const leg = document.createElementNS(ns, "text");
+    leg.setAttribute("x", lx); leg.setAttribute("y", H - 8); leg.style.fill = color; leg.textContent = label;
+    svg.appendChild(leg);
+    lx += label.length * 6.5 + 18;
+  });
+
+  [-10.4, -6.4, 0, 6.4, 10.4].forEach((xt) => {
+    if (xt < Math.min(...xs) - 0.1 || xt > Math.max(...xs) + 0.1) return;
+    const t = document.createElementNS(ns, "text");
+    t.setAttribute("x", tx(xt) - 12); t.setAttribute("y", H - pb + 12); t.textContent = `${xt > 0 ? "+" : ""}${xt}s`;
+    svg.appendChild(t);
+  });
+  return svg;
+}
+
+let filterModeA = "all";
+let useExtraB = false;
+let sceneIdxB = 0;
+let kindFilterB = "all";
+let ancIdxC = 0;
+let pcDimC = 0;
+let useExtraD = false;
+let halfFilterD = "all";
+
+function renderPanelA(sheet) {
+  const a = sheet.panel_a;
+  const cards = document.getElementById("cardsA");
+  const ctrl = document.getElementById("ctrlA");
+  const grid = document.getElementById("gridA");
+  cards.innerHTML = "";
+  a.labels.forEach((lbl) => {
+    const m = a.metrics[lbl];
+    const c = el("div", "card");
+    c.appendChild(el("div", "k", lbl));
+    c.appendChild(el("div", "v", `${m.mean_psnr.toFixed(2)} dB`));
+    c.appendChild(el("div", "small muted num", `MSE ${m.mean_mse.toFixed(5)} (${a.count} 場面平均)`));
+    cards.appendChild(c);
+  });
+
+  const modes = [
+    ["all", "全 24 場面"],
+    ["diff", "モデル間の PSNR 差が大きい 8 場面"],
+    ["hard", "高誤差の上位 8 場面"],
+  ];
+  ctrl.innerHTML = "";
+  modes.forEach(([k, label]) => {
+    const b = el("button", "pill" + (filterModeA === k ? " active" : ""), label);
+    b.onclick = () => { filterModeA = k; renderPanelA(sheet); };
+    ctrl.appendChild(b);
+  });
+  grid.innerHTML = "";
+  const l0 = a.labels[0];
+  const lLast = a.labels[a.labels.length - 1];
+  let list = a.scenes.map((s, idx) => ({
+    ...s,
+    p0: a.metrics[l0].per_scene_psnr[idx],
+    pLast: a.metrics[lLast].per_scene_psnr[idx],
+  }));
+  if (filterModeA === "diff") {
+    list = [...list].sort((x, y) => Math.abs(x.p0 - x.pLast) < Math.abs(y.p0 - y.pLast) ? 1 : -1).slice(0, 8);
+  } else if (filterModeA === "hard") {
+    list = [...list].sort((x, y) => x.p0 - y.p0).slice(0, 8);
+  }
+  list.forEach((sc) => {
+    const box = el("div", "tile-card");
+    const top = el("div", "tile-meta num");
+    top.appendChild(el("span", "", `#${sc.index + 1} (${sc.t_sec}s)`));
+    top.appendChild(el("span", "", a.labels.length > 1 ? `${sc.p0} vs ${sc.pLast} dB` : `${sc.p0} dB`));
+    box.appendChild(top);
+    const img = el("img");
+    img.src = sc.strip;
+    img.alt = `Scene ${sc.index + 1}`;
+    box.appendChild(img);
+    const leg = el("div", "col-legend");
+    ["GT", ...a.labels].forEach((t) => leg.appendChild(el("span", "", t)));
+    box.appendChild(leg);
+    grid.appendChild(box);
+  });
+}
+
+function renderPanelB(sheet) {
+  const extraB = sheet.panel_b_extra || null;
+  const ctrl = document.getElementById("ctrlB");
+  const summaryEl = document.getElementById("summaryB");
+  const gridEl = document.getElementById("gridB");
+  const pb = useExtraB && extraB ? extraB : sheet.panel_b;
+  if (sceneIdxB >= pb.scenes.length) sceneIdxB = 0;
+
+  ctrl.innerHTML = "";
+  pb.scenes.forEach((sc, idx) => {
+    const b = el("button", "pill" + (sceneIdxB === idx ? " active" : ""), `場面 #${idx + 1} (${sc.t_sec}s)`);
+    b.onclick = () => { sceneIdxB = idx; renderPanelB(sheet); };
+    ctrl.appendChild(b);
+  });
+  [
+    ["all", "すべて (9 条件)"],
+    ["fut", "未来 (+0.8..+6.4s)"],
+    ["past", "過去 (-0.8..-6.4s)"],
+    ["spatial", "空間チューブ"],
+  ].forEach(([fk, label]) => {
+    const b = el("button", "pill" + (kindFilterB === fk ? " active" : ""), label);
+    b.onclick = () => { kindFilterB = fk; renderPanelB(sheet); };
+    ctrl.appendChild(b);
+  });
+  if (extraB) {
+    const b = el("button", "pill" + (useExtraB ? " active" : ""), useExtraB ? `表示中: ${extraB.model}` : `比較切替: ${extraB.model}`);
+    b.onclick = () => { useExtraB = !useExtraB; renderPanelB(sheet); };
+    ctrl.appendChild(b);
+  }
+
+  summaryEl.innerHTML = "";
+  [
+    ["+0.8s (未来最小)", `${pb.summary.fut_1.mean_psnr.toFixed(2)} dB`, `tok MSE ${pb.summary.fut_1.mean_token_mse}`],
+    ["+6.4s (未来最長)", `${pb.summary.fut_8.mean_psnr.toFixed(2)} dB`, `tok MSE ${pb.summary.fut_8.mean_token_mse}`],
+    ["-0.8s (過去最小)", `${pb.summary.past_1.mean_psnr.toFixed(2)} dB`, `tok MSE ${pb.summary.past_1.mean_token_mse}`],
+    ["50% 空間チューブ", `${pb.summary.spatial_tube.mean_psnr.toFixed(2)} dB`, `tok MSE ${pb.summary.spatial_tube.mean_token_mse}`],
+  ].forEach(([k, v, sub]) => {
+    const c = el("div", "card");
+    c.appendChild(el("div", "k", `${pb.model} / ${k}`));
+    c.appendChild(el("div", "v", v));
+    c.appendChild(el("div", "small muted num", sub));
+    summaryEl.appendChild(c);
+  });
+
+  gridEl.innerHTML = "";
+  const sc = pb.scenes[sceneIdxB];
+  sc.items.filter((it) => {
+    if (kindFilterB === "fut") return it.delta > 0;
+    if (kindFilterB === "past") return it.delta < 0;
+    if (kindFilterB === "spatial") return it.delta === 0;
+    return true;
+  }).forEach((it) => {
+    const box = el("div", "strip-box");
+    const h = el("div", "strip-head");
+    h.appendChild(el("strong", "", it.title));
+    h.appendChild(el("span", "num muted", `PSNR ${it.psnr.toFixed(2)} dB / MSE ${it.token_mse}`));
+    box.appendChild(h);
+    const img = el("img");
+    img.src = it.strip;
+    box.appendChild(img);
+    const leg = el("div", "col-legend");
+    ["Input (mask)", "PAPred + VAE", "Ground Truth", "|Diff| x4"].forEach((t) => leg.appendChild(el("span", "", t)));
+    box.appendChild(leg);
+    gridEl.appendChild(box);
+  });
+}
+
+function renderPanelC(sheet) {
+  const pc = sheet.panel_c;
+  const ctrl = document.getElementById("ctrlC");
+  const wrap = document.getElementById("horizonWrap");
+  const charts = document.getElementById("chartsC");
+  if (ancIdxC >= pc.scenes.length) ancIdxC = 0;
+
+  ctrl.innerHTML = "";
+  pc.scenes.forEach((sc, idx) => {
+    const b = el("button", "pill" + (ancIdxC === idx ? " active" : ""), `アンカー #${idx + 1} (t=${sc.t_sec}s)`);
+    b.onclick = () => { ancIdxC = idx; renderPanelC(sheet); };
+    ctrl.appendChild(b);
+  });
+  [0, 1, 2, 3].forEach((k) => {
+    const b = el("button", "pill" + (pcDimC === k ? " active" : ""), `軌道 PC${k + 1}`);
+    b.onclick = () => { pcDimC = k; renderPanelC(sheet); };
+    ctrl.appendChild(b);
+  });
+
+  const sc = pc.scenes[ancIdxC];
+  wrap.innerHTML = "";
+  const grid = el("div", "horizon-grid");
+  const hdr = el("div", "horizon-row");
+  hdr.appendChild(el("div", "small muted num", "Delta t"));
+  const ticks = el("div", "horizon-ticks");
+  pc.deltas.forEach((d, idx) => {
+    const sp = el("span", Math.abs(d) > 8 ? "extrap" : "", `${pc.dt_secs[idx] > 0 ? "+" : ""}${pc.dt_secs[idx]}s`);
+    ticks.appendChild(sp);
+  });
+  hdr.appendChild(ticks);
+  grid.appendChild(hdr);
+
+  [
+    ["Ground Truth", sc.gt_strip],
+    ["PAPredictor", sc.pa_strip],
+    ["Ridge Linear", sc.lin_strip],
+    ["2-Layer minGRU", sc.gru_strip],
+  ].forEach(([lbl, src]) => {
+    const r = el("div", "horizon-row");
+    r.appendChild(el("div", "small num", lbl));
+    const img = el("img");
+    img.src = src;
+    r.appendChild(img);
+    grid.appendChild(r);
+  });
+  wrap.appendChild(grid);
+
+  charts.innerHTML = "";
+  const rows = pc.vae_curves.rows;
+  const xsR = rows.map((r) => r.dt_sec);
+  const sR = [
+    { label: "VAE minGRU", ys: rows.map((r) => r.r_copy_gru), color: "var(--s1)" },
+    { label: "VAE Linear", ys: rows.map((r) => r.r_copy_lin), color: "var(--ink-3)", dash: "4 3" },
+  ];
+  if (pc.pa_curves) {
+    sR.push({ label: "PA (h) minGRU", ys: pc.pa_curves.rows.map((r) => r.r_copy_gru), color: "var(--s3)" });
+  }
+  const b1 = el("div", "chart-box");
+  b1.appendChild(makeSvgPlot("R_copy(Δt) [-10.4s .. +10.4s] (1.0 = Copy 基準)", xsR, sR, { yMin: 0.2, yMax: 1.2, refLines: [0.5, 1.0] }));
+  charts.appendChild(b1);
+
+  const b2 = el("div", "chart-box");
+  const dtsP = pc.dt_secs;
+  const sPC = [
+    { label: `GT PC${pcDimC + 1}`, ys: sc.pc_gt.map((v) => v[pcDimC]), color: "var(--ink)" },
+    { label: `minGRU PC${pcDimC + 1}`, ys: sc.pc_gru.map((v) => v[pcDimC]), color: "var(--s1)" },
+    { label: `Linear PC${pcDimC + 1}`, ys: sc.pc_lin.map((v) => v[pcDimC]), color: "var(--s2)", dash: "4 3" },
+  ];
+  const allV = sPC.flatMap((s) => s.ys);
+  const lo = Math.min(-1.5, Math.floor(Math.min(...allV) * 2) / 2);
+  const hi = Math.max(1.5, Math.ceil(Math.max(...allV) * 2) / 2);
+  b2.appendChild(makeSvgPlot(`白色化座標 PC${pcDimC + 1} 軌道 (Anchor #${ancIdxC + 1})`, dtsP, sPC, { yMin: lo, yMax: hi, refLines: [0.0] }));
+  charts.appendChild(b2);
+}
+
+function renderPanelD(sheet) {
+  const extraD = sheet.panel_d_extra || null;
+  const ctrl = document.getElementById("ctrlD");
+  const summaryEl = document.getElementById("summaryD");
+  const gridEl = document.getElementById("gridD");
+  const pd = useExtraD && extraD ? extraD : sheet.panel_d;
+
+  ctrl.innerHTML = "";
+  [["all", "両方 (8 件)"], ["left", "left → right"], ["top", "top → bottom"]].forEach(([hk, lbl]) => {
+    const b = el("button", "pill" + (halfFilterD === hk ? " active" : ""), lbl);
+    b.onclick = () => { halfFilterD = hk; renderPanelD(sheet); };
+    ctrl.appendChild(b);
+  });
+  if (extraD) {
+    const b = el("button", "pill" + (useExtraD ? " active" : ""), useExtraD ? `表示中: ${extraD.model}` : `比較切替: ${extraD.model}`);
+    b.onclick = () => { useExtraD = !useExtraD; renderPanelD(sheet); };
+    ctrl.appendChild(b);
+  }
+  summaryEl.innerHTML = "";
+  [["left", "left → right 補完"], ["top", "top → bottom 補完"]].forEach(([hk, lbl]) => {
+    const s = pd.summary[hk];
+    const c = el("div", "card");
+    c.appendChild(el("div", "k", `${pd.model} / ${lbl}`));
+    c.appendChild(el("div", "v", `${s.mean_psnr.toFixed(2)} dB`));
+    c.appendChild(el("div", "small muted num", `マスク側 token MSE ${s.mean_token_mse}`));
+    summaryEl.appendChild(c);
+  });
+  gridEl.innerHTML = "";
+  pd.rows.filter((r) => halfFilterD === "all" || r.half === halfFilterD).forEach((r) => {
+    const box = el("div", "strip-box");
+    const h = el("div", "strip-head");
+    h.appendChild(el("strong", "", `場面 #${r.scene + 1} (${r.t_sec}s) / ${r.title}`));
+    h.appendChild(el("span", "num muted", `PSNR ${r.psnr.toFixed(2)} dB / MSE ${r.token_mse}`));
+    box.appendChild(h);
+    const img = el("img");
+    img.src = r.strip;
+    box.appendChild(img);
+    const leg = el("div", "col-legend");
+    ["Masked Input", "Zero-Leak Pred", "Ground Truth", "|Diff| x4"].forEach((t) => leg.appendChild(el("span", "", t)));
+    box.appendChild(leg);
+    gridEl.appendChild(box);
+  });
+}
+
+function renderSheet() {
+  const sheet = DATA.sheets[activeSheet];
+  const sCtrl = document.getElementById("sheetCtrl");
+  const sDesc = document.getElementById("sheetDesc");
+  sCtrl.innerHTML = "";
+  ["stream", "vs_iid"].forEach((sk) => {
+    const b = el("button", "pill" + (activeSheet === sk ? " active" : ""), sheetMeta[sk][0]);
+    b.onclick = () => { activeSheet = sk; renderSheet(); };
+    sCtrl.appendChild(b);
+  });
+  sDesc.textContent = sheetMeta[activeSheet][1];
+  renderPanelA(sheet);
+  renderPanelB(sheet);
+  renderPanelC(sheet);
+  renderPanelD(sheet);
+}
+
+renderSheet();
+</script>
+</body>
+</html>
