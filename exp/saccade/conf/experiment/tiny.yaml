@@ -1,0 +1,62 @@
+# @package _global_
+# Tiny synthetic CPU preset for fast unit and integration tests.
+name: saccade/tiny
+program: saccade
+tags: [saccade, tiny]
+seed: 0
+device: cpu
+data:
+  source: synthetic
+  policy: uniform
+  static_steps: 1
+  chunk_size: 4
+  s_max: 8
+  synthetic_videos: 2
+  synthetic_frames: 12
+  synthetic_eval_frames: 24
+model:
+  learner: bp
+  backbone: mingru
+  use_trace: false
+  use_pa: true
+  param: mup
+  precision: fp32
+  compile_model: false
+  vae_width: 8
+  pa_width: 64
+  pa_heads: 2
+  pa_depth: 2
+  pa_pred_width: 32
+  pa_pred_heads: 2
+  pa_pred_depth: 1
+  d_belief: 32
+  wm_layers: 2
+  wm_entry_channels: 8
+  wm_vit_width: 48
+  wm_vit_heads: 2
+  wm_vit_depth: 2
+  wm_window: 6
+  act_pred_width: 32
+  act_pred_heads: 2
+optim:
+  kind: rmsprop
+  tau: 1.0e2
+  tau_v: 30.0
+measure:
+  stage: s2
+  duration: 1.6
+  every: 0.8
+  ckpt_every: 0.8
+  eval_n_frames: 4
+  eval_n_queries: 4
+  eval_depths: [1, 2, 4]
+  eval_n_clips: 2
+  eval_clip_len: 10
+  eval_probe_times: [3, 6]
+  eval_deltas: [1, 2]
+  posthoc_steps: 20
+  posthoc_batch: 4
+ctl:
+  log_every: 0.4
+  resume_every: 0.8
+  viz_every: 0.8
