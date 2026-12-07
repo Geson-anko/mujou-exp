@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from exp.lib.rundir import EnvError
+from exp.lib.video_io import FRAMES, INDEX, U8Writer
 from exp.saccade.bench_io import run_benchmark
 from exp.saccade.data import (
     FRAME_HEIGHT,
@@ -24,7 +25,9 @@ from exp.saccade.data import (
     RawMP4Source,
     SyntheticVideoSource,
     TranscodedMP4Source,
+    U8FrameSource,
     cache_eval_clips,
+    div2k_data_root,
     eval_clip_starts,
     extract_eval_clips,
     finalize_dataset,
@@ -112,6 +115,18 @@ class TestManifestAndPaths:
         ds.mkdir()
         (ds / "index.json").write_text("{}")
         assert tours_data_root("valid-v1") == ds
+
+    def test_div2k_data_root_env_and_missing_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("MUJOU_EXP_DATA", str(tmp_path))
+        with pytest.raises(EnvError, match="no prepared DIV2K"):
+            div2k_data_root("div2k-720p-missing")
+
+        ds = tmp_path / "div2k-720p-abc123"
+        ds.mkdir()
+        (ds / "index.json").write_text("{}")
+        assert div2k_data_root("div2k-720p-abc123") == ds
 
     def test_validate_manifest_file_rejects_bad_size(self, tmp_path: Path):
         mp4 = tmp_path / "Zurich.mp4"
@@ -316,6 +331,81 @@ class TestPrepareAndFinalize:
 
         empty = reader.read_slice([])
         assert empty.shape == (0, 3, FRAME_HEIGHT, FRAME_WIDTH)
+
+
+class TestU8FrameSource:
+    def test_roundtrip_open_video_source_and_zero_copy_slicing(self, tmp_path: Path):
+        src = SyntheticVideoSource(6, height=48, width=64, seed=9)
+        frames = [*src.iter_from(0)]
+        root = tmp_path / "div2k_u8"
+        with U8Writer(root / "train", (3, 48, 64), {"split": "train"}) as w:
+            for f in frames:
+                w.append(f)
+        top = {
+            "format": "u8",
+            "fps": 1.0,
+            "width": 64,
+            "height": 48,
+            "videos": {"train": {"format": "u8", "frames": 6}},
+        }
+        (root / INDEX).write_text(json.dumps(top))
+
+        reader = open_video_source(root, "train")
+        assert isinstance(reader, U8FrameSource)
+        assert len(reader) == 6
+        reader.verify()
+
+        for start in (0, 1, 4, 6):
+            tail = list(reader.iter_from(start))
+            assert len(tail) == 6 - start
+            for a, b in zip(tail, frames[start:], strict=True):
+                assert torch.equal(a, b)
+
+        contig = reader.read_slice([1, 2, 3])
+        assert contig.shape == (3, 3, 48, 64)
+        assert torch.equal(contig, torch.stack(frames[1:4]))
+        assert (
+            contig.untyped_storage().data_ptr()
+            == reader[1:4].untyped_storage().data_ptr()
+        )
+
+        sparse = reader.read_slice([5, 0, 3, 5])
+        for slot, idx in enumerate((5, 0, 3, 5)):
+            assert torch.equal(sparse[slot], frames[idx])
+        assert reader.read_slice([]).shape == (0, 3, 48, 64)
+        assert torch.equal(reader[-1], frames[-1])
+
+        frames_path = root / "train" / FRAMES
+        bad = bytearray(frames_path.read_bytes())
+        bad[0] ^= 0xFF
+        frames_path.write_bytes(bytes(bad))
+        with pytest.raises(ValueError, match="sha256"):
+            reader.verify()
+
+    def test_concurrent_u8_reads_keep_gil_disabled(self, tmp_path: Path):
+        src = SyntheticVideoSource(12, height=48, width=64, seed=5)
+        u8_dir = tmp_path / "mt_u8"
+        with U8Writer(u8_dir, (3, 48, 64)) as w:
+            for f in src.iter_from(0):
+                w.append(f)
+
+        reader = U8FrameSource(u8_dir)
+        ref = list(reader.iter_from(0))
+
+        def _worker(tid: int) -> None:
+            for i in range(len(reader)):
+                idx = (i + tid) % len(reader)
+                assert torch.equal(reader[idx], ref[idx])
+            sl = reader.read_slice([tid % len(reader), (tid + 3) % len(reader)])
+            assert torch.equal(sl[0], ref[tid % len(reader)])
+            assert torch.equal(sl[1], ref[(tid + 3) % len(reader)])
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(_worker, range(6)))
+
+        if sysconfig.get_config_var("Py_GIL_DISABLED"):
+            is_enabled = getattr(sys, "_is_gil_enabled")
+            assert not is_enabled()
 
 
 class TestEvalClipsCache:

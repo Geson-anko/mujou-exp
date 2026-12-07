@@ -2,11 +2,13 @@
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 import torch
 from torch import Tensor
 
+from exp.lib.video_io import INDEX, U8Writer
 from exp.saccade.data import SyntheticVideoSource, VideoFrameSource
 from exp.saccade.fovea import action_to_focus, focus_resize
 from exp.saccade.policies import POLICY_NAMES
@@ -219,6 +221,79 @@ class TestS1AndS2Modes:
         # Log-uniform median on [1, 32] is ~sqrt(32) = 5.66 (linear would be ~16.5).
         median_lag = float(lags.float().median())
         assert 3.0 <= median_lag <= 9.0
+
+    def test_div2k_u8_720p_static_steps_32_stream_and_resume(self, tmp_path: Path):
+        root = tmp_path / "div2k"
+        tr_src = SyntheticVideoSource(3, height=720, width=1280, seed=13)
+        va_src = SyntheticVideoSource(1, height=720, width=1280, seed=14)
+        with U8Writer(root / "train", (3, 720, 1280), {"split": "train"}) as w:
+            for f in tr_src.iter_from(0):
+                w.append(f)
+        with U8Writer(root / "valid", (3, 720, 1280), {"split": "valid"}) as w:
+            for f in va_src.iter_from(0):
+                w.append(f)
+        (root / INDEX).write_text(
+            '{"format": "u8", "fps": 1.0, "width": 1280, "height": 720, '
+            '"videos": {"train": {"format": "u8", "frames": 3}, '
+            '"valid": {"format": "u8", "frames": 1}}}'
+        )
+
+        def _make() -> CausalSaccadeStream:
+            return CausalSaccadeStream.from_root(
+                root,
+                held_out="valid",
+                policy="r2",
+                static_steps=32,
+                s_max=64,
+                frame_dt=0.1,
+                src_size=(1280, 720),
+                out_size=(128, 128),
+                retention_radius=32.0,
+                cutoff_radius=720.0,
+                policy_seed=5,
+                query_seed=6,
+            )
+
+        stream = _make()
+        assert stream.video_names == ("train",)
+        assert stream.total_frames == 3
+
+        # 3 images * 32 steps = 96 steps = 6 chunks of L=16; chunk 6 wraps to frame 0.
+        chunks = [stream.next_chunk(16) for _ in range(7)]
+        for img_idx in range(3):
+            c0 = chunks[2 * img_idx]
+            c1 = chunks[2 * img_idx + 1]
+            assert bool(c0.reset[0]) is True
+            assert not bool(c0.reset[1:].any())
+            assert not bool(c1.reset.any())
+            assert bool((c0.frame_idx == img_idx).all())
+            assert bool((c1.frame_idx == img_idx).all())
+            assert bool((c0.delta_t == 0).all())
+            assert bool((c1.delta_t == 0).all())
+        wrap = chunks[6]
+        assert bool(wrap.reset[0]) is True
+        assert bool((wrap.frame_idx == 0).all())
+        assert int(wrap.seg_id[0]) == 3
+
+        # Mid-frame resume parity over U8FrameSource.
+        ref = _make()
+        for _ in range(19):
+            ref.next_step()
+        resumed = _make()
+        resumed.load_state_dict(ref.state_dict())
+        tail_ref = ref.next_chunk(16)
+        tail_res = resumed.next_chunk(16)
+        assert torch.equal(tail_ref.obs, tail_res.obs)
+        assert torch.equal(tail_ref.target_obs, tail_res.target_obs)
+        assert torch.equal(tail_ref.reset, tail_res.reset)
+
+    def test_mismatched_src_size_raises_on_first_step(self):
+        stream = CausalSaccadeStream(
+            {"v0": SyntheticVideoSource(2, height=720, width=1280, seed=1)},
+            src_size=(854, 480),
+        )
+        with pytest.raises(ValueError, match="does not match expected"):
+            stream.next_step()
 
 
 class TestChunkEquivalence:

@@ -1,8 +1,8 @@
-"""Strict monocular causal FIFO saccade stream for S1 (static) and S2 (10 fps).
+"""Strict monocular causal FIFO saccade stream for static (S1/DIV2K) and video (S2).
 
 Each step samples a single gaze action ``a_t = policy.step(policy_gen)`` and
-acquires a single ``128 x 128`` foveated uint8 glimpse ``o_t`` from the current
-``854 x 480`` video frame via ``exp.saccade.fovea.focus_resize``.
+acquires a single ``out_size`` foveated uint8 glimpse ``o_t`` from the current
+``src_size`` frame via ``exp.saccade.fovea.focus_resize``.
 
 Key invariants:
 - **Zero future peek**: frames are pulled one at a time on demand; no frame
@@ -328,6 +328,13 @@ class CausalSaccadeStream:
             frame = next(self._frame_iter)
             is_new_video = True
 
+        expected_shape = (3, self._src_size[1], self._src_size[0])
+        if tuple(frame.shape) != expected_shape:
+            raise ValueError(
+                f"frame shape {tuple(frame.shape)} from "
+                f"{self._video_names[self._video_idx]!r} does not match expected "
+                f"{expected_shape}"
+            )
         self._cur_frame_idx = self._next_frame_idx
         self._next_frame_idx += 1
         self._frames_seen += 1

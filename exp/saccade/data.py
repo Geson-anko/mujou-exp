@@ -67,8 +67,10 @@ __all__ = [
     "RawMP4Source",
     "SyntheticVideoSource",
     "TranscodedMP4Source",
+    "U8FrameSource",
     "VideoFrameSource",
     "cache_eval_clips",
+    "div2k_data_root",
     "eval_clip_starts",
     "extract_eval_clips",
     "finalize_dataset",
@@ -133,6 +135,22 @@ def tours_data_root(data_version_name: str) -> Path:
     if not (root / INDEX).is_file():
         raise EnvError(
             f"no prepared Walking Tours at {root}: copy {data_version_name} there "
+            f"or set {DATA_ENV} to its parent"
+        )
+    return root
+
+
+def div2k_data_root(data_version_name: str) -> Path:
+    """Resolve ``$MUJOU_EXP_DATA/<data_version_name>`` or ``.fleet/data/<data_version_name>``.
+
+    Raises:
+        EnvError: The resolved directory has no ``index.json``.
+    """
+    base = Path(os.environ.get(DATA_ENV, _REPO / ".fleet" / "data"))
+    root = base / data_version_name
+    if not (root / INDEX).is_file():
+        raise EnvError(
+            f"no prepared DIV2K dataset at {root}: copy {data_version_name} there "
             f"or set {DATA_ENV} to its parent"
         )
     return root
@@ -680,6 +698,60 @@ class JpegPackReader:
             )
 
 
+class U8FrameSource:
+    """Lossless memory-mapped ``U8Writer`` reader implementing ``VideoFrameSource``."""
+
+    def __init__(self, directory: Path) -> None:
+        self._reader = U8Reader(directory)
+        c, h, w = self._reader.shape
+        if c != 3 or h < 2 or w < 2:
+            raise ValueError(
+                f"expected (3, H>=2, W>=2) frames in {directory}, got {self._reader.shape}"
+            )
+        self.index: dict[str, Any] = self._reader.index
+        self.shape: tuple[int, int, int] = self._reader.shape
+
+    def __len__(self) -> int:
+        return len(self._reader)
+
+    def __getitem__(self, k: int | slice | Sequence[int] | Tensor) -> Tensor:
+        if isinstance(k, int):
+            idx = k if k >= 0 else len(self) + k
+            _validate_indices([idx], len(self))
+            return self._reader[idx]
+        if isinstance(k, slice):
+            return self._reader[k]
+        if isinstance(k, Tensor):
+            return self.read_slice([int(x) for x in k.tolist()])
+        return self.read_slice(list(k))
+
+    def iter_from(self, start_frame: int = 0) -> Iterator[Tensor]:
+        """Yield ``(3, H, W)`` uint8 CPU frames from ``start_frame`` via mmap view."""
+        total = len(self)
+        _validate_start_frame(start_frame, total)
+        for idx in range(start_frame, total):
+            yield self._reader[idx]
+
+    def read_slice(self, indices: Sequence[int]) -> Tensor:
+        """Read ``indices`` into ``(len(indices), 3, H, W)`` uint8 CPU tensor."""
+        total = len(self)
+        _validate_indices(indices, total)
+        if not indices:
+            return torch.empty((0, *self.shape), dtype=torch.uint8)
+        idx_list = list(indices)
+        start = idx_list[0]
+        if idx_list[-1] - start + 1 == len(idx_list) and all(
+            idx_list[i] == start + i for i in range(len(idx_list))
+        ):
+            # Contiguous range: return zero-copy mmap slice directly.
+            return self._reader[start : start + len(idx_list)]
+        return self._reader[torch.tensor(idx_list, dtype=torch.long)]
+
+    def verify(self) -> None:
+        """Verify ``frames.u8`` against the sha256 recorded in ``index.json``."""
+        self._reader.verify()
+
+
 class SyntheticVideoSource:
     """Deterministic in-memory ``VideoFrameSource`` for unit tests (no disk/video needed)."""
 
@@ -1001,16 +1073,18 @@ def train_videos(
 
 
 def open_video_source(root: Path, video: str) -> VideoFrameSource:
-    """Open ``video`` from a finalized Mode B (``mp4``) or Mode C (``jpeg_pack``) root."""
+    """Open ``video`` from a finalized ``jpeg_pack``, ``mp4``, or ``u8`` root."""
     top = json.loads((root / INDEX).read_text())
     if video not in top["videos"]:
         raise ValueError(f"{video!r} not in {root} ({sorted(top['videos'])})")
-    fmt = top["format"]
+    fmt = top["videos"][video].get("format", top["format"])
     vdir = root / video
     if fmt == "jpeg_pack":
         return JpegPackReader(vdir)
     if fmt == "mp4":
         return TranscodedMP4Source(vdir)
+    if fmt == "u8":
+        return U8FrameSource(vdir)
     raise ValueError(f"unsupported dataset format {fmt!r} at {root}")
 
 

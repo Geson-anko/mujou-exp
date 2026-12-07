@@ -26,6 +26,7 @@ __all__ = [
     "STAGES",
     "CtlConf",
     "DataConf",
+    "Div2kDataConf",
     "MeasureConf",
     "ModelConf",
     "OptimConf",
@@ -37,7 +38,7 @@ __all__ = [
 
 PROGRAMS = ("saccade",)
 PHASES = ("explore", "confirm")
-SOURCES = ("tours", "synthetic")
+SOURCES = ("tours", "div2k", "synthetic")
 POLICIES = (
     "uniform",
     "r2",
@@ -49,7 +50,7 @@ POLICIES = (
     "ior",
 )
 LEARNERS = ("bp", "pc-alm")
-BACKBONES = ("mingru", "window_vit")
+BACKBONES = ("mingru", "spatial_slot", "window_vit")
 PARAM_MODES = ("mup", "sp")
 PRECISIONS = ("fp32", "tf32", "bf16")
 OPTIMIZER_KINDS = ("rmsprop", "adamw")
@@ -101,11 +102,22 @@ class ToursConf:
 
 
 @dataclass(kw_only=True)
+class Div2kDataConf:
+    """Prepared 720p DIV2K dataset coordinates (read by provenance)."""
+
+    data_version: str = "div2k-720p-10e7fd7e4048"
+    train_split: str = "train"
+    valid_split: str = "valid"
+    held_out: str = "valid"
+
+
+@dataclass(kw_only=True)
 class DataConf:
     """Causal monocular stream & foveated sensor configuration."""
 
     source: str = "tours"
     tours: ToursConf = field(default_factory=ToursConf)
+    div2k: Div2kDataConf = field(default_factory=Div2kDataConf)
     policy: str = "uniform"
     static_steps: int = 1  # 32 in S1, 1 in S2/S3
     chunk_size: int = 16  # 16 main, 10 for c=10, 1 for B=1 / MinGRUTrace
@@ -178,6 +190,10 @@ class ModelConf:
     d_belief: int = 512
     wm_layers: int = 4
     wm_entry_channels: int = 128
+    wm_mem_grid: int = 4
+    wm_d_slot: int = 64
+    wm_slot_sigma: float = 0.4
+    wm_entry_hidden: int = 512
     wm_vit_width: int = 384
     wm_vit_heads: int = 6
     wm_vit_depth: int = 2
@@ -192,6 +208,7 @@ class ModelConf:
         _check_choice("model.precision", self.precision, PRECISIONS)
         if not (0.0 <= self.beta < math.inf):
             raise ValueError(f"model.beta must be finite and >= 0, got {self.beta!r}")
+        _check_pos_finite("model.wm_slot_sigma", self.wm_slot_sigma)
         for name in (
             "vae_patch",
             "vae_channels",
@@ -205,6 +222,9 @@ class ModelConf:
             "d_belief",
             "wm_layers",
             "wm_entry_channels",
+            "wm_mem_grid",
+            "wm_d_slot",
+            "wm_entry_hidden",
             "wm_vit_width",
             "wm_vit_heads",
             "wm_vit_depth",
@@ -225,6 +245,14 @@ class ModelConf:
             w, h = getattr(self, w_name), getattr(self, h_name)
             if w % h != 0:
                 raise ValueError(f"model.{w_name} ({w}) must divide {h_name} ({h})")
+        if self.backbone == "spatial_slot":
+            expected_belief = (self.wm_mem_grid**2) * self.wm_d_slot
+            if self.d_belief != expected_belief:
+                raise ValueError(
+                    f"model.d_belief ({self.d_belief}) must equal "
+                    f"wm_mem_grid**2 * wm_d_slot ({expected_belief}) "
+                    "when model.backbone == 'spatial_slot'"
+                )
 
 
 @dataclass(kw_only=True)
@@ -276,6 +304,10 @@ class MeasureConf:
     posthoc_final: bool = False
     posthoc_steps: int = 1000
     posthoc_batch: int = 64
+    posthoc_train_clips: int = 800
+    posthoc_eval_clips: int = 100
+    posthoc_weight_decay: float = 1e-2
+    posthoc_val_frac: float = 0.1
     ref_vae_ckpt: str | None = None
     criteria: dict[str, float] = field(default_factory=dict)
 
@@ -312,11 +344,25 @@ class MeasureConf:
             "eval_clip_len",
             "posthoc_steps",
             "posthoc_batch",
+            "posthoc_train_clips",
+            "posthoc_eval_clips",
         ):
             if getattr(self, name) < 1:
                 raise ValueError(
                     f"measure.{name} must be >= 1, got {getattr(self, name)}"
                 )
+        if not (0.0 <= self.posthoc_weight_decay < math.inf):
+            raise ValueError(
+                "measure.posthoc_weight_decay must be finite and >= 0, "
+                f"got {self.posthoc_weight_decay!r}"
+            )
+        if not (0.0 <= self.posthoc_val_frac < 1.0) or not math.isfinite(
+            self.posthoc_val_frac
+        ):
+            raise ValueError(
+                "measure.posthoc_val_frac must lie in [0, 1), "
+                f"got {self.posthoc_val_frac!r}"
+            )
 
 
 @dataclass(kw_only=True)

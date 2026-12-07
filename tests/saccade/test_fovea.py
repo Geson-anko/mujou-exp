@@ -99,6 +99,17 @@ class TestExponentialFoveation:
             fov.local_resolution(d_out), torch.zeros_like(d_out), atol=0.0
         )
 
+    def test_720p_div2k_filling_roundtrip_under_1e10(self):
+        r, R, rho_out = 32.0, 720.0, math.hypot(63.5, 63.5)
+        fov = ExponentialFoveation.filling(r, R, rho_out)
+
+        out_at_R = fov.to_out_radius(torch.tensor(R, dtype=torch.float64))
+        assert abs(out_at_R.item() - rho_out) < 1e-12
+
+        d = torch.linspace(0.0, R, 300, dtype=torch.float64)
+        d_back = fov.to_source_distance(fov.to_out_radius(d))
+        assert torch.allclose(d_back, d, atol=1e-10, rtol=1e-10)
+
     @pytest.mark.parametrize(
         ("r", "R", "target"),
         [
@@ -188,6 +199,39 @@ class TestFocusResize:
         assert torch.allclose(
             out[0, :, 4:11, 4:11], images[0, :, 13:20, 13:20], atol=1e-12
         )
+
+    def test_720p_action_to_focus_and_central_disk_preservation(self):
+        actions = torch.tensor(
+            [[-1.0, -1.0], [0.0, 0.0], [1.0, 1.0]], dtype=torch.float64
+        )
+        focus = action_to_focus(actions, src_size=(1280, 720))
+        expected = torch.tensor(
+            [[0.0, 0.0], [639.5, 359.5], [1279.0, 719.0]], dtype=torch.float64
+        )
+        assert torch.allclose(focus, expected, atol=1e-12)
+
+        gen = torch.Generator().manual_seed(17)
+        images = torch.rand((1, 3, 720, 1280), generator=gen, dtype=torch.float64)
+        center_focus = focus[1:2]
+        out = focus_resize(
+            images,
+            center_focus,
+            retention_radius=32.0,
+            cutoff_radius=720.0,
+            out_size=(128, 128),
+        )
+        assert out.shape == (1, 3, 128, 128)
+        assert torch.isfinite(out).all()
+        # Compare 1:1 central disk pixels (|dx|, |dy| <= 22.5 -> radius <= 31.82 <= 32.0)
+        # against bilinear reference at exact half-pixel center (639.5, 359.5).
+        out_half_diag = math.hypot(63.5, 63.5)
+        fov = ExponentialFoveation.filling(32.0, 720.0, out_half_diag)
+        sx, sy, _ = build_sampling_grid(center_focus, fov, (128, 128))
+        # Slice a central patch [42:86, 42:86] (44x44 around center 63.5)
+        sub_ref = _reference_bilinear_sample(
+            images[0], sx[0, 42:86, 42:86], sy[0, 42:86, 42:86]
+        )
+        assert torch.allclose(out[0, :, 42:86, 42:86], sub_ref, atol=1e-12, rtol=1e-12)
 
     def test_focus_gradient_is_finite_and_nonzero(self):
         gen = torch.Generator().manual_seed(3)

@@ -27,6 +27,8 @@ class TestPresetsAndValidation:
             ("s1", "saccade/s1", 32, "bp", 32000.0),
             ("s2", "saccade/s2", 1, "bp", 48000.0),
             ("s3", "saccade/s3", 1, "pc-alm", 48000.0),
+            ("div2k_s1", "saccade/div2k_s1", 32, "bp", 38400.0),
+            ("div2k_pc", "saccade/div2k_pc", 32, "pc-alm", 38400.0),
             ("tiny", "saccade/tiny", 1, "bp", 1.6),
         ],
     )
@@ -48,10 +50,24 @@ class TestPresetsAndValidation:
         assert c.data.static_steps == expected_static
         assert c.model.learner == expected_learner
         assert c.measure.duration == expected_dur
-        if preset == "s3":
+        if preset in ("s3", "div2k_pc"):
             assert c.model.compile_model is False
-        elif preset in ("s1", "s2"):
+        elif preset in ("s1", "s2", "div2k_s1"):
             assert c.model.compile_model is True
+        if preset in ("div2k_s1", "div2k_pc"):
+            assert c.data.source == "div2k"
+            assert c.data.src_width == 1280
+            assert c.data.src_height == 720
+            assert c.data.retention_radius == 32.0
+            assert c.data.cutoff_radius == 720.0
+            assert c.model.backbone == "spatial_slot"
+            assert c.model.d_belief == 1024
+            assert c.model.wm_mem_grid == 4
+            assert c.model.wm_d_slot == 64
+            assert c.measure.posthoc_final is True
+            assert c.measure.posthoc_steps == 3000
+            assert c.measure.posthoc_train_clips == 800
+            assert c.measure.posthoc_eval_clips == 100
 
     def test_phase_confirm_enables_eval_test(self) -> None:
         c = compose(["+experiment=s1", "phase=confirm"])
@@ -108,6 +124,35 @@ class TestPresetsAndValidation:
         with pytest.raises(ConfigCompositionException):
             compose(["+experiment=tiny", "model.nonexistent=1"])
 
+    def test_spatial_slot_and_posthoc_validation(self) -> None:
+        c = compose(
+            [
+                "+experiment=div2k_s1",
+                "model.wm_mem_grid=2",
+                "model.wm_d_slot=128",
+                "model.d_belief=512",
+            ]
+        )
+        assert c.model.d_belief == 512
+
+        with pytest.raises(ValueError, match="d_belief"):
+            compose(["+experiment=div2k_s1", "model.d_belief=512"])
+        with pytest.raises(ValueError, match="wm_slot_sigma"):
+            compose(["+experiment=div2k_s1", "model.wm_slot_sigma=0.0"])
+        with pytest.raises(ValueError, match="mingru"):
+            compose(
+                [
+                    "+experiment=div2k_pc",
+                    "model.use_trace=true",
+                    "data.chunk_size=1",
+                    "measure.ckpt_every=0.0",
+                ]
+            )
+        with pytest.raises(ValueError, match="posthoc_val_frac"):
+            compose(["+experiment=div2k_s1", "measure.posthoc_val_frac=1.0"])
+        with pytest.raises(ValueError, match="posthoc_train_clips"):
+            compose(["+experiment=div2k_s1", "measure.posthoc_train_clips=0"])
+
 
 class TestRoundTripAndFleetCompatibility:
     def test_to_dict_from_dict_roundtrip_and_provenance_shape(self) -> None:
@@ -127,14 +172,22 @@ class TestRoundTripAndFleetCompatibility:
         configs = compose_configs(
             Path(sys.executable),
             REPO,
-            [["+experiment=s1"], ["+experiment=s2"], ["+experiment=s3"]],
+            [
+                ["+experiment=s1"],
+                ["+experiment=s2"],
+                ["+experiment=s3"],
+                ["+experiment=div2k_s1"],
+                ["+experiment=div2k_pc"],
+            ],
             entry="exp.saccade.main",
         )
-        assert len(configs) == 3
+        assert len(configs) == 5
         assert [cfg["name"] for cfg in configs] == [
             "saccade/s1",
             "saccade/s2",
             "saccade/s3",
+            "saccade/div2k_s1",
+            "saccade/div2k_pc",
         ]
         job = make_job(
             batch="dry-test",

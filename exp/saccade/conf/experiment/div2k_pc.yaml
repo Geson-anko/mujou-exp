@@ -1,0 +1,55 @@
+# @package _global_
+# Static DIV2K 720p 5-node local PC-ALM experiment (K=32, L=16, 15 epochs = 38,400 s).
+name: saccade/div2k_pc
+program: saccade
+tags: [saccade, div2k, s1, pc-alm]
+seed: 0
+device: cpu
+time:
+  learn_interval: 0.012
+data:
+  source: div2k
+  policy: uniform
+  static_steps: 32
+  chunk_size: 16
+  s_max: 64
+  src_width: 1280
+  src_height: 720
+  out_size: 128
+  retention_radius: 32.0
+  cutoff_radius: 720.0
+model:
+  learner: pc-alm
+  backbone: spatial_slot
+  d_belief: 1024
+  wm_layers: 4
+  wm_mem_grid: 4
+  wm_d_slot: 64
+  wm_slot_sigma: 0.4
+  wm_entry_hidden: 512
+  use_trace: false
+  use_pa: true
+  param: mup
+  precision: bf16
+  compile_model: false
+optim:
+  kind: rmsprop
+  tau: 1.0e5
+  tau_v: 300.0
+measure:
+  stage: s1
+  duration: 38400.0
+  every: 3840.0
+  ckpt_every: 19200.0
+  eval_n_frames: 100
+  eval_n_queries: 16
+  eval_depths: [1, 2, 4, 8, 16, 32]
+  posthoc_final: true
+  posthoc_steps: 3000
+  posthoc_batch: 64
+  posthoc_train_clips: 800
+  posthoc_eval_clips: 100
+ctl:
+  log_every: 32.0
+  resume_every: 3840.0
+  viz_every: 19200.0
