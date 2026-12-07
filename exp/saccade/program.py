@@ -19,6 +19,7 @@ from exp.lib.png import write_png
 from exp.saccade.data import (
     SyntheticVideoSource,
     VideoFrameSource,
+    div2k_data_root,
     open_video_source,
     tours_data_root,
     train_videos,
@@ -99,6 +100,11 @@ def _resolve_sources(
             seed=conf.seed + 999,
         )
         return tr, ev
+    if d.source == "div2k":
+        root = div2k_data_root(d.div2k.data_version)
+        return [
+            (d.div2k.train_split, open_video_source(root, d.div2k.train_split))
+        ], open_video_source(root, d.div2k.valid_split)
     root = tours_data_root(d.tours.data_version)
     held = d.tours.held_out
     tr_names = train_videos(root, held_out=held)

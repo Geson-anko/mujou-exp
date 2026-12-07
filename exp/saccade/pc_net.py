@@ -51,7 +51,10 @@ from exp.saccade.world_model import (
     ACTION_DIM,
     ActionPredictor,
     CausalWindowViT,
+    RecurrentWorldModel,
+    SpatialSlotMinGRU,
     StatefulMinGRUStack,
+    WorldModel,
     wm_loss,
 )
 from mujou import DictSpec, MultiPort, Node, Port, Stateful, TensorSpec, TimestampSpec
@@ -398,7 +401,7 @@ def _pa_predict(predictor: PAPredictor, h_ctx: Tensor, hidden: Tensor) -> Tensor
 
 
 def _wm_mingru_scan(
-    wm: StatefulMinGRUStack,
+    wm: RecurrentWorldModel,
     e_seq: Tensor,
     a_seq: Tensor,
     states: tuple[Tensor, ...],
@@ -984,14 +987,15 @@ class PAPredictorNode(Node):
 
 
 class WorldModelNode(Node):
-    """Stage 3 world model node: owns ``StatefulMinGRUStack`` or ``CausalWindowViT``,
-    maintains persistent recurrent state ``_b_state`` (reset only on ``act['reset']``)
-    and causal history ring ``(b, a, E, seg)``, and guards wait-steps via
-    ``_committed_time_ns`` so post-commit states are never re-evaluated on old inputs."""
+    """Stage 3 world model node: owns ``StatefulMinGRUStack``, ``SpatialSlotMinGRU``,
+    or ``CausalWindowViT``, maintains persistent recurrent state ``_b_state``
+    (reset only on ``act['reset']``) and causal history ring ``(b, a, E, seg)``,
+    and guards wait-steps via ``_committed_time_ns`` so post-commit states are
+    never re-evaluated on old inputs."""
 
     def __init__(
         self,
-        world_model: StatefulMinGRUStack | CausalWindowViT,
+        world_model: WorldModel,
         *,
         in_spec: DictSpec[Any],
         tau: pc.TimeConstants,
@@ -1007,7 +1011,9 @@ class WorldModelNode(Node):
         self.world_model = world_model
         self._tau = tau
         self._amp_bf16 = amp_bf16
-        self._is_mingru = isinstance(world_model, StatefulMinGRUStack)
+        self._is_mingru = isinstance(
+            world_model, (StatefulMinGRUStack, SpatialSlotMinGRU)
+        )
         self._use_trace = use_trace
 
         tok_spec = in_spec.field("tokens", TensorSpec)
@@ -1015,7 +1021,9 @@ class WorldModelNode(Node):
         n_tok = tok_spec.shape[1]
         d_in_pa = tok_spec.shape[2]
         in_dtype = tok_spec.dtype
-        if use_trace and (not self._is_mingru or self._l != 1):
+        if use_trace and (
+            not isinstance(world_model, StatefulMinGRUStack) or self._l != 1
+        ):
             raise ValueError(
                 "use_trace requires StatefulMinGRUStack and chunk_size == 1"
             )
@@ -1023,7 +1031,7 @@ class WorldModelNode(Node):
             raise ValueError("use_trace and compile_model cannot be combined")
 
         if self._is_mingru:
-            assert isinstance(world_model, StatefulMinGRUStack)
+            assert isinstance(world_model, (StatefulMinGRUStack, SpatialSlotMinGRU))
             d_belief = world_model.d_model
             window = 1
             self._wm_fn: Any = (
@@ -1032,7 +1040,11 @@ class WorldModelNode(Node):
             self.b_state = _StateTuple(
                 world_model.init_state(1, device=self.device, dtype=in_dtype)
             )
-            self.traces = _TraceList(world_model.make_traces((1,)) if use_trace else ())
+            self.traces = _TraceList(
+                world_model.make_traces((1,))
+                if (use_trace and isinstance(world_model, StatefulMinGRUStack))
+                else ()
+            )
         else:
             assert isinstance(world_model, CausalWindowViT)
             d_belief = world_model.d_out
@@ -1307,7 +1319,7 @@ class SaccadePC(mujou.Network):
         vae: PatchVAE,
         pa_encoder: PAEncoder | None,
         pa_predictor: PAPredictor | None,
-        world_model: StatefulMinGRUStack | CausalWindowViT,
+        world_model: WorldModel,
         action_predictor: ActionPredictor,
         *,
         chunk_size: int,
@@ -1539,7 +1551,7 @@ class BPState:
     @classmethod
     def init(
         cls,
-        world_model: StatefulMinGRUStack | CausalWindowViT,
+        world_model: WorldModel,
         *,
         s_max: int = S_MAX,
         d_in_pa: int | None = None,
@@ -1549,13 +1561,19 @@ class BPState:
         device: Device = "cpu",
     ) -> BPState:
         dev = torch.device(device)
-        if isinstance(world_model, StatefulMinGRUStack):
+        if isinstance(world_model, (StatefulMinGRUStack, SpatialSlotMinGRU)):
             dt = world_model.first.gate.weight.dtype if dtype is None else dtype
             d_belief = world_model.d_model
             in_pa = world_model.d_in_pa if d_in_pa is None else d_in_pa
             window = 1
+            if use_trace and not isinstance(world_model, StatefulMinGRUStack):
+                raise ValueError("use_trace requires StatefulMinGRUStack")
             b_state = _StateTuple(world_model.init_state(1, device=dev, dtype=dt))
-            traces = _TraceList(world_model.make_traces((1,)) if use_trace else ())
+            traces = _TraceList(
+                world_model.make_traces((1,))
+                if (use_trace and isinstance(world_model, StatefulMinGRUStack))
+                else ()
+            )
         else:
             dt = world_model.in_proj.weight.dtype if dtype is None else dtype
             d_belief = world_model.d_out
@@ -1594,7 +1612,7 @@ def bp_chunk_step(
     vae: PatchVAE,
     pa_encoder: PAEncoder | None,
     pa_predictor: PAPredictor | None,
-    world_model: StatefulMinGRUStack | CausalWindowViT,
+    world_model: WorldModel,
     action_predictor: ActionPredictor,
     state: BPState,
     optimizers: Mapping[str, BoundOptimizer],
@@ -1754,7 +1772,7 @@ def bp_chunk_step(
         else:
             loss_wm = torch.zeros((), dtype=dt, device=dev)
     else:
-        if isinstance(world_model, StatefulMinGRUStack):
+        if isinstance(world_model, (StatefulMinGRUStack, SpatialSlotMinGRU)):
             with _autocast_ctx(dev, amp_bf16):
                 b_seq_raw, next_b_state = world_model(
                     e_seq[None],

@@ -8,6 +8,7 @@ Never imports ``exp.vision`` or ``torch.optim``.
 """
 
 import argparse
+import dataclasses
 import json
 import math
 from collections.abc import Sequence
@@ -23,7 +24,7 @@ from torch.nn import functional as F
 from exp.lib import ckpt
 from exp.lib.elbo import gauss_kl
 from exp.lib.metrics import PROBE_RIDGES, effective_rank
-from exp.lib.optim import adam
+from exp.lib.optim import StepAdamW, adam
 from exp.lib.png import tile, write_png
 from exp.lib.provenance import configure_determinism
 from exp.lib.rundir import write_json
@@ -31,6 +32,7 @@ from exp.saccade.compose import from_dict
 from exp.saccade.data import (
     SyntheticVideoSource,
     VideoFrameSource,
+    div2k_data_root,
     eval_clip_starts,
     open_video_source,
     tours_data_root,
@@ -51,9 +53,12 @@ from exp.saccade.schema import SaccadeConf
 from exp.saccade.stream import CUTOFF_RADIUS, OUT_SIZE, RETENTION_RADIUS
 from exp.saccade.vae import PatchVAE, build_vae, merge
 from exp.saccade.world_model import (
+    MEM_GRID,
     ActionPredictor,
     CausalWindowViT,
+    SpatialSlotMinGRU,
     StatefulMinGRUStack,
+    WorldModel,
     _init_window_vit,
 )
 
@@ -65,6 +70,7 @@ __all__ = [
     "S2EvalSet",
     "SaccadeModels",
     "SceneDecoder",
+    "SceneRidge",
     "TokenwiseRidge",
     "ZurichEvalSet",
     "apply_tokenwise_ridge",
@@ -74,6 +80,7 @@ __all__ = [
     "evaluate_checkpoint",
     "fit_glimpse_decoder",
     "fit_scene_decoder",
+    "fit_scene_ridge",
     "fit_tokenwise_ridge",
     "main",
     "posthoc_run",
@@ -85,6 +92,8 @@ _DECODER_LR = 3e-4
 _NEAR_THRESHOLD = 0.3
 _FAR_THRESHOLD = 0.5
 _MAX_PNG_SHOWN = 8
+_WARP_BATCH = 32
+_SCENE_RIDGES = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4)
 
 
 @dataclass
@@ -94,7 +103,7 @@ class SaccadeModels:
     vae: PatchVAE
     pa_encoder: PAEncoder | None
     pa_predictor: PAPredictor | None
-    world_model: StatefulMinGRUStack | CausalWindowViT
+    world_model: WorldModel
     action_predictor: ActionPredictor
 
     def modules(self) -> dict[str, nn.Module]:
@@ -152,7 +161,7 @@ def build_models(
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(s + 2)
-        wm: StatefulMinGRUStack | CausalWindowViT
+        wm: WorldModel
         if m.backbone == "mingru":
             wm = StatefulMinGRUStack(
                 d_in_pa=d_in_pa,
@@ -161,6 +170,21 @@ def build_models(
                 d_model=m.d_belief,
                 layers=m.wm_layers,
             )
+            slot_dim: int | None = None
+            mem_grid = MEM_GRID
+        elif m.backbone == "spatial_slot":
+            wm = SpatialSlotMinGRU(
+                d_in_pa=d_in_pa,
+                grid=PA_GRID,
+                entry_channels=m.wm_entry_channels,
+                mem_grid=m.wm_mem_grid,
+                d_slot=m.wm_d_slot,
+                slot_sigma=m.wm_slot_sigma,
+                entry_hidden=m.wm_entry_hidden,
+                layers=m.wm_layers,
+            )
+            slot_dim = m.wm_d_slot
+            mem_grid = m.wm_mem_grid
         else:
             wm = CausalWindowViT(
                 d_in_pa=d_in_pa,
@@ -173,6 +197,8 @@ def build_models(
                 window=m.wm_window,
             )
             _init_window_vit(wm, param=m.param)
+            slot_dim = None
+            mem_grid = MEM_GRID
         torch.manual_seed(s + 3)
         act_pred = ActionPredictor(
             d_belief=m.d_belief,
@@ -180,6 +206,8 @@ def build_models(
             heads=m.act_pred_heads,
             target_dim=d_in_pa,
             grid=PA_GRID,
+            mem_grid=mem_grid,
+            slot_dim=slot_dim,
         )
 
     return SaccadeModels(
@@ -198,25 +226,75 @@ def _warp_glimpses(
     out_size: int = OUT_SIZE[0],
     retention_radius: float = RETENTION_RADIUS,
     cutoff_radius: float = CUTOFF_RADIUS,
+    batch_size: int = _WARP_BATCH,
 ) -> Tensor:
-    """Warp ``frames_u8`` ``(N, 3, H, W)`` at ``actions`` ``(N, 2)`` into uint8 ``(N, 3, S, S)``."""
+    """Warp ``frames_u8`` ``(N, 3, H, W)`` at ``actions`` ``(N, 2)`` into uint8 ``(N, 3, S, S)``
+    in slices of at most ``batch_size`` frames to bound peak float32 memory."""
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     n, _, h, w = frames_u8.shape
-    frames_f = frames_u8.float() / 255.0
-    focus = action_to_focus(actions.float(), (w, h))
-    warped = focus_resize(
-        frames_f,
-        focus,
-        retention_radius=retention_radius,
-        cutoff_radius=cutoff_radius,
-        out_size=(out_size, out_size),
-        decay_rate=None,
-    )
-    return (warped * 255.0).round().clamp(0, 255).to(torch.uint8)
+    if n == 0:
+        return torch.empty((0, 3, out_size, out_size), dtype=torch.uint8)
+    chunks: list[Tensor] = []
+    for i in range(0, n, batch_size):
+        f_chunk = frames_u8[i : i + batch_size].to(dtype=torch.float32)
+        f_chunk.div_(255.0)
+        focus = action_to_focus(actions[i : i + batch_size].float(), (w, h))
+        warped = focus_resize(
+            f_chunk,
+            focus,
+            retention_radius=retention_radius,
+            cutoff_radius=cutoff_radius,
+            out_size=(out_size, out_size),
+            decay_rate=None,
+        )
+        chunks.append((warped * 255.0).round().clamp(0, 255).to(torch.uint8))
+    return torch.cat(chunks, dim=0)
+
+
+def _warp_indexed(
+    frames_u8: Tensor,
+    frame_indices: Tensor,
+    actions: Tensor,
+    *,
+    out_size: int = OUT_SIZE[0],
+    retention_radius: float = RETENTION_RADIUS,
+    cutoff_radius: float = CUTOFF_RADIUS,
+    batch_size: int = _WARP_BATCH,
+) -> Tensor:
+    """Warp ``frames_u8[frame_indices]`` at ``actions`` in slices of ``<= batch_size``."""
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    n = int(frame_indices.shape[0])
+    if n == 0:
+        return torch.empty((0, 3, out_size, out_size), dtype=torch.uint8)
+    chunks: list[Tensor] = []
+    for i in range(0, n, batch_size):
+        idx = frame_indices[i : i + batch_size]
+        chunks.append(
+            _warp_glimpses(
+                frames_u8[idx],
+                actions[i : i + batch_size],
+                out_size=out_size,
+                retention_radius=retention_radius,
+                cutoff_radius=cutoff_radius,
+                batch_size=batch_size,
+            )
+        )
+    return torch.cat(chunks, dim=0)
 
 
 def _squash_frames(frames: Tensor, *, size: int = OUT_SIZE[0]) -> Tensor:
     """Area-resize full ``(N, 3, H, W)`` frames to float ``[0, 1]`` ``(N, 3, size, size)``."""
     f = frames.float() / 255.0 if frames.dtype == torch.uint8 else frames.float()
+    if f.shape[-2:] == (size, size):
+        return f
+    return F.interpolate(f, size=(size, size), mode="area")
+
+
+def _squash_frames_double(frames: Tensor, *, size: int = OUT_SIZE[0]) -> Tensor:
+    """Area-resize ``(N, 3, H, W)`` frames to float64 ``[0, 1]`` ``(N, 3, size, size)``."""
+    f = frames.double() / 255.0 if frames.dtype == torch.uint8 else frames.double()
     if f.shape[-2:] == (size, size):
         return f
     return F.interpolate(f, size=(size, size), mode="area")
@@ -318,13 +396,13 @@ def _pa_sanity(
 
 
 def _run_wm_sequences(
-    wm: StatefulMinGRUStack | CausalWindowViT,
+    wm: WorldModel,
     e_seq: Tensor,
     a_seq: Tensor,
 ) -> tuple[Tensor, list[tuple[Tensor, ...]] | None]:
     """Run ``wm`` over ``(B, T, 64, d_in)`` with segment reset at ``t=0``.
 
-    For ``StatefulMinGRUStack``, also returns per-step recurrent states AFTER
+    For recurrent minGRU backbones, also returns per-step recurrent states AFTER
     each step ``t`` (so step ``t``'s input state is ``step_states[t - 1]``).
     """
     b, length = e_seq.shape[:2]
@@ -337,6 +415,18 @@ def _run_wm_sequences(
         step_states: list[tuple[Tensor, ...]] = []
         for t in range(length):
             bt, states = wm.step_forward(u_seq[:, t], states, reset=resets[:, t])
+            b_list.append(bt)
+            step_states.append(states)
+        return torch.stack(b_list, dim=1), step_states
+    if isinstance(wm, SpatialSlotMinGRU):
+        states = wm.init_state(b, device=e_seq.device, dtype=e_seq.dtype)
+        z_seq, w_seq = wm.encode_inputs(e_seq, a_seq)
+        b_list = []
+        step_states = []
+        for t in range(length):
+            bt, states = wm.step_forward(
+                (z_seq[:, t], w_seq[:, t]), states, reset=resets[:, t]
+            )
             b_list.append(bt)
             step_states.append(states)
         return torch.stack(b_list, dim=1), step_states
@@ -389,13 +479,10 @@ class S1EvalSet:
         a_ctx = torch.stack(
             [_scan_trajectory(policy, max_d, ctx_gen) for _ in range(n_f)], dim=0
         )  # (N_f, max_d, 2)
-        frames_rep = (
-            self.frames[:, None]
-            .expand(n_f, max_d, *self.frames.shape[1:])
-            .reshape(n_f * max_d, *self.frames.shape[1:])
-        )
-        o_ctx = _warp_glimpses(
-            frames_rep,
+        ctx_idx = torch.arange(n_f).repeat_interleave(max_d)
+        o_ctx = _warp_indexed(
+            self.frames,
+            ctx_idx,
             a_ctx.reshape(n_f * max_d, 2),
             out_size=self.out_size,
             retention_radius=self.retention_radius,
@@ -491,13 +578,10 @@ def build_s1_eval_set(
         torch.rand((n_frames, n_queries, 2), generator=gen, dtype=torch.float32) * 2.0
         - 1.0
     )
-    frames_rep = (
-        frames[:, None]
-        .expand(n_frames, n_queries, *frames.shape[1:])
-        .reshape(n_frames * n_queries, *frames.shape[1:])
-    )
-    o_q = _warp_glimpses(
-        frames_rep,
+    q_idx = torch.arange(n_frames).repeat_interleave(n_queries)
+    o_q = _warp_indexed(
+        frames,
+        q_idx,
         a_q.reshape(n_frames * n_queries, 2),
         out_size=out_size,
         retention_radius=retention_radius,
@@ -565,8 +649,22 @@ class S2EvalSet:
                 else step_states[t - 1]
             )
             reset = torch.full((n,), t == 0, dtype=torch.bool, device=e_ctx.device)
-            u_t = wm.encode_inputs(e_probe_t, a_probe_t)
-            b_t, _ = wm.step_forward(u_t, prev_states, reset=reset)
+            b_t, _ = wm.step_forward(
+                wm.encode_inputs(e_probe_t, a_probe_t), prev_states, reset=reset
+            )
+            return b_t
+        if isinstance(wm, SpatialSlotMinGRU):
+            assert step_states is not None
+            n = e_ctx.shape[0]
+            prev_states = (
+                wm.init_state(n, device=e_ctx.device, dtype=e_ctx.dtype)
+                if t == 0
+                else step_states[t - 1]
+            )
+            reset = torch.full((n,), t == 0, dtype=torch.bool, device=e_ctx.device)
+            b_t, _ = wm.step_forward(
+                wm.encode_inputs(e_probe_t, a_probe_t), prev_states, reset=reset
+            )
             return b_t
 
         # CausalWindowViT: replace step t in causal window [max(0, t-W+1)..t]
@@ -897,17 +995,14 @@ def build_s2_eval_set(
         - 1.0
     )
 
-    # Precompute spatial target glimpses.
-    sp_frames = torch.stack(
-        [clips[:, t] for t in valid_probes], dim=1
-    )  # (N_c, n_p, 3, H, W)
-    sp_frames_rep = (
-        sp_frames[:, :, None]
-        .expand(n_clips, n_p, q_spatial, *clips.shape[2:])
-        .reshape(n_clips * n_p * q_spatial, *clips.shape[2:])
-    )
-    spatial_obs = _warp_glimpses(
-        sp_frames_rep,
+    # Precompute spatial, probe, future, and simultaneous target glimpses without expanding 720p clips.
+    clips_flat = clips.reshape(n_clips * clip_len, *clips.shape[2:])
+    c_grid = torch.arange(n_clips, dtype=torch.long)[:, None, None]
+    p_t = torch.tensor(valid_probes, dtype=torch.long)[None, :, None]
+    sp_idx = (c_grid * clip_len + p_t).expand(n_clips, n_p, q_spatial).reshape(-1)
+    spatial_obs = _warp_indexed(
+        clips_flat,
+        sp_idx,
         spatial_actions.reshape(-1, 2),
         out_size=out_size,
         retention_radius=retention_radius,
@@ -915,38 +1010,39 @@ def build_s2_eval_set(
     ).reshape(n_clips, n_p, q_spatial, 3, out_size, out_size)
 
     # Precompute shared probe glimpses at t and future probe glimpses at min(t + d, L - 1).
-    probe_obs_t = _warp_glimpses(
-        sp_frames.reshape(n_clips * n_p, *clips.shape[2:]),
+    pr_idx = (c_grid[:, :, 0] * clip_len + p_t[:, :, 0]).reshape(-1)
+    probe_obs_t = _warp_indexed(
+        clips_flat,
+        pr_idx,
         probe_actions.reshape(-1, 2),
         out_size=out_size,
         retention_radius=retention_radius,
         cutoff_radius=cutoff_radius,
     ).reshape(n_clips, n_p, 3, out_size, out_size)
 
-    fut_frames_list: list[Tensor] = []
-    for t in valid_probes:
-        row = torch.stack(
-            [clips[:, min(t + d, clip_len - 1)] for d in valid_deltas], dim=1
-        )
-        fut_frames_list.append(row)
-    fut_frames = torch.stack(fut_frames_list, dim=1)  # (N_c, n_p, n_d, 3, H, W)
-
+    fut_t = torch.tensor(
+        [[min(t + d, clip_len - 1) for d in valid_deltas] for t in valid_probes],
+        dtype=torch.long,
+    )[None, :, :]
+    fut_idx = (c_grid * clip_len + fut_t).reshape(-1)
     probe_fut_actions = probe_actions[:, :, None, :].expand(n_clips, n_p, n_d, 2)
-    fixed_future_obs = _warp_glimpses(
-        fut_frames.reshape(n_clips * n_p * n_d, *clips.shape[2:]),
+    fixed_future_obs = _warp_indexed(
+        clips_flat,
+        fut_idx,
         probe_fut_actions.reshape(-1, 2),
         out_size=out_size,
         retention_radius=retention_radius,
         cutoff_radius=cutoff_radius,
     ).reshape(n_clips, n_p, n_d, 3, out_size, out_size)
 
-    sim_frames_rep = (
-        fut_frames[:, :, :, None]
-        .expand(n_clips, n_p, n_d, q_simul, *clips.shape[2:])
-        .reshape(n_clips * n_p * n_d * q_simul, *clips.shape[2:])
+    sim_idx = (
+        (c_grid[:, :, :, None] * clip_len + fut_t[:, :, :, None])
+        .expand(n_clips, n_p, n_d, q_simul)
+        .reshape(-1)
     )
-    simul_obs = _warp_glimpses(
-        sim_frames_rep,
+    simul_obs = _warp_indexed(
+        clips_flat,
+        sim_idx,
         simul_actions.reshape(-1, 2),
         out_size=out_size,
         retention_radius=retention_radius,
@@ -1193,6 +1289,7 @@ class SceneDecoder(nn.Module):
     def __init__(self, d_belief: int = 512, *, out_channels: int = 3) -> None:
         super().__init__()
         self.d_belief = d_belief
+        self.val_rel_internal: float | None = None
         self.embed = nn.Linear(d_belief, 128 * 4 * 4)
         self.unflatten = nn.Unflatten(1, (128, 4, 4))
         self.stages = nn.Sequential(
@@ -1208,6 +1305,40 @@ class SceneDecoder(nn.Module):
     def forward(self, b: Tensor) -> Tensor:
         x = self.unflatten(self.embed(b))
         return self.out(self.stages(x))
+
+
+def _split_clip_ids(
+    n_clips: int, *, val_frac: float, seed: int = EVAL_SEED + 30
+) -> tuple[Tensor, Tensor | None]:
+    """Split ``0..n_clips-1`` deterministically into ``(train_ids, val_ids)``."""
+    all_ids = torch.arange(n_clips, dtype=torch.long)
+    if n_clips < 10 or val_frac <= 0.0:
+        return all_ids, None
+    n_val = max(1, min(n_clips - 1, round(n_clips * val_frac)))
+    perm = torch.randperm(n_clips, generator=torch.Generator().manual_seed(seed))
+    return perm[n_val:], perm[:n_val]
+
+
+def _resolve_clip_ids(n_samples: int, n_clips: int, clip_ids: Tensor | None) -> Tensor:
+    """Validate or construct ``(n_samples,)`` clip indices into ``[0, n_clips)``."""
+    if clip_ids is None:
+        if n_samples != n_clips:
+            raise ValueError(
+                f"b_train ({n_samples}) and frames_train_u8 ({n_clips}) must have the "
+                "same length when clip_ids is None"
+            )
+        return torch.arange(n_clips, dtype=torch.long)
+    c_ids = clip_ids.detach().long().cpu()
+    if c_ids.shape != (n_samples,):
+        raise ValueError(
+            f"clip_ids must have shape ({n_samples},), got {tuple(c_ids.shape)}"
+        )
+    if n_samples > 0 and (int(c_ids.min()) < 0 or int(c_ids.max()) >= n_clips):
+        raise ValueError(
+            f"clip_ids values must lie in [0, {n_clips}), got "
+            f"[{int(c_ids.min())}, {int(c_ids.max())}]"
+        )
+    return c_ids
 
 
 def _fit_conv_decoder(
@@ -1249,7 +1380,9 @@ def fit_glimpse_decoder(
     seed: int = 0,
 ) -> GlimpseDecoder:
     """Fit ``GlimpseDecoder`` on frozen PA tokens ``e_train`` ``(N, 64, D)`` -> ``obs_train_u8``."""
-    dec = GlimpseDecoder(in_dim=e_train.shape[-1])
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        dec = GlimpseDecoder(in_dim=e_train.shape[-1])
     targets = obs_train_u8.float() / 255.0
     fitted = _fit_conv_decoder(
         dec, e_train.float(), targets, steps=steps, batch=batch, lr=lr, seed=seed
@@ -1265,25 +1398,126 @@ def fit_scene_decoder(
     steps: int = 1000,
     batch: int = 64,
     lr: float = _DECODER_LR,
+    weight_decay: float = 1e-2,
+    val_frac: float = 0.1,
+    clip_ids: Tensor | None = None,
+    out_size: int = OUT_SIZE[0],
     seed: int = 0,
+    split_seed: int = EVAL_SEED + 30,
 ) -> SceneDecoder:
-    """Fit ``SceneDecoder`` on frozen beliefs ``b_train`` ``(N, D)`` -> squash-resized ``frames_train_u8``."""
-    mean = b_train.float().mean(0, keepdim=True)
-    sd = max(float(b_train.float().var(0, unbiased=False).mean().sqrt()), 1e-12)
-    b_std = (b_train.float() - mean) / sd
-    targets = _squash_frames(frames_train_u8, size=OUT_SIZE[0])
-    dec = SceneDecoder(d_belief=b_train.shape[-1])
-    fitted = _fit_conv_decoder(
-        dec, b_std, targets, steps=steps, batch=batch, lr=lr, seed=seed
+    """Fit ``SceneDecoder`` on frozen beliefs ``b_train`` ``(N, D)`` -> squash-resized
+    ``frames_train_u8`` ``(N_clips, 3, H, W)`` with leak-free internal clip split,
+    ``StepAdamW`` weight decay, cosine schedule, and deep-cloned early stopping."""
+    if b_train.ndim != 2:
+        raise ValueError(f"b_train must be 2-D (N, D), got {tuple(b_train.shape)}")
+    if steps < 1 or batch < 1:
+        raise ValueError(f"steps and batch must be >= 1, got {steps}, {batch}")
+
+    n_samples, d_belief = b_train.shape
+    n_clips = int(frames_train_u8.shape[0])
+    c_ids = _resolve_clip_ids(n_samples, n_clips, clip_ids)
+    tr_clips, va_clips = _split_clip_ids(n_clips, val_frac=val_frac, seed=split_seed)
+    is_tr = torch.zeros(n_clips, dtype=torch.bool)
+    is_tr[tr_clips] = True
+    tr_mask = is_tr[c_ids]
+    va_mask = ~tr_mask
+    if not bool(tr_mask.any()):
+        tr_mask = torch.ones(n_samples, dtype=torch.bool)
+        va_mask = ~tr_mask
+        va_clips = None
+
+    dev = b_train.device
+    b_tr_raw = b_train[tr_mask].detach().float().cpu()
+    mean = b_tr_raw.mean(0, keepdim=True)
+    sd = max(float(b_tr_raw.var(0, unbiased=False).mean().sqrt()), 1e-12)
+    b_tr_std = ((b_tr_raw - mean) / sd).to(dev)
+    tr_c_ids = c_ids[tr_mask]
+
+    targets_all = _squash_frames(frames_train_u8, size=out_size).cpu()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        dec = SceneDecoder(d_belief=d_belief).to(dev)
+    params = list(dec.parameters())
+    warmup = min(100, steps // 10)
+    opt = StepAdamW(
+        lr=lr,
+        weight_decay=weight_decay,
+        warmup_steps=warmup,
+        decay="cosine",
+        decay_steps=steps,
+        clip=1.0,
+    ).bind(params)
+
+    has_val = va_clips is not None and bool(va_mask.any())
+    b_va_std = (
+        ((b_train[va_mask].detach().float().cpu() - mean) / sd).to(dev)
+        if has_val
+        else None
     )
-    assert isinstance(fitted, SceneDecoder)
-    fitted.register_buffer("_b_mean", mean.cpu(), persistent=False)
-    fitted.register_buffer("_b_sd", torch.tensor(sd), persistent=False)
-    return fitted
+    va_c_ids = c_ids[va_mask] if has_val else None
+    eval_every = max(1, min(max(50, steps // 30), max(1, steps // 4)))
+    best_val_mse = math.inf
+    best_state: dict[str, Tensor] | None = None
+
+    gen = torch.Generator().manual_seed(seed)
+    n_tr = b_tr_std.shape[0]
+    bs = min(batch, n_tr)
+    for step in range(1, steps + 1):
+        idx_cpu = torch.randint(n_tr, (bs,), generator=gen)
+        x_b = b_tr_std[idx_cpu.to(dev)]
+        y_b = targets_all[tr_c_ids[idx_cpu]].to(dev)
+        with torch.enable_grad():
+            pred = dec(x_b)
+            loss = (pred - y_b).square().mean()
+            grads = torch.autograd.grad(loss, params)
+        opt.step_(grads, 1.0)
+
+        if (
+            b_va_std is not None
+            and va_c_ids is not None
+            and (step % eval_every == 0 or step == steps)
+        ):
+            sq_sum = 0.0
+            n_elems = 0
+            with torch.no_grad():
+                for v0 in range(0, b_va_std.shape[0], 64):
+                    v_pred = dec(b_va_std[v0 : v0 + 64])
+                    v_tgt = targets_all[va_c_ids[v0 : v0 + 64]].to(dev)
+                    sq_sum += float((v_pred - v_tgt).square().double().sum())
+                    n_elems += v_tgt.numel()
+            val_mse = sq_sum / max(n_elems, 1)
+            if val_mse < best_val_mse:
+                best_val_mse = val_mse
+                best_state = {
+                    k: v.detach().clone() for k, v in dec.state_dict().items()
+                }
+
+    if best_state is not None:
+        dec.load_state_dict(best_state)
+    dec.register_buffer("_b_mean", mean.cpu(), persistent=False)
+    dec.register_buffer("_b_sd", torch.tensor(sd), persistent=False)
+
+    if b_va_std is not None and va_c_ids is not None and va_clips is not None:
+        with torch.no_grad():
+            va_preds = torch.cat(
+                [dec(c).clamp(0.0, 1.0).cpu() for c in b_va_std.split(64)], dim=0
+            )
+        va_tgts = targets_all[va_c_ids]
+        va_mse = float((va_preds - va_tgts).square().mean())
+        ref_mean = (
+            va_tgts.mean(0, keepdim=True) if len(va_clips) >= 2 else va_tgts.mean()
+        )
+        va_var = float((va_tgts - ref_mean).square().mean().clamp(min=1e-12))
+        dec.val_rel_internal = va_mse / va_var
+    return dec
 
 
 def _eval_scene_decoder(
-    dec: SceneDecoder, b_eval: Tensor, frames_eval_u8: Tensor
+    dec: SceneDecoder,
+    b_eval: Tensor,
+    frames_eval_u8: Tensor,
+    *,
+    out_size: int = OUT_SIZE[0],
 ) -> tuple[float, float, Tensor, Tensor]:
     mean = getattr(dec, "_b_mean", None)
     sd = getattr(dec, "_b_sd", None)
@@ -1292,7 +1526,189 @@ def _eval_scene_decoder(
         bf = (bf - mean.to(bf.device)) / sd.to(bf.device)
     with torch.no_grad():
         pred = torch.cat([dec(c).clamp(0.0, 1.0).cpu() for c in bf.split(64)], dim=0)
-    tgt = _squash_frames(frames_eval_u8, size=OUT_SIZE[0]).cpu()
+    tgt = _squash_frames(frames_eval_u8, size=out_size).cpu()
+    mse = float((pred - tgt).square().mean())
+    var_t = float((tgt - tgt.mean(0, keepdim=True)).square().mean().clamp(min=1e-12))
+    return mse, mse / var_t, tgt, pred
+
+
+@dataclass(frozen=True)
+class SceneRidge:
+    """Fitted float64 linear ridge map ``(N, D_belief) -> (N, 3, S, S)``."""
+
+    mean: Tensor  # (1, D) float64
+    std: Tensor  # (1, D) float64
+    weight: Tensor  # (D + 1, P) float64
+    alpha: float
+    out_shape: tuple[int, int, int] = (3, OUT_SIZE[0], OUT_SIZE[0])
+    val_rel_internal: float | None = None
+
+    def predict(self, b: Tensor, *, chunk_size: int = 256) -> Tensor:
+        """Apply fitted linear projection to ``b`` ``(N, D)`` -> ``(N, C, S, S)``."""
+        n = b.shape[0]
+        if n == 0:
+            return torch.empty((0, *self.out_shape), dtype=b.dtype, device=b.device)
+        preds: list[Tensor] = []
+        for i in range(0, n, chunk_size):
+            bd = b[i : i + chunk_size].detach().double().cpu()
+            z = (bd - self.mean) / self.std
+            ones = torch.ones((z.shape[0], 1), dtype=torch.float64)
+            aug = torch.cat([z, ones], dim=-1)
+            out = (aug @ self.weight).reshape(bd.shape[0], *self.out_shape)
+            preds.append(out.to(dtype=b.dtype, device=b.device))
+        return torch.cat(preds, dim=0)
+
+
+def _accumulate_scene_ridge(
+    b_sub: Tensor,
+    frames_u8: Tensor,
+    c_ids_sub: Tensor,
+    mean: Tensor,
+    std: Tensor,
+    *,
+    out_size: int,
+    chunk_size: int,
+) -> tuple[Tensor, Tensor]:
+    """Accumulate ``X_aug^T X_aug`` and ``X_aug^T Y`` in float64 chunks."""
+    d = b_sub.shape[1]
+    p_dim = 3 * out_size * out_size
+    xtx = torch.zeros((d + 1, d + 1), dtype=torch.float64)
+    xty = torch.zeros((d + 1, p_dim), dtype=torch.float64)
+    for i in range(0, b_sub.shape[0], chunk_size):
+        bd = b_sub[i : i + chunk_size].detach().double().cpu()
+        z = (bd - mean) / std
+        ones = torch.ones((z.shape[0], 1), dtype=torch.float64)
+        aug = torch.cat([z, ones], dim=-1)
+        y_raw = frames_u8[c_ids_sub[i : i + chunk_size]].cpu()
+        yf = _squash_frames_double(y_raw, size=out_size).reshape(z.shape[0], p_dim)
+        xtx += aug.T @ aug
+        xty += aug.T @ yf
+    return xtx, xty
+
+
+def fit_scene_ridge(
+    b_train: Tensor,
+    frames_train_u8: Tensor,
+    *,
+    alphas: Sequence[float] = _SCENE_RIDGES,
+    val_frac: float = 0.1,
+    clip_ids: Tensor | None = None,
+    out_size: int = OUT_SIZE[0],
+    split_seed: int = EVAL_SEED + 30,
+    chunk_size: int = 256,
+) -> SceneRidge:
+    """Fit closed-form float64 linear Ridge mapping ``b_train`` ``(N, D)`` ->
+    squash-resized ``frames_train_u8`` ``(N_clips, 3, H, W)``.
+
+    Selects ``alpha`` on the leak-free internal clip validation split (never
+    touching held-out eval data), then refits on all training clips.
+    """
+    if b_train.ndim != 2:
+        raise ValueError(f"b_train must be 2-D (N, D), got {tuple(b_train.shape)}")
+    alpha_list = list(alphas)
+    if not alpha_list:
+        raise ValueError("alphas must contain at least one penalty value")
+
+    n_samples, d = b_train.shape
+    n_clips = int(frames_train_u8.shape[0])
+    c_ids = _resolve_clip_ids(n_samples, n_clips, clip_ids)
+    tr_clips, va_clips = _split_clip_ids(n_clips, val_frac=val_frac, seed=split_seed)
+    is_tr = torch.zeros(n_clips, dtype=torch.bool)
+    is_tr[tr_clips] = True
+    tr_mask = is_tr[c_ids]
+    va_mask = ~tr_mask
+    if not bool(tr_mask.any()):
+        tr_mask = torch.ones(n_samples, dtype=torch.bool)
+        va_mask = ~tr_mask
+        va_clips = None
+
+    d1 = d + 1
+    eye = torch.eye(d1, dtype=torch.float64)
+    eye[-1, -1] = 0.0  # unpenalized intercept
+    best_alpha = alpha_list[0]
+    val_rel_internal: float | None = None
+
+    if va_clips is not None and bool(va_mask.any()) and len(alpha_list) > 1:
+        b_tr_d = b_train[tr_mask].detach().double().cpu()
+        mean_tr = b_tr_d.mean(0, keepdim=True)
+        std_tr = b_tr_d.std(0, unbiased=False, keepdim=True).clamp(min=1e-8)
+        xtx_tr, xty_tr = _accumulate_scene_ridge(
+            b_tr_d,
+            frames_train_u8,
+            c_ids[tr_mask],
+            mean_tr,
+            std_tr,
+            out_size=out_size,
+            chunk_size=chunk_size,
+        )
+        n_tr_rows = int(tr_mask.sum())
+        b_va_d = b_train[va_mask].detach().double().cpu()
+        c_va = c_ids[va_mask]
+        p_dim = 3 * out_size * out_size
+        best_err = math.inf
+        for alpha in alpha_list:
+            reg = (alpha * max(n_tr_rows, 1)) * eye
+            reg[-1, -1] = 1e-12
+            w = torch.linalg.solve(xtx_tr + reg, xty_tr)
+            sq_sum = 0.0
+            n_elems = 0
+            for i in range(0, b_va_d.shape[0], chunk_size):
+                bd = b_va_d[i : i + chunk_size]
+                z = (bd - mean_tr) / std_tr
+                aug = torch.cat(
+                    [z, torch.ones((z.shape[0], 1), dtype=torch.float64)], dim=-1
+                )
+                pred = aug @ w
+                yf = _squash_frames_double(
+                    frames_train_u8[c_va[i : i + chunk_size]].cpu(), size=out_size
+                ).reshape(z.shape[0], p_dim)
+                sq_sum += float((pred - yf).square().sum())
+                n_elems += yf.numel()
+            err = sq_sum / max(n_elems, 1)
+            if err < best_err:
+                best_err = err
+                best_alpha = alpha
+        y_va_all = _squash_frames_double(frames_train_u8[c_va].cpu(), size=out_size)
+        ref_mean = (
+            y_va_all.mean(0, keepdim=True) if len(va_clips) >= 2 else y_va_all.mean()
+        )
+        va_var = float((y_va_all - ref_mean).square().mean().clamp(min=1e-12))
+        val_rel_internal = best_err / va_var
+
+    b_all_d = b_train.detach().double().cpu()
+    mean_all = b_all_d.mean(0, keepdim=True)
+    std_all = b_all_d.std(0, unbiased=False, keepdim=True).clamp(min=1e-8)
+    xtx_all, xty_all = _accumulate_scene_ridge(
+        b_all_d,
+        frames_train_u8,
+        c_ids,
+        mean_all,
+        std_all,
+        out_size=out_size,
+        chunk_size=chunk_size,
+    )
+    reg_all = (best_alpha * max(n_samples, 1)) * eye
+    reg_all[-1, -1] = 1e-12
+    weight = torch.linalg.solve(xtx_all + reg_all, xty_all)
+    return SceneRidge(
+        mean=mean_all,
+        std=std_all,
+        weight=weight,
+        alpha=best_alpha,
+        out_shape=(3, out_size, out_size),
+        val_rel_internal=val_rel_internal,
+    )
+
+
+def _eval_scene_ridge(
+    ridge: SceneRidge,
+    b_eval: Tensor,
+    frames_eval_u8: Tensor,
+    *,
+    out_size: int = OUT_SIZE[0],
+) -> tuple[float, float, Tensor, Tensor]:
+    pred = ridge.predict(b_eval).clamp(0.0, 1.0).cpu()
+    tgt = _squash_frames(frames_eval_u8, size=out_size).cpu()
     mse = float((pred - tgt).square().mean())
     var_t = float((tgt - tgt.mean(0, keepdim=True)).square().mean().clamp(min=1e-12))
     return mse, mse / var_t, tgt, pred
@@ -1324,6 +1740,13 @@ def _open_sources_for_eval(
             seed=conf.seed + 999,
         )
         return tr, ev
+    if conf.data.source == "div2k":
+        data_root = (
+            div2k_data_root(conf.data.div2k.data_version) if root is None else root
+        )
+        tr_sources = [open_video_source(data_root, conf.data.div2k.train_split)]
+        ev_source = open_video_source(data_root, conf.data.div2k.valid_split)
+        return tr_sources, ev_source
     data_root = tours_data_root(conf.data.tours.data_version) if root is None else root
     held_out = conf.data.tours.held_out
     tr_names = train_videos(data_root, held_out=held_out)
@@ -1357,12 +1780,13 @@ def _collect_posthoc_samples(
     cutoff_radius: float,
     seed: int,
     ref_vae: PatchVAE | None = None,
+    depths: Sequence[int] | None = None,
     max_glimpses: int = 2048,
     clip_batch: int = 16,
 ) -> dict[str, Tensor]:
     """Roll out ``policy`` on ``n_clips`` clips from ``sources`` and collect
     multi-probe frozen ``(ActionPredictor -> y_q)``, ``(b_t, squash_frame_t)``,
-    and capped ``(e_ctx, o_ctx)`` glimpses without retaining full 480p clips."""
+    and capped ``(e_ctx, o_ctx)`` glimpses without retaining full 480p/720p clips."""
     read_len = 1 if static_frame else clip_len
     slots = [len(src) // read_len for src in sources]
     total_slots = sum(slots)
@@ -1384,6 +1808,15 @@ def _collect_posthoc_samples(
             break
 
     probe_ts = _probe_steps(clip_len)
+    d_list = (
+        sorted({int(d) for d in depths if 1 <= int(d) <= clip_len})
+        if depths is not None
+        else []
+    )
+    if depths is not None and not d_list:
+        d_list = [clip_len]
+    t_depth_indices = [d - 1 for d in d_list]
+
     dev = models.vae.log_sigma.device
     ctx_gen = torch.Generator().manual_seed(seed + 50)
     q_gen = torch.Generator().manual_seed(seed + 100)
@@ -1393,9 +1826,13 @@ def _collect_posthoc_samples(
     y_ref_list: list[Tensor] = []
     b_probe_list: list[Tensor] = []
     frame_probe_list: list[Tensor] = []
+    clip_id_probe_list: list[Tensor] = []
+    b_depth_list: list[Tensor] = []
+    frame_unique_list: list[Tensor] = []
     e_ctx_list: list[Tensor] = []
     o_ctx_list: list[Tensor] = []
     glimpses_kept = 0
+    clip_offset = 0
 
     for i, (src, take) in enumerate(zip(sources, takes, strict=True)):
         if take <= 0:
@@ -1407,21 +1844,34 @@ def _collect_posthoc_samples(
             indices = [f for s in batch_starts for f in range(s, s + read_len)]
             raw = src.read_slice(indices)  # (B * read_len, 3, H, W)
             n = len(batch_starts)
-            if static_frame:
-                clips = raw[:, None].expand(n, clip_len, *raw.shape[1:])
-            else:
-                clips = raw.reshape(n, clip_len, *raw.shape[1:])
 
             a_ctx = torch.stack(
                 [_scan_trajectory(policy, clip_len, ctx_gen) for _ in range(n)], dim=0
             )
-            o_ctx = _warp_glimpses(
-                clips.reshape(n * clip_len, *clips.shape[2:]),
-                a_ctx.reshape(n * clip_len, 2),
-                out_size=out_size,
-                retention_radius=retention_radius,
-                cutoff_radius=cutoff_radius,
-            ).reshape(n, clip_len, 3, out_size, out_size)
+            if static_frame:
+                ctx_idx = torch.arange(n, dtype=torch.long).repeat_interleave(clip_len)
+                o_ctx = _warp_indexed(
+                    raw,
+                    ctx_idx,
+                    a_ctx.reshape(n * clip_len, 2),
+                    out_size=out_size,
+                    retention_radius=retention_radius,
+                    cutoff_radius=cutoff_radius,
+                ).reshape(n, clip_len, 3, out_size, out_size)
+                raw_sq_f = _squash_frames(raw, size=out_size).cpu()
+                raw_sq_u8 = (raw_sq_f * 255.0).round().clamp(0, 255).to(torch.uint8)
+                frame_unique_list.append(raw_sq_u8)
+                clips_view: Tensor | None = None
+            else:
+                clips_view = raw.reshape(n, clip_len, *raw.shape[1:])
+                o_ctx = _warp_glimpses(
+                    clips_view.reshape(n * clip_len, *clips_view.shape[2:]),
+                    a_ctx.reshape(n * clip_len, 2),
+                    out_size=out_size,
+                    retention_radius=retention_radius,
+                    cutoff_radius=cutoff_radius,
+                ).reshape(n, clip_len, 3, out_size, out_size)
+                raw_sq_f = torch.empty(0)
 
             with torch.no_grad():
                 _, e_ctx_flat = _encode_stage12(
@@ -1438,8 +1888,13 @@ def _collect_posthoc_samples(
                         torch.rand((n, 2), generator=q_gen, dtype=torch.float32) * 2.0
                         - 1.0
                     )
+                    if static_frame:
+                        src_t_frames = raw
+                    else:
+                        assert clips_view is not None
+                        src_t_frames = clips_view[:, t]
                     o_q = _warp_glimpses(
-                        clips[:, t],
+                        src_t_frames,
                         a_q,
                         out_size=out_size,
                         retention_radius=retention_radius,
@@ -1462,10 +1917,19 @@ def _collect_posthoc_samples(
                     e_pred_list.append(e_pred_q.detach().cpu())
                     y_own_list.append(y_own_q.detach().cpu())
                     y_ref_list.append(y_ref_q.detach().cpu())
-                    b_probe_list.append(b_seq[:, t].detach().cpu())
-                    frame_probe_list.append(
-                        _squash_frames(clips[:, t], size=out_size).cpu()
-                    )
+                    if not d_list:
+                        b_probe_list.append(b_seq[:, t].detach().cpu())
+                        frame_probe_list.append(
+                            raw_sq_f
+                            if static_frame
+                            else _squash_frames(src_t_frames, size=out_size).cpu()
+                        )
+                        clip_id_probe_list.append(
+                            torch.arange(clip_offset, clip_offset + n, dtype=torch.long)
+                        )
+
+                if d_list:
+                    b_depth_list.append(b_seq[:, t_depth_indices].detach().cpu())
 
             if glimpses_kept < max_glimpses:
                 need = max_glimpses - glimpses_kept
@@ -1474,16 +1938,33 @@ def _collect_posthoc_samples(
                 e_ctx_list.append(e_flat)
                 o_ctx_list.append(o_flat)
                 glimpses_kept += int(e_flat.shape[0])
+            clip_offset += n
 
-    return {
+    out: dict[str, Tensor] = {
         "e_pred_q": torch.cat(e_pred_list, dim=0),
         "y_own_q": torch.cat(y_own_list, dim=0),
         "y_ref_q": torch.cat(y_ref_list, dim=0),
         "e_ctx": torch.cat(e_ctx_list, dim=0),
         "o_ctx": torch.cat(o_ctx_list, dim=0),
-        "b_final": torch.cat(b_probe_list, dim=0),
-        "frames_final": torch.cat(frame_probe_list, dim=0),
     }
+    if static_frame:
+        frames_unique = torch.cat(frame_unique_list, dim=0)
+        out["frames_unique"] = frames_unique
+    if d_list:
+        b_depths = torch.cat(b_depth_list, dim=0)
+        out["b_depths"] = b_depths
+        out["depths"] = torch.tensor(d_list, dtype=torch.long)
+        out["b_final"] = b_depths[:, -1]
+        if static_frame:
+            out["frames_final"] = out["frames_unique"].float() / 255.0
+            out["clip_ids_final"] = torch.arange(
+                out["frames_unique"].shape[0], dtype=torch.long
+            )
+    else:
+        out["b_final"] = torch.cat(b_probe_list, dim=0)
+        out["frames_final"] = torch.cat(frame_probe_list, dim=0)
+        out["clip_ids_final"] = torch.cat(clip_id_probe_list, dim=0)
+    return out
 
 
 @torch.no_grad()
@@ -1506,9 +1987,25 @@ def _save_glimpse_png(
     write_png(path, tile(grid))
 
 
+def _representative_indices(n: int, max_shown: int = _MAX_PNG_SHOWN) -> list[int]:
+    if n <= max_shown:
+        return list(range(n))
+    return [round(j * (n - 1) / (max_shown - 1)) for j in range(max_shown)]
+
+
 def _save_scene_png(path: Path, tgt: Tensor, pred: Tensor) -> None:
-    shown = min(_MAX_PNG_SHOWN, tgt.shape[0])
-    grid = torch.stack([tgt[:shown].cpu(), pred[:shown].cpu()], dim=0)
+    idx = _representative_indices(int(tgt.shape[0]))
+    grid = torch.stack([tgt[idx].cpu(), pred[idx].cpu()], dim=0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_png(path, tile(grid))
+
+
+def _save_scene_ctx_png(
+    path: Path, tgt: Tensor, preds_by_depth: Sequence[Tensor]
+) -> None:
+    idx = _representative_indices(int(tgt.shape[0]))
+    rows = [tgt[idx].cpu(), *(p[idx].cpu() for p in preds_by_depth)]
+    grid = torch.stack(rows, dim=0)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_png(path, tile(grid))
 
@@ -1545,10 +2042,19 @@ def evaluate_checkpoint(
     )
     clip_len = max(2, clip_len)
     read_len = 1 if is_s1 else clip_len
-    n_tr = min(256, sum(len(s) // read_len for s in train_sources))
-    n_ev = min(64, len(eval_source) // read_len)
+    n_tr = min(
+        conf.measure.posthoc_train_clips,
+        sum(len(s) // read_len for s in train_sources),
+    )
+    n_ev = min(conf.measure.posthoc_eval_clips, len(eval_source) // read_len)
     if n_tr < 1 or n_ev < 1:
         return row
+
+    depths = (
+        [d for d in conf.measure.eval_depths if 1 <= d <= clip_len] if is_s1 else None
+    )
+    if is_s1 and not depths:
+        depths = [clip_len]
 
     tr_data = _collect_posthoc_samples(
         models,
@@ -1563,6 +2069,7 @@ def evaluate_checkpoint(
         cutoff_radius=conf.data.cutoff_radius,
         seed=EVAL_SEED + 10,
         ref_vae=ref_vae,
+        depths=depths,
     )
     ev_data = _collect_posthoc_samples(
         models,
@@ -1577,6 +2084,7 @@ def evaluate_checkpoint(
         cutoff_radius=conf.data.cutoff_radius,
         seed=EVAL_SEED + 20,
         ref_vae=ref_vae,
+        depths=depths,
     )
 
     # 1. Fixed-target cross-prediction (ActionPredictor -> own VAE & ref VAE)
@@ -1632,20 +2140,110 @@ def evaluate_checkpoint(
         ev_data["o_ctx"],
     )
 
-    # 3. SceneDecoder (b_t -> squash-resized full frame)
-    s_dec = fit_scene_decoder(
-        tr_data["b_final"].to(dev),
-        tr_data["frames_final"],
-        steps=steps,
-        batch=batch,
-        seed=conf.seed + 4,
-    )
-    s_mse, s_rel, s_tgt, s_pred = _eval_scene_decoder(
-        s_dec, ev_data["b_final"].to(dev), ev_data["frames_final"]
-    )
-    row["scene_mse"] = s_mse
-    row["scene_val_rel"] = s_rel
-    _save_scene_png(out_dir / "scene_recon.png", s_tgt, s_pred)
+    # 3. SceneDecoder & SceneRidge (b_t -> squash-resized full frame)
+    if is_s1 and "b_depths" in tr_data:
+        d_list = [int(d) for d in ev_data["depths"].tolist()]
+        n_d = len(d_list)
+        frames_tr_unique = tr_data["frames_unique"]
+        frames_ev_unique = ev_data["frames_unique"]
+        n_tr_clips = int(frames_tr_unique.shape[0])
+        b_tr_all = tr_data["b_depths"].reshape(n_tr_clips * n_d, -1)
+        c_tr_all = torch.arange(n_tr_clips, dtype=torch.long).repeat_interleave(n_d)
+
+        s_dec = fit_scene_decoder(
+            b_tr_all.to(dev),
+            frames_tr_unique,
+            steps=steps,
+            batch=batch,
+            weight_decay=conf.measure.posthoc_weight_decay,
+            val_frac=conf.measure.posthoc_val_frac,
+            clip_ids=c_tr_all,
+            out_size=conf.data.out_size,
+            seed=conf.seed + 4,
+        )
+        s_ridge = fit_scene_ridge(
+            b_tr_all,
+            frames_tr_unique,
+            val_frac=conf.measure.posthoc_val_frac,
+            clip_ids=c_tr_all,
+            out_size=conf.data.out_size,
+        )
+
+        ctx_preds: list[Tensor] = []
+        s_mse, s_rel = 0.0, 0.0
+        sl_mse, sl_rel = 0.0, 0.0
+        s_tgt = torch.empty(0)
+        s_pred = torch.empty(0)
+        sl_tgt = torch.empty(0)
+        sl_pred = torch.empty(0)
+        for idx_d, d in enumerate(d_list):
+            b_ev_d = ev_data["b_depths"][:, idx_d]
+            s_mse, s_rel, s_tgt, s_pred = _eval_scene_decoder(
+                s_dec,
+                b_ev_d.to(dev),
+                frames_ev_unique,
+                out_size=conf.data.out_size,
+            )
+            sl_mse, sl_rel, sl_tgt, sl_pred = _eval_scene_ridge(
+                s_ridge,
+                b_ev_d,
+                frames_ev_unique,
+                out_size=conf.data.out_size,
+            )
+            row[f"scene_val_rel_t{d}"] = s_rel
+            row[f"scene_lin_val_rel_t{d}"] = sl_rel
+            ctx_preds.append(s_pred)
+
+        row["scene_mse"] = s_mse
+        row["scene_val_rel"] = s_rel
+        if s_dec.val_rel_internal is not None:
+            row["scene_val_rel_internal"] = s_dec.val_rel_internal
+        row["scene_lin_mse"] = sl_mse
+        row["scene_lin_val_rel"] = sl_rel
+        row["scene_lin_alpha"] = float(s_ridge.alpha)
+        _save_scene_png(out_dir / "scene_recon.png", s_tgt, s_pred)
+        _save_scene_png(out_dir / "scene_lin_recon.png", sl_tgt, sl_pred)
+        _save_scene_ctx_png(out_dir / "scene_ctx_recon.png", s_tgt, ctx_preds)
+    else:
+        s_dec = fit_scene_decoder(
+            tr_data["b_final"].to(dev),
+            tr_data["frames_final"],
+            steps=steps,
+            batch=batch,
+            weight_decay=conf.measure.posthoc_weight_decay,
+            val_frac=conf.measure.posthoc_val_frac,
+            clip_ids=tr_data["clip_ids_final"],
+            out_size=conf.data.out_size,
+            seed=conf.seed + 4,
+        )
+        s_ridge = fit_scene_ridge(
+            tr_data["b_final"],
+            tr_data["frames_final"],
+            val_frac=conf.measure.posthoc_val_frac,
+            clip_ids=tr_data["clip_ids_final"],
+            out_size=conf.data.out_size,
+        )
+        s_mse, s_rel, s_tgt, s_pred = _eval_scene_decoder(
+            s_dec,
+            ev_data["b_final"].to(dev),
+            ev_data["frames_final"],
+            out_size=conf.data.out_size,
+        )
+        sl_mse, sl_rel, sl_tgt, sl_pred = _eval_scene_ridge(
+            s_ridge,
+            ev_data["b_final"],
+            ev_data["frames_final"],
+            out_size=conf.data.out_size,
+        )
+        row["scene_mse"] = s_mse
+        row["scene_val_rel"] = s_rel
+        if s_dec.val_rel_internal is not None:
+            row["scene_val_rel_internal"] = s_dec.val_rel_internal
+        row["scene_lin_mse"] = sl_mse
+        row["scene_lin_val_rel"] = sl_rel
+        row["scene_lin_alpha"] = float(s_ridge.alpha)
+        _save_scene_png(out_dir / "scene_recon.png", s_tgt, s_pred)
+        _save_scene_png(out_dir / "scene_lin_recon.png", sl_tgt, sl_pred)
     return row
 
 
@@ -1665,6 +2263,20 @@ def _load_ref_vae(conf: SaccadeConf, ref_vae_ckpt: Path | None) -> PatchVAE | No
     return ref_vae
 
 
+def _resolve_ckpt_path(run_dir: Path, ckpt_arg: Path) -> Path:
+    """Resolve ``ckpt_arg`` as an explicit path, filename under ``run_dir/ckpt``, or stem."""
+    if ckpt_arg.is_file():
+        return ckpt_arg
+    in_ckpt = run_dir / "ckpt" / ckpt_arg
+    if in_ckpt.is_file():
+        return in_ckpt
+    if ckpt_arg.suffix != ".pt":
+        with_ext = run_dir / "ckpt" / f"{ckpt_arg}.pt"
+        if with_ext.is_file():
+            return with_ext
+    raise FileNotFoundError(f"checkpoint not found: {ckpt_arg}")
+
+
 def posthoc_run(
     run_dir: Path,
     *,
@@ -1672,12 +2284,15 @@ def posthoc_run(
     out: Path | None = None,
     ckpt_path: Path | None = None,
     ref_vae_ckpt: Path | None = None,
+    device: str | None = None,
     posthoc_steps: int | None = None,
     posthoc_batch: int | None = None,
 ) -> Path:
     """Evaluate checkpoints of ``run_dir`` into ``out`` (default ``run_dir / 'posthoc'``)."""
     cfg_raw = yaml.safe_load((run_dir / "config.yaml").read_text())
     conf = from_dict(cfg_raw)
+    if device is not None:
+        conf = dataclasses.replace(conf, device=device)
     configure_determinism(conf.device)
 
     out_dir = run_dir / "posthoc" if out is None else out
@@ -1691,7 +2306,7 @@ def posthoc_run(
     ref_vae = _load_ref_vae(conf, ref_path)
 
     if ckpt_path is not None:
-        ckpts = [ckpt_path]
+        ckpts = [_resolve_ckpt_path(run_dir, ckpt_path)]
     else:
         ckpts = sorted((run_dir / "ckpt").glob("*.pt"))
     if not ckpts:
@@ -1730,14 +2345,19 @@ def main(argv: Sequence[str] | None = None) -> Path:
     """CLI entry point: ``python -m exp.saccade.eval <run_dir> [...]``."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_dir", type=Path)
-    parser.add_argument("--root", type=Path, help="Prepared Walking Tours root")
+    parser.add_argument("--root", type=Path, help="Prepared dataset root")
     parser.add_argument(
         "--out", type=Path, help="Output directory (default: run_dir/posthoc)"
     )
-    parser.add_argument("--ckpt", type=Path, help="Evaluate a single checkpoint file")
+    parser.add_argument(
+        "--ckpt",
+        type=Path,
+        help="Evaluate a single checkpoint (path, filename, or stem under ckpt/)",
+    )
     parser.add_argument(
         "--ref-vae", type=Path, help="Frozen reference Stage-1 VAE ckpt"
     )
+    parser.add_argument("--device", type=str, help="Device override (e.g. cpu, cuda)")
     parser.add_argument("--fit-steps", type=int, help="Posthoc decoder training steps")
     parser.add_argument("--fit-batch", type=int, help="Posthoc decoder batch size")
     args = parser.parse_args(argv)
@@ -1747,6 +2367,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
         out=args.out,
         ckpt_path=args.ckpt,
         ref_vae_ckpt=args.ref_vae,
+        device=args.device,
         posthoc_steps=args.fit_steps,
         posthoc_batch=args.fit_batch,
     )

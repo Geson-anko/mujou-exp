@@ -46,7 +46,9 @@ from exp.saccade.vae import PatchVAE, build_vae, merge
 from exp.saccade.world_model import (
     ActionPredictor,
     CausalWindowViT,
+    SpatialSlotMinGRU,
     StatefulMinGRUStack,
+    WorldModel,
     wm_loss,
 )
 
@@ -62,7 +64,7 @@ def _build_small_models(
     PatchVAE,
     PAEncoder | None,
     PAPredictor | None,
-    StatefulMinGRUStack | CausalWindowViT,
+    WorldModel,
     ActionPredictor,
 ]:
     enc_width = TOKEN_DIM if no_pa else 64
@@ -84,13 +86,28 @@ def _build_small_models(
             pa_enc, pa_pred = pa_enc.to(dtype), pa_pred.to(dtype)
 
         torch.manual_seed(seed + 2)
-        wm: StatefulMinGRUStack | CausalWindowViT
+        wm: WorldModel
+        slot_dim: int | None = None
+        mem_grid = 4
         if backbone == "mingru":
             wm = StatefulMinGRUStack(
                 d_in_pa=enc_width,
                 grid=PA_GRID,
                 entry_channels=8,
                 d_model=d_belief,
+                layers=2,
+            ).to(dtype)
+        elif backbone == "spatial_slot":
+            mem_grid = 2
+            slot_dim = 8
+            wm = SpatialSlotMinGRU(
+                d_in_pa=enc_width,
+                grid=PA_GRID,
+                entry_channels=8,
+                mem_grid=mem_grid,
+                d_slot=slot_dim,
+                slot_sigma=0.4,
+                entry_hidden=16,
                 layers=2,
             ).to(dtype)
         elif backbone == "window_vit":
@@ -114,6 +131,8 @@ def _build_small_models(
             heads=2,
             target_dim=enc_width,
             grid=PA_GRID,
+            mem_grid=mem_grid,
+            slot_dim=slot_dim,
         ).to(dtype)
 
     return vae, pa_enc, pa_pred, wm, act_pred
@@ -237,7 +256,7 @@ def _assert_all_params_close(
 
 class TestExactBPEquivalence:
     @pytest.mark.parametrize("kind", ["rmsprop", "adamw"])
-    @pytest.mark.parametrize("backbone", ["mingru", "window_vit"])
+    @pytest.mark.parametrize("backbone", ["mingru", "spatial_slot", "window_vit"])
     @pytest.mark.parametrize("chunk_size", [4, 1])
     @pytest.mark.parametrize("no_pa", [False, True], ids=["pa", "no_pa"])
     def test_multi_chunk_matches_bp_to_machine_precision(
@@ -543,7 +562,7 @@ class TestStageIsolationAndLocality:
 
 
 class TestAsyncConvergenceAndPCDegeneration:
-    @pytest.mark.parametrize("backbone", ["mingru", "window_vit"])
+    @pytest.mark.parametrize("backbone", ["mingru", "spatial_slot", "window_vit"])
     def test_async_non_deadbeat_shuffled_schedule_converges(self, backbone: str):
         tau = default_tau()
         chunk_size = 3
@@ -589,7 +608,7 @@ class TestAsyncConvergenceAndPCDegeneration:
         ).sum()
         (want_g_pa,) = torch.autograd.grad(pa_energy, [h_ctx])
 
-        if isinstance(wm_m, StatefulMinGRUStack):
+        if isinstance(wm_m, (StatefulMinGRUStack, SpatialSlotMinGRU)):
             with torch.no_grad():
                 b_val, _ = wm_m(
                     e_full[None], chunk["a"][None], resets=chunk["reset"][None]
@@ -714,7 +733,12 @@ class TestAsyncConvergenceAndPCDegeneration:
 class TestStateDictResumeAndPrecision:
     @pytest.mark.parametrize(
         ("backbone", "chunk_size", "use_trace"),
-        [("mingru", 4, False), ("window_vit", 4, False), ("mingru", 1, True)],
+        [
+            ("mingru", 4, False),
+            ("spatial_slot", 4, False),
+            ("window_vit", 4, False),
+            ("mingru", 1, True),
+        ],
     )
     def test_bit_exact_state_dict_resume_across_chunk_boundaries(
         self, backbone: str, chunk_size: int, use_trace: bool
@@ -960,3 +984,59 @@ class TestStateDictResumeAndPrecision:
         for mod in (vae_c, enc_c, pred_c, wm_c, act_c):
             assert mod is not None
             assert not any("_orig_mod" in k for k in mod.state_dict())
+
+    def test_spatial_slot_rejects_use_trace_and_runs_bf16_pc_alm(self):
+        vae, enc, pred, wm, act = _build_small_models(
+            backbone="spatial_slot", seed=13, dtype=torch.float32
+        )
+        with pytest.raises(ValueError, match="use_trace"):
+            BPState.init(wm, s_max=4, use_trace=True)
+
+        tau = default_tau()
+        learn_interval = STEPS_PER_BATCH * tau.period
+        opts = make_optimizers(
+            vae=vae,
+            pa_encoder=enc,
+            pa_predictor=pred,
+            world_model=wm,
+            action_predictor=act,
+            time_scale=2.0 * (0.1 / learn_interval),
+        )
+        with pytest.raises(ValueError, match="use_trace"):
+            SaccadePC(
+                vae,
+                enc,
+                pred,
+                wm,
+                act,
+                chunk_size=1,
+                tau=tau,
+                optimizers=opts,
+                learn_interval=learn_interval,
+                use_trace=True,
+            )
+
+        net_bf = SaccadePC(
+            vae,
+            enc,
+            pred,
+            wm,
+            act,
+            chunk_size=2,
+            tau=tau,
+            optimizers=opts,
+            learn_interval=learn_interval,
+            precision="bf16",
+            compile_model=False,
+        )
+        chunks = _make_synthetic_chunks(2, 2, seed=64, dtype=torch.float32, s_max=4)
+        with mujou.run_manually(net_bf) as r_bf:
+            r_bf.step(tau.period)
+            for chunk in chunks:
+                r_bf.write({net_bf.prev: chunk})
+                for _ in range(STEPS_PER_BATCH):
+                    r_bf.step(tau.period)
+        assert net_bf.wm.r.dtype == torch.float32
+        assert net_bf.wm.ring.b.dtype == torch.float32
+        for s in net_bf.wm.b_state.tensors:
+            assert s.dtype == torch.float32 and torch.isfinite(s).all()

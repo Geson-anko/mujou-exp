@@ -11,8 +11,11 @@ from exp.saccade.vae import build_vae
 from exp.saccade.world_model import (
     BELIEF_DIM,
     PRED_WIDTH,
+    SLOT_DIM,
+    SLOT_MEM_GRID,
     ActionPredictor,
     CausalWindowViT,
+    SpatialSlotMinGRU,
     StatefulMinGRUStack,
     build_world_model,
     encode_lag,
@@ -76,6 +79,14 @@ class TestParameterCounts:
             + sum(p.numel() for p in act_nopa.parameters())
         )
         assert 7_000_000 <= total_nopa <= 7_600_000
+
+        # SpatialSlotMinGRU + slot-aligned ActionPredictor default budget.
+        wm_slot, act_slot = build_world_model("spatial_slot", seed=0)
+        assert isinstance(wm_slot, SpatialSlotMinGRU)
+        assert wm_slot.d_model == (SLOT_MEM_GRID**2) * SLOT_DIM
+        assert act_slot.slot_dim == SLOT_DIM
+        assert sum(p.numel() for p in wm_slot.parameters()) > 1_000_000
+        assert sum(p.numel() for p in act_slot.parameters()) < n_act
 
 
 class TestStatefulMinGRUStack:
@@ -268,6 +279,162 @@ class TestStatefulMinGRUStack:
                 assert torch.equal(a_g, b_g)
 
 
+class TestSpatialSlotMinGRU:
+    @pytest.mark.parametrize("zero_s0", [True, False], ids=["s0=0", "s0!=0"])
+    def test_scan_matches_step_by_step_with_mid_chunk_resets_float64(
+        self, zero_s0: bool
+    ):
+        torch.manual_seed(0)
+        wm = SpatialSlotMinGRU(
+            d_in_pa=16,
+            grid=4,
+            entry_channels=8,
+            mem_grid=2,
+            d_slot=6,
+            slot_sigma=0.4,
+            entry_hidden=12,
+            layers=4,
+        ).double()
+        b, length = 3, 7
+        e_seq = torch.randn(b, length, 16, 16, dtype=torch.float64, requires_grad=True)
+        a_seq = (
+            torch.rand(b, length, 2, dtype=torch.float64) * 2.0 - 1.0
+        ).requires_grad_()
+        if zero_s0:
+            states = tuple(
+                torch.zeros(b, 4, 6, dtype=torch.float64, requires_grad=True)
+                for _ in range(4)
+            )
+        else:
+            states = tuple(
+                torch.randn(b, 4, 6, dtype=torch.float64, requires_grad=True)
+                for _ in range(4)
+            )
+        resets = torch.tensor(
+            [
+                [False, False, True, False, False, True, False],
+                [True, False, False, True, False, False, False],
+                [False, False, False, False, False, False, True],
+            ]
+        )
+
+        b_scan, next_scan = wm(e_seq, a_seq, states, resets)
+
+        z_in, w = wm.encode_inputs(e_seq, a_seq)
+        cur = states
+        outs: list[Tensor] = []
+        for t in range(length):
+            bt, cur = wm.step_forward((z_in[:, t], w[:, t]), cur, reset=resets[:, t])
+            outs.append(bt)
+        b_ref = torch.stack(outs, dim=1)
+        next_ref = cur
+
+        torch.testing.assert_close(b_scan, b_ref, rtol=0, atol=1e-12)
+        for s_g, s_w in zip(next_scan, next_ref, strict=True):
+            torch.testing.assert_close(s_g, s_w, rtol=0, atol=1e-12)
+
+        w_out = torch.randn_like(b_scan)
+        w_next = [torch.randn_like(s) for s in next_scan]
+        loss_scan = (b_scan * w_out).sum() + sum(
+            (s * w_t).sum() for s, w_t in zip(next_scan, w_next, strict=True)
+        )
+        loss_ref = (b_ref * w_out).sum() + sum(
+            (s * w_t).sum() for s, w_t in zip(next_ref, w_next, strict=True)
+        )
+
+        wrt = [e_seq, a_seq, *states, *wm.parameters()]
+        g_scan = torch.autograd.grad(loss_scan, wrt)
+        g_ref = torch.autograd.grad(loss_ref, wrt)
+        for ga, gb in zip(g_scan, g_ref, strict=True):
+            torch.testing.assert_close(ga, gb, rtol=0, atol=1e-12)
+
+    def test_slot_centers_and_localization_invariance_float64(self):
+        wm = SpatialSlotMinGRU(
+            d_in_pa=16,
+            grid=4,
+            entry_channels=8,
+            mem_grid=4,
+            d_slot=8,
+            slot_sigma=0.05,
+            entry_hidden=12,
+            layers=3,
+        ).double()
+        # Check exact 4x4 row-major centers {-0.75, -0.25, 0.25, 0.75}^2.
+        expected_c0 = torch.tensor([-0.75, -0.75], dtype=torch.float64)
+        expected_c15 = torch.tensor([0.75, 0.75], dtype=torch.float64)
+        torch.testing.assert_close(
+            wm.slot_centers[0].double(), expected_c0, rtol=0, atol=1e-12
+        )
+        torch.testing.assert_close(
+            wm.slot_centers[15].double(), expected_c15, rtol=0, atol=1e-12
+        )
+
+        # Gaze focused exactly on slot 0 (-0.75, -0.75): w[0] == 1, w[15] ~ 0.
+        torch.manual_seed(3)
+        e_seq = torch.randn(1, 3, 16, 16, dtype=torch.float64)
+        a_seq = expected_c0.view(1, 1, 2).expand(1, 3, 2).clone()
+        _, w = wm.encode_inputs(e_seq, a_seq)
+        assert float(w[0, 0, 0, 0]) == pytest.approx(1.0, abs=1e-12)
+        dist2_15 = float((expected_c0 - expected_c15).square().sum())
+        want_w15 = math.exp(-dist2_15 / (2.0 * 0.05 * 0.05))
+        assert float(w[0, 0, 15, 0]) == pytest.approx(want_w15, abs=1e-12)
+        assert float(w[0, 0, 15, 0]) < 1e-100
+
+        # Non-zero initial state in distant slot 15 must be preserved when w_15 -> 0
+        # (output b_15 equals the sum of preserved per-layer residual states).
+        states = tuple(torch.randn(1, 16, 8, dtype=torch.float64) for _ in range(3))
+        b_out, next_states = wm(e_seq, a_seq, states)
+        b_slots = b_out.reshape(1, 3, 16, 8)
+        expected_b15 = sum(s[:, 15, :] for s in states)
+        assert isinstance(expected_b15, Tensor)
+        torch.testing.assert_close(
+            b_slots[:, :, 15, :],
+            expected_b15[:, None, :].expand(1, 3, 8),
+            rtol=0,
+            atol=1e-12,
+        )
+        for s_in, s_out in zip(states, next_states, strict=True):
+            torch.testing.assert_close(
+                s_out[:, 15, :], s_in[:, 15, :], rtol=0, atol=1e-12
+            )
+
+        # Perturbing e_seq changes slot 0 but leaves distant slot 15 invariant.
+        e_pert = e_seq + 10.0
+        b_pert, _ = wm(e_pert, a_seq, states)
+        b_pert_slots = b_pert.reshape(1, 3, 16, 8)
+        assert (b_pert_slots[:, :, 0, :] - b_slots[:, :, 0, :]).abs().max() > 1e-3
+        torch.testing.assert_close(
+            b_pert_slots[:, :, 15, :], b_slots[:, :, 15, :], rtol=0, atol=1e-12
+        )
+
+    def test_slot_emb_initialized_and_bf16_autocast_runs_cleanly(self):
+        torch.manual_seed(4)
+        wm = SpatialSlotMinGRU(
+            d_in_pa=16,
+            grid=4,
+            entry_channels=8,
+            mem_grid=2,
+            d_slot=16,
+            entry_hidden=16,
+            layers=2,
+        )
+        assert torch.isfinite(wm.slot_emb).all()
+        assert float(wm.slot_emb.detach().std()) > 0.005
+
+        e_seq = torch.randn(2, 3, 16, 16, dtype=torch.float32)
+        a_seq = torch.rand(2, 3, 2, dtype=torch.float32) * 2.0 - 1.0
+        states = wm.init_state(2, dtype=torch.float32)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            b_seq, next_states = wm(e_seq, a_seq, states)
+        assert torch.isfinite(b_seq).all()
+        loss = b_seq.float().square().mean() + sum(
+            s.float().square().mean() for s in next_states
+        )
+        loss.backward()
+        for p in wm.parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all()
+
+
 class TestCausalWindowViT:
     def test_causality_and_segment_isolation_float64(self):
         torch.manual_seed(1)
@@ -365,8 +532,34 @@ class TestActionPredictor:
         # Init std checks: LeCun on out, INIT_STD * (512/256)**-0.5 on mem_proj.
         out_std = 1.0 / math.sqrt(PRED_WIDTH)
         mem_std = INIT_STD * ((BELIEF_DIM / 256.0) ** -0.5)
-        assert 0.8 * out_std < float(pred.out.weight.std()) < 1.2 * out_std
-        assert 0.8 * mem_std < float(pred.mem_proj.weight.std()) < 1.2 * mem_std
+        assert 0.8 * out_std < float(pred.out.weight.detach().std()) < 1.2 * out_std
+        assert (
+            0.8 * mem_std < float(pred.mem_proj.weight.detach().std()) < 1.2 * mem_std
+        )
+
+    def test_slot_mode_shape_init_scaling_and_validation(self):
+        torch.manual_seed(0)
+        pred = ActionPredictor(
+            d_belief=16 * 128,
+            width=PRED_WIDTH,
+            target_dim=ENC_WIDTH,
+            mem_grid=4,
+            slot_dim=128,
+        )
+        assert pred.mem_proj.weight.shape == (PRED_WIDTH, 128)
+        b = torch.randn(3, 16 * 128)
+        a_q = torch.rand(3, 2) * 2.0 - 1.0
+        dt = torch.tensor([0, 2, -4])
+        out = pred(b, a_q, dt)
+        assert out.shape == (3, 64, ENC_WIDTH)
+
+        mem_std = INIT_STD * ((128 / 64.0) ** -0.5)
+        assert (
+            0.8 * mem_std < float(pred.mem_proj.weight.detach().std()) < 1.2 * mem_std
+        )
+
+        with pytest.raises(ValueError, match="mem_slots"):
+            ActionPredictor(d_belief=512, mem_grid=4, slot_dim=64)
 
     def test_wm_loss_detaches_target_and_masks_invalid_rows(self):
         pred = torch.randn(4, 64, 16, dtype=torch.float64, requires_grad=True)

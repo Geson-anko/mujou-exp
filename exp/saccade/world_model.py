@@ -36,11 +36,15 @@ __all__ = [
     "ACTION_DIM",
     "BELIEF_DIM",
     "ENTRY_CHANNELS",
+    "ENTRY_HIDDEN",
     "LAG_DIM",
     "MEM_GRID",
     "MINGRU_LAYERS",
     "PRED_HEADS",
     "PRED_WIDTH",
+    "SLOT_DIM",
+    "SLOT_MEM_GRID",
+    "SLOT_SIGMA",
     "VIT_BLOCKS",
     "VIT_HEADS",
     "VIT_WIDTH",
@@ -48,7 +52,10 @@ __all__ = [
     "ActionPredictor",
     "CausalWindowViT",
     "CrossAttentionBlock",
+    "RecurrentWorldModel",
+    "SpatialSlotMinGRU",
     "StatefulMinGRUStack",
+    "WorldModel",
     "build_world_model",
     "compress_entry",
     "encode_lag",
@@ -59,6 +66,10 @@ ENTRY_CHANNELS = 128
 ACTION_DIM = 2
 BELIEF_DIM = 512
 MINGRU_LAYERS = 4
+SLOT_MEM_GRID = 4
+SLOT_DIM = 64
+SLOT_SIGMA = 0.4
+ENTRY_HIDDEN = 512
 VIT_WIDTH = ENC_WIDTH  # 384
 VIT_HEADS = ENC_HEADS  # 6
 VIT_BLOCKS = 2
@@ -68,6 +79,7 @@ PRED_HEADS = 4
 MEM_GRID = 4
 LAG_DIM = 64
 _WM_BASE_WIDTH = 256
+_SLOT_BASE_WIDTH = 64
 
 
 def compress_entry(
@@ -331,6 +343,208 @@ class StatefulMinGRUStack(nn.Module):
         return b_t, next_states, grads
 
 
+class SpatialSlotMinGRU(nn.Module):
+    """Spatially slotted residual minGRU world model with gaze-localized
+    Gaussian write weights and exact reset-aware ``linear_scan``.
+    """
+
+    def __init__(
+        self,
+        *,
+        d_in_pa: int = ENC_WIDTH,
+        grid: int = PA_GRID,
+        entry_channels: int = ENTRY_CHANNELS,
+        action_dim: int = ACTION_DIM,
+        mem_grid: int = SLOT_MEM_GRID,
+        d_slot: int = SLOT_DIM,
+        slot_sigma: float = SLOT_SIGMA,
+        entry_hidden: int = ENTRY_HIDDEN,
+        layers: int = MINGRU_LAYERS,
+    ) -> None:
+        super().__init__()
+        if layers < 1:
+            raise ValueError(f"SpatialSlotMinGRU requires >= 1 layer, got {layers}")
+        if grid <= 0 or grid % 2 != 0:
+            raise ValueError(f"grid must be a positive even integer, got {grid}")
+        if mem_grid < 1 or d_slot < 1 or entry_hidden < 1:
+            raise ValueError(
+                f"mem_grid, d_slot, and entry_hidden must be >= 1, got "
+                f"{(mem_grid, d_slot, entry_hidden)}"
+            )
+        if not (0.0 < slot_sigma < math.inf):
+            raise ValueError(f"slot_sigma must be finite and > 0, got {slot_sigma!r}")
+        if action_dim != ACTION_DIM:
+            raise ValueError(f"action_dim must be {ACTION_DIM}, got {action_dim}")
+
+        self.d_in_pa = d_in_pa
+        self.grid = grid
+        self.mem_grid = mem_grid
+        self.num_slots = mem_grid * mem_grid
+        self.d_slot = d_slot
+        self.d_model = self.num_slots * d_slot
+        self.slot_sigma = float(slot_sigma)
+        self.entry_hidden = entry_hidden
+        self.layers = layers
+
+        ys, xs = torch.meshgrid(
+            torch.arange(mem_grid, dtype=torch.float32),
+            torch.arange(mem_grid, dtype=torch.float32),
+            indexing="ij",
+        )
+        cx = -1.0 + (2.0 * xs + 1.0) / mem_grid
+        cy = -1.0 + (2.0 * ys + 1.0) / mem_grid
+        centers = torch.stack([cx, cy], dim=-1).reshape(self.num_slots, ACTION_DIM)
+        self.register_buffer("slot_centers", centers, persistent=False)
+        self.slot_centers: Tensor
+
+        d_entry = entry_channels * (grid // 2) * (grid // 2) + action_dim
+        self.entry_conv = nn.Conv2d(d_in_pa, entry_channels, kernel_size=2, stride=2)
+        self.entry_fc = nn.Linear(d_entry, entry_hidden)
+        self.slot_mix = nn.Linear(entry_hidden + 2 * action_dim, d_slot)
+        self.slot_emb = nn.Parameter(torch.empty(1, 1, self.num_slots, d_slot))
+        with torch.no_grad():
+            nn.init.trunc_normal_(
+                self.slot_emb, std=INIT_STD, a=-2 * INIT_STD, b=2 * INIT_STD
+            )
+
+        self.first = MinGRU(d_slot, d_slot)
+        self.rest = nn.ModuleList([ResidualMinGRU(d_slot) for _ in range(layers - 1)])
+
+    def init_state(
+        self,
+        batch_size: int = 1,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[Tensor, ...]:
+        """Return zero recurrent state tuple of length ``layers`` each ``(batch_size, M, d_slot)``."""
+        ref = self.first.gate.weight
+        dev = ref.device if device is None else torch.device(device)
+        dt = ref.dtype if dtype is None else dtype
+        return tuple(
+            torch.zeros(batch_size, self.num_slots, self.d_slot, device=dev, dtype=dt)
+            for _ in range(self.layers)
+        )
+
+    def encode_inputs(self, e_seq: Tensor, a_seq: Tensor) -> tuple[Tensor, Tensor]:
+        """Compress spatial tokens, route per-slot relative features, and compute
+        gaze-localized Gaussian write weights ``(z_in, w)``."""
+        u_t = compress_entry(self.entry_conv, e_seq, a_seq, self.grid)
+        u_hid = F.gelu(self.entry_fc(u_t))
+        centers = self.slot_centers.to(dtype=a_seq.dtype, device=a_seq.device)
+        rel_pos = a_seq[..., None, :] - centers
+        w = torch.exp(
+            -rel_pos.square().sum(dim=-1, keepdim=True)
+            / (2.0 * self.slot_sigma * self.slot_sigma)
+        )
+
+        lead = u_hid.shape[:-1]
+        u_hid_exp = u_hid[..., None, :].expand(*lead, self.num_slots, self.entry_hidden)
+        centers_exp = centers.to(dtype=u_hid.dtype).expand(
+            *lead, self.num_slots, ACTION_DIM
+        )
+        slot_in = torch.cat(
+            [u_hid_exp, rel_pos.to(dtype=u_hid.dtype), centers_exp], dim=-1
+        )
+        emb = self.slot_emb.to(dtype=u_hid.dtype).reshape(
+            *([1] * len(lead)), self.num_slots, self.d_slot
+        )
+        z_in = F.gelu(self.slot_mix(slot_in)) + emb
+        return z_in, w
+
+    def scan(
+        self,
+        z_in: Tensor,
+        w: Tensor,
+        states: tuple[Tensor, ...] | None = None,
+        resets: Tensor | None = None,
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
+        """Run exact reset-aware per-slot ``linear_scan`` over ``z_in`` ``(B, T, M, d_slot)``."""
+        if z_in.ndim != 4 or w.ndim != 4:
+            raise ValueError(
+                f"scan expects 4-D (B, T, M, D) inputs, got {tuple(z_in.shape)} and {tuple(w.shape)}"
+            )
+        b, length, num_slots, _ = z_in.shape
+        if length < 1 or num_slots != self.num_slots:
+            raise ValueError(
+                f"expected length >= 1 and {self.num_slots} slots, got shape {tuple(z_in.shape)}"
+            )
+        state_dtype = torch.promote_types(z_in.dtype, w.dtype)
+        if states is None:
+            states = tuple(
+                z_in.new_zeros(b, self.num_slots, self.d_slot, dtype=state_dtype)
+                for _ in range(self.layers)
+            )
+        elif len(states) != self.layers:
+            raise ValueError(f"expected {self.layers} states, got {len(states)}")
+
+        z_seq = z_in.permute(0, 2, 1, 3)
+        w_seq = w.permute(0, 2, 1, 3)
+        res_mask = None if resets is None else resets[:, None, :, None]
+
+        g0 = w_seq * torch.sigmoid(self.first.gate(z_seq))
+        c0 = self.first.candidate(z_seq)
+        a0 = 1.0 - g0 if res_mask is None else torch.where(res_mask, 0.0, 1.0 - g0)
+        y = linear_scan(a0, g0 * c0, states[0])
+        next_states: list[Tensor] = [y[:, :, -1, :]]
+
+        for layer, h0 in zip(self.rest, states[1:], strict=True):
+            assert isinstance(layer, ResidualMinGRU)
+            z_l = F.gelu(y)
+            g_l = w_seq * torch.sigmoid(layer.cell.gate(z_l))
+            c_l = layer.cell.candidate(z_l)
+            a_l = (
+                1.0 - g_l if res_mask is None else torch.where(res_mask, 0.0, 1.0 - g_l)
+            )
+            h_l = linear_scan(a_l, g_l * c_l, h0)
+            y = y + h_l
+            next_states.append(h_l[:, :, -1, :])
+
+        b_seq = y.permute(0, 2, 1, 3).reshape(b, length, self.d_model)
+        return b_seq, tuple(next_states)
+
+    @override
+    def forward(
+        self,
+        e_seq: Tensor,
+        a_seq: Tensor,
+        states: tuple[Tensor, ...] | None = None,
+        resets: Tensor | None = None,
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
+        z_in, w = self.encode_inputs(e_seq, a_seq)
+        return self.scan(z_in, w, states, resets)
+
+    def step_forward(
+        self,
+        step_in: tuple[Tensor, Tensor],
+        states: tuple[Tensor, ...],
+        reset: Tensor | None = None,
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
+        """Explicit single-step slot cell forward with optional pre-step ``reset``."""
+        if len(states) != self.layers:
+            raise ValueError(f"expected {self.layers} states, got {len(states)}")
+        z_t, w_t = step_in
+        if reset is not None:
+            states = tuple(torch.where(reset[:, None, None], 0.0, s) for s in states)
+
+        g0 = w_t * torch.sigmoid(self.first.gate(z_t))
+        c0 = self.first.candidate(z_t)
+        s0 = (1.0 - g0) * states[0] + g0 * c0
+        y = s0
+        next_states: list[Tensor] = [s0]
+
+        for layer, h_prev in zip(self.rest, states[1:], strict=True):
+            assert isinstance(layer, ResidualMinGRU)
+            z_l = F.gelu(y)
+            g_l = w_t * torch.sigmoid(layer.cell.gate(z_l))
+            c_l = layer.cell.candidate(z_l)
+            h_l = (1.0 - g_l) * h_prev + g_l * c_l
+            y = y + h_l
+            next_states.append(h_l)
+
+        return y.reshape(y.shape[0], self.d_model), tuple(next_states)
+
+
 class CausalWindowViT(nn.Module):
     """Control World Model: 2-layer causal window ``HybridNorm`` ViT (``W=16``)
     with window-local positional encodings and strict segment isolation.
@@ -540,6 +754,7 @@ class ActionPredictor(nn.Module):
         target_dim: int = ENC_WIDTH,
         grid: int = PA_GRID,
         mem_grid: int = MEM_GRID,
+        slot_dim: int | None = None,
         lag_dim: int = LAG_DIM,
         action_dim: int = ACTION_DIM,
     ) -> None:
@@ -548,10 +763,21 @@ class ActionPredictor(nn.Module):
         self.width = width
         self.target_dim = target_dim
         self.mem_slots = mem_grid * mem_grid
+        self.slot_dim = slot_dim
         self.num_queries = grid * grid
         self.lag_dim = lag_dim
 
-        self.mem_proj = nn.Linear(d_belief, self.mem_slots * width)
+        if slot_dim is not None:
+            if slot_dim < 1:
+                raise ValueError(f"slot_dim must be >= 1, got {slot_dim}")
+            if d_belief != self.mem_slots * slot_dim:
+                raise ValueError(
+                    f"d_belief ({d_belief}) must equal mem_slots * slot_dim "
+                    f"({self.mem_slots} * {slot_dim} = {self.mem_slots * slot_dim})"
+                )
+            self.mem_proj = nn.Linear(slot_dim, width)
+        else:
+            self.mem_proj = nn.Linear(d_belief, self.mem_slots * width)
         self.register_buffer(
             "mem_pos", sincos_2d((mem_grid, mem_grid), width), persistent=False
         )
@@ -574,7 +800,10 @@ class ActionPredictor(nn.Module):
         self._init_weights()
 
     def _init_weights(self) -> None:
-        k_wm = self.d_belief / _WM_BASE_WIDTH
+        if self.slot_dim is not None:
+            k_wm = self.slot_dim / _SLOT_BASE_WIDTH
+        else:
+            k_wm = self.d_belief / _WM_BASE_WIDTH
         with torch.no_grad():
             for mod in self.modules():
                 if isinstance(mod, nn.Linear):
@@ -600,7 +829,10 @@ class ActionPredictor(nn.Module):
     @override
     def forward(self, b: Tensor, a_q: Tensor, delta_t: Tensor) -> Tensor:
         n = b.shape[0]
-        mem = self.mem_proj(b).reshape(n, self.mem_slots, self.width)
+        if self.slot_dim is not None:
+            mem = self.mem_proj(b.reshape(n, self.mem_slots, self.slot_dim))
+        else:
+            mem = self.mem_proj(b).reshape(n, self.mem_slots, self.width)
         mem = mem + self.mem_pos.to(mem.dtype)
         lag_emb = sincos_1d(encode_lag(delta_t), self.lag_dim).to(
             dtype=b.dtype, device=b.device
@@ -633,31 +865,71 @@ def _init_window_vit(vit: CausalWindowViT, *, param: str = "mup") -> None:
         nn.init.zeros_(vit.out_proj.bias)
 
 
+type RecurrentWorldModel = StatefulMinGRUStack | SpatialSlotMinGRU
+type WorldModel = RecurrentWorldModel | CausalWindowViT
+
+
 def build_world_model(
     backbone: str = "mingru",
     *,
     seed: int = 0,
     device: str = "cpu",
     d_in_pa: int = ENC_WIDTH,
-    d_belief: int = BELIEF_DIM,
+    d_belief: int | None = None,
     target_dim: int | None = None,
     window: int = WINDOW_LEN,
+    mem_grid: int = SLOT_MEM_GRID,
+    d_slot: int = SLOT_DIM,
+    slot_sigma: float = SLOT_SIGMA,
+    entry_hidden: int = ENTRY_HIDDEN,
+    layers: int = MINGRU_LAYERS,
     param: str = "mup",
-) -> tuple[StatefulMinGRUStack | CausalWindowViT, ActionPredictor]:
+) -> tuple[WorldModel, ActionPredictor]:
     """Build ``(world_model, action_predictor)`` deterministically on CPU and move to ``device``."""
-    if backbone not in ("mingru", "window_vit"):
-        raise ValueError(f"backbone must be 'mingru' or 'window_vit', got {backbone!r}")
+    if backbone not in ("mingru", "spatial_slot", "window_vit"):
+        raise ValueError(
+            f"backbone must be 'mingru', 'spatial_slot', or 'window_vit', got {backbone!r}"
+        )
     tgt_dim = d_in_pa if target_dim is None else target_dim
+    eff_belief = (
+        (mem_grid * mem_grid * d_slot if backbone == "spatial_slot" else BELIEF_DIM)
+        if d_belief is None
+        else d_belief
+    )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        wm: StatefulMinGRUStack | CausalWindowViT
+        wm: WorldModel
         if backbone == "mingru":
-            wm = StatefulMinGRUStack(d_in_pa=d_in_pa, d_model=d_belief)
+            wm = StatefulMinGRUStack(d_in_pa=d_in_pa, d_model=eff_belief, layers=layers)
+            slot_dim: int | None = None
+            pred_mem_grid = MEM_GRID
+        elif backbone == "spatial_slot":
+            wm = SpatialSlotMinGRU(
+                d_in_pa=d_in_pa,
+                mem_grid=mem_grid,
+                d_slot=d_slot,
+                slot_sigma=slot_sigma,
+                entry_hidden=entry_hidden,
+                layers=layers,
+            )
+            if eff_belief != wm.d_model:
+                raise ValueError(
+                    f"d_belief ({eff_belief}) must equal mem_grid**2 * d_slot ({wm.d_model})"
+                )
+            slot_dim = d_slot
+            pred_mem_grid = mem_grid
         else:
-            wm = CausalWindowViT(d_in_pa=d_in_pa, d_out=d_belief, window=window)
+            wm = CausalWindowViT(d_in_pa=d_in_pa, d_out=eff_belief, window=window)
             _init_window_vit(wm, param=param)
+            slot_dim = None
+            pred_mem_grid = MEM_GRID
         torch.manual_seed(seed + 37)
-        predictor = ActionPredictor(d_belief=d_belief, target_dim=tgt_dim)
+        predictor = ActionPredictor(
+            d_belief=eff_belief,
+            target_dim=tgt_dim,
+            mem_grid=pred_mem_grid,
+            slot_dim=slot_dim,
+        )
     return wm.to(device), predictor.to(device)
 
 

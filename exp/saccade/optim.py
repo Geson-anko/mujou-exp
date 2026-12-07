@@ -21,10 +21,13 @@ from exp.saccade.pa import (
 )
 from exp.saccade.vae import PatchVAE
 from exp.saccade.world_model import (
+    _SLOT_BASE_WIDTH as SLOT_BASE_WIDTH,
     _WM_BASE_WIDTH as WM_BASE_WIDTH,
     ActionPredictor,
     CausalWindowViT,
+    SpatialSlotMinGRU,
     StatefulMinGRUStack,
+    WorldModel,
 )
 
 __all__ = [
@@ -159,6 +162,45 @@ def _add_mingru_mults(
     return k_wm
 
 
+def _add_spatial_slot_mults(
+    out: dict[Tensor, float],
+    wm: SpatialSlotMinGRU,
+    *,
+    slot_base_width: int,
+    wm_base_width: int,
+) -> None:
+    """Assign muP LR multipliers for ``SpatialSlotMinGRU``."""
+    for p in wm.entry_conv.parameters():
+        _set_mult(out, p, 1.0)
+    _set_mult(out, wm.entry_fc.weight, 1.0)
+    if wm.entry_fc.bias is not None:
+        _set_mult(out, wm.entry_fc.bias, 1.0)
+
+    k_entry = wm.entry_hidden / wm_base_width
+    _set_mult(out, wm.slot_mix.weight, 1.0 / k_entry)
+    if wm.slot_mix.bias is not None:
+        _set_mult(out, wm.slot_mix.bias, 1.0)
+    _set_mult(out, wm.slot_emb, 1.0)
+
+    k_slot = wm.d_slot / slot_base_width
+    slot_mult = 1.0 / k_slot
+    _set_mult(out, wm.first.gate.weight, slot_mult)
+    _set_mult(out, wm.first.gate.bias, 1.0)
+    _set_mult(out, wm.first.candidate.weight, slot_mult)
+    _set_mult(out, wm.first.candidate.bias, 1.0)
+
+    for layer in wm.rest:
+        cell = getattr(layer, "cell", None)
+        if cell is None or not isinstance(cell.gate, nn.Linear):
+            raise ValueError(
+                f"expected ResidualMinGRU in SpatialSlotMinGRU.rest, got {type(layer).__name__}"
+            )
+        _set_mult(out, cell.gate.weight, slot_mult)
+        _set_mult(out, cell.gate.bias, 1.0)
+        _set_mult(out, cell.candidate.weight, slot_mult)
+        _set_mult(out, cell.candidate.bias, 1.0)
+
+
 def _add_window_vit_mults(
     out: dict[Tensor, float],
     vit: CausalWindowViT,
@@ -199,10 +241,15 @@ def _add_action_predictor_mults(
     pred: ActionPredictor,
     *,
     wm_base_width: int,
+    slot_base_width: int = SLOT_BASE_WIDTH,
 ) -> None:
     """Assign muP LR multipliers for ``ActionPredictor``."""
-    k_wm = pred.d_belief / wm_base_width
-    _set_mult(out, pred.mem_proj.weight, 1.0 / k_wm)
+    k_mem = (
+        pred.slot_dim / slot_base_width
+        if pred.slot_dim is not None
+        else pred.d_belief / wm_base_width
+    )
+    _set_mult(out, pred.mem_proj.weight, 1.0 / k_mem)
     if pred.mem_proj.bias is not None:
         _set_mult(out, pred.mem_proj.bias, 1.0)
 
@@ -221,20 +268,21 @@ def mup_mults(
     vae: PatchVAE | None = None,
     pa_encoder: PAEncoder | None = None,
     pa_predictor: PAPredictor | None = None,
-    world_model: StatefulMinGRUStack | CausalWindowViT | None = None,
+    world_model: WorldModel | None = None,
     action_predictor: ActionPredictor | None = None,
     *,
     pa_base_width: int = PA_BASE_WIDTH,
     wm_base_width: int = WM_BASE_WIDTH,
+    slot_base_width: int = SLOT_BASE_WIDTH,
 ) -> dict[Tensor, float]:
     """Build parameter-to-multiplier table directly from module parameters.
 
     Covers ``PatchVAE``, ``PAEncoder``, ``PAPredictor``, ``StatefulMinGRUStack``
-    (both ``d_in_pa=384`` and ``no_pa`` ``d_in_pa=32``), ``CausalWindowViT``, and
-    ``ActionPredictor``. Raises ``ValueError`` if any parameter is missing or if
-    module widths disagree.
+    (both ``d_in_pa=384`` and ``no_pa`` ``d_in_pa=32``), ``SpatialSlotMinGRU``,
+    ``CausalWindowViT``, and ``ActionPredictor`` (flat or slot-aligned).
+    Raises ``ValueError`` if any parameter is missing or if module widths disagree.
     """
-    if pa_base_width < 1 or wm_base_width < 1:
+    if pa_base_width < 1 or wm_base_width < 1 or slot_base_width < 1:
         raise ValueError("base widths must be >= 1")
     out: dict[Tensor, float] = {}
 
@@ -260,6 +308,13 @@ def mup_mults(
     if world_model is not None:
         if isinstance(world_model, StatefulMinGRUStack):
             _add_mingru_mults(out, world_model, base_width=wm_base_width)
+        elif isinstance(world_model, SpatialSlotMinGRU):
+            _add_spatial_slot_mults(
+                out,
+                world_model,
+                slot_base_width=slot_base_width,
+                wm_base_width=wm_base_width,
+            )
         elif isinstance(world_model, CausalWindowViT):
             _add_window_vit_mults(out, world_model, base_width=wm_base_width)
         else:
@@ -268,7 +323,12 @@ def mup_mults(
             )
 
     if action_predictor is not None:
-        _add_action_predictor_mults(out, action_predictor, wm_base_width=wm_base_width)
+        _add_action_predictor_mults(
+            out,
+            action_predictor,
+            wm_base_width=wm_base_width,
+            slot_base_width=slot_base_width,
+        )
 
     for mod in (vae, pa_encoder, pa_predictor, world_model, action_predictor):
         if mod is None:
@@ -344,7 +404,7 @@ def make_optimizers(
     vae: PatchVAE,
     pa_encoder: PAEncoder | None = None,
     pa_predictor: PAPredictor | None = None,
-    world_model: StatefulMinGRUStack | CausalWindowViT,
+    world_model: WorldModel,
     action_predictor: ActionPredictor,
     kind: Literal["rmsprop", "adamw"] | str = "rmsprop",
     tau: float = DEFAULT_TAU,

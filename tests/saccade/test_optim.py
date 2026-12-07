@@ -32,6 +32,7 @@ from exp.saccade.vae import TOKEN_DIM, PatchVAE, build_vae
 from exp.saccade.world_model import (
     BELIEF_DIM,
     CausalWindowViT,
+    SpatialSlotMinGRU,
     StatefulMinGRUStack,
     build_world_model,
 )
@@ -130,6 +131,69 @@ class TestMupMults:
             assert isinstance(layer, ResidualMinGRU)
             assert mults_nopa[layer.cell.gate.weight] == pytest.approx(1.0 / k_wm)
         assert mults_nopa[act_nopa.mem_proj.weight] == pytest.approx(1.0 / k_wm)
+
+    def test_spatial_slot_and_slot_action_predictor_mults_and_coverage(self):
+        vae = build_vae(seed=0)
+        enc, pred = build_pa(seed=0, depth=1)
+        wm_slot, act_slot = build_world_model(
+            "spatial_slot",
+            seed=0,
+            d_in_pa=ENC_WIDTH,
+            mem_grid=4,
+            d_slot=128,
+            entry_hidden=512,
+        )
+        assert isinstance(wm_slot, SpatialSlotMinGRU)
+        mults = mup_mults(
+            vae=vae,
+            pa_encoder=enc,
+            pa_predictor=pred,
+            world_model=wm_slot,
+            action_predictor=act_slot,
+        )
+        all_params = [
+            p for mod in (vae, enc, pred, wm_slot, act_slot) for p in mod.parameters()
+        ]
+        assert all(p in mults for p in all_params)
+
+        k_entry = 512 / 256.0  # 2.0
+        k_slot = 128 / 64.0  # 2.0
+        for p in wm_slot.entry_conv.parameters():
+            assert mults[p] == 1.0
+        assert mults[wm_slot.entry_fc.weight] == 1.0
+        assert mults[wm_slot.entry_fc.bias] == 1.0
+        assert mults[wm_slot.slot_mix.weight] == pytest.approx(1.0 / k_entry)
+        assert mults[wm_slot.slot_mix.bias] == 1.0
+        assert mults[wm_slot.slot_emb] == 1.0
+        assert mults[wm_slot.first.gate.weight] == pytest.approx(1.0 / k_slot)
+        assert mults[wm_slot.first.gate.bias] == 1.0
+        assert mults[wm_slot.first.candidate.weight] == pytest.approx(1.0 / k_slot)
+        assert mults[wm_slot.first.candidate.bias] == 1.0
+        for layer in wm_slot.rest:
+            assert isinstance(layer, ResidualMinGRU)
+            assert mults[layer.cell.gate.weight] == pytest.approx(1.0 / k_slot)
+            assert mults[layer.cell.gate.bias] == 1.0
+            assert mults[layer.cell.candidate.weight] == pytest.approx(1.0 / k_slot)
+            assert mults[layer.cell.candidate.bias] == 1.0
+
+        assert mults[act_slot.mem_proj.weight] == pytest.approx(1.0 / k_slot)
+        assert mults[act_slot.mem_proj.bias] == 1.0
+        assert mults[act_slot.out.weight] == 1.0
+
+        # no_pa SpatialSlotMinGRU (d_in_pa=32)
+        wm_nopa, act_nopa = build_world_model(
+            "spatial_slot",
+            seed=1,
+            d_in_pa=TOKEN_DIM,
+            target_dim=TOKEN_DIM,
+            mem_grid=2,
+            d_slot=64,
+            entry_hidden=256,
+        )
+        assert isinstance(wm_nopa, SpatialSlotMinGRU)
+        mults_nopa = mup_mults(vae=vae, world_model=wm_nopa, action_predictor=act_nopa)
+        assert mults_nopa[wm_nopa.slot_mix.weight] == 1.0
+        assert mults_nopa[act_nopa.mem_proj.weight] == 1.0
 
     def test_raises_on_missing_parameter_or_width_mismatch(self):
         vae = PatchVAE()
