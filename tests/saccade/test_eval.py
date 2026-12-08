@@ -6,11 +6,14 @@ from pathlib import Path
 
 import pytest
 import torch
+from torch import Tensor
 
 from exp.lib import ckpt
+from exp.lib.metrics import effective_rank
 from exp.lib.png import read_png
+from exp.lib.video_io import U8Writer
 from exp.saccade.compose import compose, to_dict
-from exp.saccade.data import SyntheticVideoSource
+from exp.saccade.data import DATA_ENV, SyntheticVideoSource, U8FrameSource
 from exp.saccade.eval import (
     GlimpseDecoder,
     SceneDecoder,
@@ -18,6 +21,9 @@ from exp.saccade.eval import (
     ZurichEvalSet,
     _collect_posthoc_samples,
     _eval_scene_decoder,
+    _open_sources_for_eval,
+    _run_wm_sequences,
+    _safe_effective_rank,
     _split_clip_ids,
     _warp_glimpses,
     _warp_indexed,
@@ -26,12 +32,14 @@ from exp.saccade.eval import (
     build_s1_eval_set,
     build_s2_eval_set,
     evaluate_checkpoint,
+    evaluate_scene_decoder_oracle,
     fit_glimpse_decoder,
     fit_scene_decoder,
     fit_scene_ridge,
     fit_tokenwise_ridge,
     main as eval_main,
 )
+from exp.saccade.world_model import CausalWindowViT
 
 
 class TestS1AndS2EvalSets:
@@ -355,9 +363,153 @@ class TestFixedTargetRidgeAndDecoders:
         )
         assert isinstance(ridge, SceneRidge)
         assert ridge.alpha in (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4)
+        assert ridge.mean.device.type == "cpu" and ridge.mean.dtype == torch.float64
+        assert ridge.std.device.type == "cpu" and ridge.std.dtype == torch.float64
+        assert ridge.weight.device.type == "cpu" and ridge.weight.dtype == torch.float64
         y_hat = ridge.predict(x_te.float(), chunk_size=16).double()
         rel_err = float((y_hat - y_te).square().mean() / y_te.var())
         assert rel_err < 1e-4
+
+        # Verify chunked accumulation matches single-chunk and device override returns CPU tensors.
+        ridge_small = fit_scene_ridge(
+            x_tr.float(),
+            y_tr.float(),
+            out_size=side,
+            chunk_size=7,
+            device="cpu",
+        )
+        assert ridge_small.alpha == ridge.alpha
+        assert torch.allclose(ridge_small.mean, ridge.mean, atol=1e-10, rtol=0.0)
+        assert torch.allclose(ridge_small.std, ridge.std, atol=1e-10, rtol=0.0)
+        assert torch.allclose(ridge_small.weight, ridge.weight, atol=1e-10, rtol=0.0)
+        assert ridge_small.val_rel_internal == pytest.approx(
+            ridge.val_rel_internal, abs=1e-10
+        )
+
+        if torch.cuda.is_available():
+            ridge_cuda = fit_scene_ridge(
+                x_tr.float(),
+                y_tr.float(),
+                out_size=side,
+                chunk_size=32,
+                device="cuda",
+            )
+            assert ridge_cuda.mean.device.type == "cpu"
+            assert ridge_cuda.std.device.type == "cpu"
+            assert ridge_cuda.weight.device.type == "cpu"
+            assert ridge_cuda.alpha == ridge.alpha
+            assert torch.allclose(ridge_cuda.mean, ridge.mean, atol=1e-10, rtol=0.0)
+            assert torch.allclose(ridge_cuda.std, ridge.std, atol=1e-10, rtol=0.0)
+            assert torch.allclose(ridge_cuda.weight, ridge.weight, atol=1e-10, rtol=0.0)
+
+        with pytest.raises(ValueError, match="chunk_size"):
+            fit_scene_ridge(x_tr.float(), y_tr.float(), out_size=side, chunk_size=0)
+
+        # Verify sufficient-stats alpha selection & affine M refit match naive un-shortcutted Ridge (d=64, multi-depth).
+        n_clips, n_depths, d_big, side_s = 40, 2, 64, 8
+        p_s = 3 * side_s * side_s
+        x_m = torch.randn(
+            (n_clips * n_depths, d_big), generator=gen, dtype=torch.float64
+        )
+        w_m = torch.randn((d_big, p_s), generator=gen, dtype=torch.float64) * 0.08
+        clip_ids_m = torch.arange(n_clips, dtype=torch.long).repeat_interleave(n_depths)
+        y_base = torch.sigmoid(
+            x_m.reshape(n_clips, n_depths, d_big)[:, 0] @ w_m
+        ).reshape(n_clips, 3, side_s, side_s)
+        y_m_u8 = (y_base * 255.0).round().clamp(0, 255).to(torch.uint8)
+        # Add noise so optimal alpha is strictly interior (not smallest alpha).
+        x_m = x_m + 0.35 * torch.randn(
+            (n_clips * n_depths, d_big), generator=gen, dtype=torch.float64
+        )
+        alphas_m = (1e-3, 1e-1, 1.0, 10.0, 100.0)
+        ridge_fast = fit_scene_ridge(
+            x_m.float(),
+            y_m_u8,
+            alphas=alphas_m,
+            val_frac=0.2,
+            clip_ids=clip_ids_m,
+            out_size=side_s,
+            chunk_size=13,
+            device="cpu",
+        )
+        # Naive closed-form oracle with explicit per-alpha validation pass & full refit.
+        tr_c, va_c = _split_clip_ids(n_clips, val_frac=0.2)
+        assert va_c is not None
+        is_tr = torch.zeros(n_clips, dtype=torch.bool)
+        is_tr[tr_c] = True
+        tr_mask = is_tr[clip_ids_m]
+        va_mask = ~tr_mask
+        x_f = x_m.float().double()
+        mean_tr = x_f[tr_mask].mean(0, keepdim=True)
+        std_tr = x_f[tr_mask].std(0, unbiased=False, keepdim=True).clamp(min=1e-8)
+        aug_tr = torch.cat(
+            [
+                (x_f[tr_mask] - mean_tr) / std_tr,
+                torch.ones((int(tr_mask.sum()), 1), dtype=torch.float64),
+            ],
+            dim=-1,
+        )
+        aug_va = torch.cat(
+            [
+                (x_f[va_mask] - mean_tr) / std_tr,
+                torch.ones((int(va_mask.sum()), 1), dtype=torch.float64),
+            ],
+            dim=-1,
+        )
+        yf_all = (y_m_u8[clip_ids_m].double() / 255.0).reshape(n_clips * n_depths, p_s)
+        yf_tr, yf_va = yf_all[tr_mask], yf_all[va_mask]
+        eye_m = torch.eye(d_big + 1, dtype=torch.float64)
+        eye_m[-1, -1] = 0.0
+        best_err_ref = math.inf
+        best_alpha_ref = alphas_m[0]
+        for alpha in alphas_m:
+            reg = (alpha * aug_tr.shape[0]) * eye_m
+            reg[-1, -1] = 1e-12
+            w_ref = torch.linalg.solve(aug_tr.T @ aug_tr + reg, aug_tr.T @ yf_tr)
+            err_ref = float((aug_va @ w_ref - yf_va).square().mean())
+            if err_ref < best_err_ref:
+                best_err_ref = err_ref
+                best_alpha_ref = alpha
+        va_var_ref = float(
+            (yf_va - yf_va.mean(0, keepdim=True)).square().mean().clamp(min=1e-12)
+        )
+        mean_all_ref = x_f.mean(0, keepdim=True)
+        std_all_ref = x_f.std(0, unbiased=False, keepdim=True).clamp(min=1e-8)
+        aug_all_ref = torch.cat(
+            [
+                (x_f - mean_all_ref) / std_all_ref,
+                torch.ones((x_f.shape[0], 1), dtype=torch.float64),
+            ],
+            dim=-1,
+        )
+        reg_all_ref = (best_alpha_ref * x_f.shape[0]) * eye_m
+        reg_all_ref[-1, -1] = 1e-12
+        w_all_ref = torch.linalg.solve(
+            aug_all_ref.T @ aug_all_ref + reg_all_ref, aug_all_ref.T @ yf_all
+        )
+        assert ridge_fast.alpha == best_alpha_ref
+        assert ridge_fast.val_rel_internal == pytest.approx(
+            best_err_ref / va_var_ref, abs=1e-10
+        )
+        assert torch.allclose(ridge_fast.mean, mean_all_ref, atol=1e-10, rtol=0.0)
+        assert torch.allclose(ridge_fast.std, std_all_ref, atol=1e-10, rtol=0.0)
+        assert torch.allclose(ridge_fast.weight, w_all_ref, atol=1e-10, rtol=0.0)
+
+        if torch.cuda.is_available():
+            ridge_fast_cuda = fit_scene_ridge(
+                x_m.float(),
+                y_m_u8,
+                alphas=alphas_m,
+                val_frac=0.2,
+                clip_ids=clip_ids_m,
+                out_size=side_s,
+                chunk_size=13,
+                device="cuda",
+            )
+            assert ridge_fast_cuda.alpha == ridge_fast.alpha
+            assert torch.allclose(
+                ridge_fast_cuda.weight, ridge_fast.weight, atol=1e-10, rtol=0.0
+            )
 
     def test_warp_glimpses_chunking_equivalence(self) -> None:
         gen = torch.Generator().manual_seed(7)
@@ -584,3 +736,434 @@ class TestFixedTargetRidgeAndDecoders:
         assert sl_png.shape[0] == 2 * (128 + 2)
         assert ctx_png.shape[0] == (1 + 4) * (128 + 2)
         assert ctx_png.shape[1] == 6 * (128 + 2)
+
+    def test_scene_decoder_per_dim_standardization_oracle(self) -> None:
+        gen = torch.Generator().manual_seed(2026)
+        n_tr, n_te, d = 80, 20, 4
+        z_tr = torch.randn((n_tr, d), generator=gen)
+        z_te = torch.randn((n_te, d), generator=gen)
+        # Deliberately give dim 0 scale 1.0, dim 1 scale 1e-3, dim 2 dead (0.0).
+        scales = torch.tensor([[1.0, 1e-3, 0.0, 0.5]])
+        b_tr = z_tr * scales
+        b_te = z_te * scales
+
+        def make_targets(z: Tensor) -> Tensor:
+            # Target depends equally on normalized dim 0 and normalized dim 1.
+            r = torch.sigmoid(1.5 * z[:, 0])[:, None, None].expand(-1, 128, 128)
+            g = torch.sigmoid(1.5 * z[:, 1])[:, None, None].expand(-1, 128, 128)
+            b_ch = 0.5 * (r + g)
+            img = torch.stack([r, g, b_ch], dim=1)
+            return (img * 255.0).round().clamp(0, 255).to(torch.uint8)
+
+        frames_tr = make_targets(z_tr)
+        frames_te = make_targets(z_te)
+        dec = fit_scene_decoder(
+            b_tr,
+            frames_tr,
+            steps=300,
+            batch=8,
+            lr=2e-3,
+            weight_decay=0.0,
+            val_frac=0.1,
+            seed=0,
+        )
+        assert dec._b_mean.shape == (1, d)
+        assert dec._b_sd.shape == (1, d)
+        assert float(dec._b_sd[0, 2]) == pytest.approx(1.0)
+        assert float(dec._b_sd[0, 1]) < 2e-3
+
+        _, rel_err, _, _ = _eval_scene_decoder(dec, b_te, frames_te)
+        assert rel_err < 0.02
+
+    def test_tokenwise_ridge_chunked_matches_unchunked_float64(self) -> None:
+        gen = torch.Generator().manual_seed(11)
+        n_tr, n_te, n_tok, d_in, d_out = 25, 9, 6, 8, 4
+        x_tr = torch.randn((n_tr, n_tok, d_in), generator=gen, dtype=torch.float64)
+        w_true = torch.randn((n_tok, d_in, d_out), generator=gen, dtype=torch.float64)
+        b_true = torch.randn((1, n_tok, d_out), generator=gen, dtype=torch.float64)
+        y_tr = (
+            torch.einsum("ntk,tkd->ntd", x_tr, w_true)
+            + b_true
+            + 0.05
+            * torch.randn((n_tr, n_tok, d_out), generator=gen, dtype=torch.float64)
+        )
+        x_te = torch.randn((n_te, n_tok, d_in), generator=gen, dtype=torch.float64)
+
+        alphas = (1e-4, 1e-2, 1.0)
+        ridge_chunked = fit_tokenwise_ridge(x_tr, y_tr, alphas=alphas, chunk_size=7)
+        ridge_full = fit_tokenwise_ridge(x_tr, y_tr, alphas=alphas, chunk_size=100)
+        assert ridge_chunked.alpha == ridge_full.alpha
+        assert torch.allclose(ridge_chunked.mean, ridge_full.mean, atol=1e-12, rtol=0.0)
+        assert torch.allclose(ridge_chunked.std, ridge_full.std, atol=1e-12, rtol=0.0)
+        assert torch.allclose(
+            ridge_chunked.weight, ridge_full.weight, atol=1e-12, rtol=0.0
+        )
+
+        # Compare directly against unchunked closed-form normal equations in float64.
+        mean_ref = x_tr.mean(0, keepdim=True)
+        std_ref = x_tr.std(0, unbiased=False, keepdim=True).clamp(min=1e-8)
+        z_ref = (x_tr - mean_ref) / std_ref
+        aug_ref = torch.cat(
+            [z_ref, torch.ones((n_tr, n_tok, 1), dtype=torch.float64)], dim=-1
+        ).transpose(0, 1)
+        xtx = torch.einsum("tni,tnj->tij", aug_ref, aug_ref)
+        xty = torch.einsum("tni,tnk->tik", aug_ref, y_tr.transpose(0, 1))
+        eye = torch.eye(d_in + 1, dtype=torch.float64)
+        eye[-1, -1] = 1e-12
+        w_ref = torch.linalg.solve(xtx + (ridge_chunked.alpha * n_tr) * eye[None], xty)
+        assert torch.allclose(ridge_chunked.weight, w_ref, atol=1e-12, rtol=0.0)
+
+        z_te = (x_te - mean_ref) / std_ref
+        aug_te = torch.cat(
+            [z_te, torch.ones((n_te, n_tok, 1), dtype=torch.float64)], dim=-1
+        )
+        y_hat_ref = torch.einsum("ntk,tkd->ntd", aug_te, w_ref)
+        y_hat_chunked = apply_tokenwise_ridge(ridge_chunked, x_te)
+        assert torch.allclose(y_hat_chunked, y_hat_ref, atol=1e-12, rtol=0.0)
+
+        with pytest.raises(ValueError, match="chunk_size"):
+            fit_tokenwise_ridge(x_tr, y_tr, chunk_size=0)
+
+    def test_evaluate_scene_decoder_oracle_isolation_and_cli(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _InMemorySource:
+            def __init__(self, frames: Tensor) -> None:
+                self._frames = frames
+
+            def __len__(self) -> int:
+                return int(self._frames.shape[0])
+
+            def iter_from(self, start_frame: int = 0):
+                for idx in range(start_frame, len(self)):
+                    yield self._frames[idx]
+
+            def read_slice(self, indices) -> Tensor:
+                return self._frames[list(indices)]
+
+        def make_color_frames(n: int, seed: int) -> Tensor:
+            g = torch.Generator().manual_seed(seed)
+            c = torch.rand((n, 3, 1, 1), generator=g) * 0.8 + 0.1
+            return (c.expand(n, 3, 128, 128) * 255.0).round().to(torch.uint8)
+
+        # 1. End-to-end reconstruction check on simple synthetic images.
+        conf_conv = compose(
+            [
+                "+experiment=tiny",
+                "data.static_steps=4",
+                "measure.stage=s1",
+                "measure.eval_clip_len=4",
+                "measure.eval_depths=[1,2,4]",
+                "model.vae_patch=64",
+                "model.vae_channels=4",
+                "measure.posthoc_train_clips=80",
+                "measure.posthoc_eval_clips=16",
+                "measure.posthoc_steps=300",
+                "measure.posthoc_batch=8",
+                "measure.posthoc_weight_decay=1e-4",
+            ]
+        )
+        res_conv = evaluate_scene_decoder_oracle(
+            [_InMemorySource(make_color_frames(80, 1))],
+            _InMemorySource(make_color_frames(16, 2)),
+            conf_conv,
+            device="cpu",
+            lr=2e-3,
+            out_dir=tmp_path / "oracle_conv",
+        )
+        assert res_conv["oracle_feat_dim"] == 4 * 4
+        assert res_conv["oracle_n_train"] == 80
+        assert res_conv["oracle_n_eval"] == 16
+        assert res_conv["oracle_scene_val_rel"] < 0.25
+        assert res_conv["oracle_scene_lin_val_rel"] < 0.15
+        assert (tmp_path / "oracle_conv" / "oracle_summary.json").is_file()
+        assert (tmp_path / "oracle_conv" / "oracle_scene_recon.png").is_file()
+        assert (tmp_path / "oracle_conv" / "oracle_scene_lin_recon.png").is_file()
+
+        # 2. Eval_source isolation check (100% isolated from fitting, alpha, early stopping).
+        conf_iso = compose(
+            [
+                "+experiment=tiny",
+                "data.static_steps=4",
+                "measure.stage=s1",
+                "measure.eval_clip_len=4",
+                "measure.eval_depths=[1,2,4]",
+                "model.vae_patch=16",
+                "model.vae_channels=4",
+                "measure.posthoc_train_clips=16",
+                "measure.posthoc_eval_clips=6",
+                "measure.posthoc_steps=16",
+                "measure.posthoc_batch=4",
+            ]
+        )
+        tr_src = [SyntheticVideoSource(16, height=128, width=128, seed=1)]
+        ev_a = SyntheticVideoSource(6, height=128, width=128, seed=2)
+        ev_b = SyntheticVideoSource(6, height=128, width=128, seed=99)
+
+        res_a = evaluate_scene_decoder_oracle(
+            tr_src,
+            ev_a,
+            conf_iso,
+            device="cpu",
+        )
+        res_b = evaluate_scene_decoder_oracle(
+            tr_src,
+            ev_b,
+            conf_iso,
+            device="cpu",
+        )
+        assert res_a["oracle_feat_dim"] == 8 * 8 * conf_iso.model.vae_channels
+        assert res_a["oracle_scene_val_rel_internal"] == pytest.approx(
+            res_b["oracle_scene_val_rel_internal"]
+        )
+        assert res_a["oracle_scene_lin_val_rel_internal"] == pytest.approx(
+            res_b["oracle_scene_lin_val_rel_internal"]
+        )
+        assert res_a["oracle_scene_lin_alpha"] == res_b["oracle_scene_lin_alpha"]
+        assert math.isfinite(res_a["oracle_scene_val_rel"])
+        assert math.isfinite(res_a["oracle_scene_lin_val_rel"])
+
+        # 3. PA-Full oracle mode and CLI --oracle without run_dir.
+        conf_pa = compose(
+            [
+                "+experiment=tiny",
+                "measure.posthoc_train_clips=12",
+                "measure.posthoc_eval_clips=4",
+                "measure.posthoc_steps=8",
+                "measure.posthoc_batch=4",
+            ]
+        )
+        models = build_models(conf_pa)
+        res_pa = evaluate_scene_decoder_oracle(
+            tr_src,
+            ev_a,
+            conf_pa,
+            models=models,
+            oracle_mode="pa",
+            device="cpu",
+        )
+        assert res_pa["oracle_mode"] == "pa"
+        assert res_pa["oracle_feat_dim"] == conf_pa.model.wm_entry_channels * 16
+        assert math.isfinite(res_pa["oracle_scene_val_rel"])
+
+        cli_out = tmp_path / "cli_oracle"
+        out_path = eval_main(
+            [
+                "--oracle",
+                "--source",
+                "synthetic",
+                "--train-clips",
+                "12",
+                "--eval-clips",
+                "4",
+                "--steps",
+                "8",
+                "--fit-batch",
+                "4",
+                "--fit-lr",
+                "5e-4",
+                "--out",
+                str(cli_out),
+            ]
+        )
+        assert out_path == cli_out
+        assert (cli_out / "oracle_summary.json").is_file()
+
+        # Verify _open_sources_for_eval supports source == "lsdir".
+        data_root = tmp_path / "data"
+        ds_dir = data_root / "lsdir-720p-test"
+        for split, n_f in (("train", 4), ("valid", 2)):
+            with U8Writer(ds_dir / split, (3, 64, 64)) as w:
+                for i in range(n_f):
+                    w.append(torch.full((3, 64, 64), i, dtype=torch.uint8))
+        (ds_dir / "index.json").write_text(
+            json.dumps(
+                {
+                    "format": "lsdir",
+                    "videos": {
+                        "train": {"format": "u8", "frames": 4},
+                        "valid": {"format": "u8", "frames": 2},
+                    },
+                }
+            )
+        )
+        monkeypatch.setenv(DATA_ENV, str(data_root))
+        lsdir_conf = compose(
+            [
+                "+experiment=tiny",
+                "data.source=lsdir",
+                "data.lsdir.data_version=lsdir-720p-test",
+                "data.static_steps=4",
+                "measure.eval_clip_len=4",
+            ]
+        )
+        ls_tr, ls_ev = _open_sources_for_eval(lsdir_conf)
+        assert len(ls_tr) == 1 and isinstance(ls_tr[0], U8FrameSource)
+        assert isinstance(ls_ev, U8FrameSource)
+        assert len(ls_tr[0]) == 4 and len(ls_ev) == 2
+
+    def test_build_models_scaling_flags_warp_device_and_depth_filter(self) -> None:
+        conf = compose(
+            [
+                "+experiment=tiny",
+                "data.static_steps=4",
+                "measure.stage=s1",
+                "measure.eval_clip_len=8",
+                "measure.eval_depths=[1,2,4,8,16]",
+                "model.d_belief=64",
+                "model.wm_entry_mlp=true",
+                "model.wm_pre_norm=true",
+                "model.act_pred_width=64",
+                "model.act_pred_heads=2",
+                "model.act_pred_depth=2",
+            ]
+        )
+        models = build_models(conf)
+        wm = models.world_model
+        assert wm.entry_mlp is not None
+        assert wm.pre_norm is True
+        assert wm.norms is not None and wm.out_norm is not None
+        assert len(models.action_predictor.extra_blocks) == 1
+
+        ev_src = SyntheticVideoSource(8, height=180, width=320, seed=5)
+        z_eval = ZurichEvalSet.from_conf(conf, ev_src)
+        assert z_eval.s1 is not None
+        assert z_eval.s1.depths == (1, 2, 4)
+        row = z_eval.evaluate(models, policy="r2", precision="fp32")
+        assert math.isfinite(row["val_rel"])
+
+        gen = torch.Generator().manual_seed(3)
+        frames = torch.randint(0, 256, (3, 3, 64, 96), generator=gen, dtype=torch.uint8)
+        actions_multi = (
+            torch.rand((3, 5, 2), generator=gen, dtype=torch.float32) * 2.0 - 1.0
+        )
+        warped_multi = _warp_glimpses(
+            frames,
+            actions_multi,
+            out_size=32,
+            retention_radius=6.0,
+            cutoff_radius=45.0,
+            batch_size=2,
+        )
+        assert warped_multi.shape == (3, 5, 3, 32, 32)
+        assert warped_multi.device.type == "cpu"
+
+        warped_flat = _warp_glimpses(
+            frames.repeat_interleave(5, dim=0),
+            actions_multi.reshape(15, 2),
+            out_size=32,
+            retention_radius=6.0,
+            cutoff_radius=45.0,
+            device="cpu",
+        ).reshape(3, 5, 3, 32, 32)
+        assert torch.equal(warped_multi, warped_flat)
+
+        if torch.cuda.is_available():
+            warped_cuda = _warp_glimpses(
+                frames,
+                actions_multi,
+                out_size=32,
+                retention_radius=6.0,
+                cutoff_radius=45.0,
+                device="cuda",
+            )
+            assert warped_cuda.device.type == "cuda"
+            assert (warped_cuda.cpu().int() - warped_multi.int()).abs().max() <= 1
+
+    def test_posthoc_lr_wiring_and_safe_effective_rank(self, tmp_path: Path) -> None:
+        x_fin = torch.randn((8, 16), generator=torch.Generator().manual_seed(0))
+        assert _safe_effective_rank(x_fin) == pytest.approx(effective_rank(x_fin))
+        assert _safe_effective_rank(x_fin[:1]) == 1.0
+
+        x_nan = x_fin.clone()
+        x_nan[0, 0] = float("nan")
+        assert math.isnan(_safe_effective_rank(x_nan))
+
+        x_inf = x_fin.clone()
+        x_inf[2, 3] = float("inf")
+        assert math.isnan(_safe_effective_rank(x_inf))
+
+        # Diverged world model should produce NaN wm_rank without crashing svdvals.
+        conf_div = compose(
+            [
+                "+experiment=tiny",
+                "data.static_steps=4",
+                "measure.stage=s1",
+                "measure.eval_n_frames=4",
+                "measure.eval_n_queries=2",
+                "measure.eval_depths=[1,2,4]",
+            ]
+        )
+        models_div = build_models(conf_div)
+        with torch.no_grad():
+            for p in models_div.world_model.parameters():
+                p.fill_(float("nan"))
+        ev_src = SyntheticVideoSource(8, height=180, width=320, seed=7)
+        s1 = build_s1_eval_set(ev_src, n_frames=4, n_queries=2, depths=(1, 2, 4))
+        row_div = s1.evaluate(models_div, policy="uniform", precision="fp32")
+        assert math.isnan(row_div["wm_rank"])
+
+        # Verify conf.measure.posthoc_lr flows into evaluate_checkpoint decoders.
+        tr_src = [SyntheticVideoSource(12, height=180, width=320, seed=2)]
+        base_overrides = [
+            "+experiment=tiny",
+            "data.static_steps=4",
+            "measure.stage=s1",
+            "measure.eval_n_frames=4",
+            "measure.eval_n_queries=2",
+            "measure.eval_depths=[1,2,4]",
+            "measure.posthoc_train_clips=12",
+            "measure.posthoc_eval_clips=4",
+            "measure.posthoc_steps=6",
+            "measure.posthoc_batch=4",
+        ]
+        conf_lo = compose([*base_overrides, "measure.posthoc_lr=1e-8"])
+        conf_hi = compose([*base_overrides, "measure.posthoc_lr=1e-3"])
+        models = build_models(conf_lo)
+        row_lo = evaluate_checkpoint(
+            conf_lo,
+            models,
+            train_sources=tr_src,
+            eval_source=ev_src,
+            out_dir=tmp_path / "lr_lo",
+            run_posthoc=True,
+        )
+        row_hi = evaluate_checkpoint(
+            conf_hi,
+            models,
+            train_sources=tr_src,
+            eval_source=ev_src,
+            out_dir=tmp_path / "lr_hi",
+            run_posthoc=True,
+        )
+        assert row_lo["glimpse_val_rel"] != pytest.approx(row_hi["glimpse_val_rel"])
+        assert row_lo["scene_val_rel"] != pytest.approx(row_hi["scene_val_rel"])
+
+    def test_run_wm_sequences_window_vit_chunking_equivalence(self) -> None:
+        conf = compose(
+            [
+                "+experiment=tiny",
+                "model.backbone=window_vit",
+                "model.wm_window=6",
+            ]
+        )
+        vit = build_models(conf).world_model
+        assert isinstance(vit, CausalWindowViT)
+        vit.double()
+        gen = torch.Generator().manual_seed(19)
+        e_seq = torch.randn(
+            (7, 10, 64, conf.model.pa_width), generator=gen, dtype=torch.float64
+        )
+        a_seq = torch.rand((7, 10, 2), generator=gen, dtype=torch.float64) * 2.0 - 1.0
+
+        with torch.no_grad():
+            seg_ids = torch.zeros((7, 10), dtype=torch.long)
+            expected = vit.forward_windows(
+                e_seq, a_seq, prefix_len=0, segment_ids=seg_ids
+            )
+            actual, states = _run_wm_sequences(vit, e_seq, a_seq, chunk_size=3)
+        assert states is None
+        assert torch.allclose(actual, expected, atol=1e-12, rtol=0.0)
+
+        with pytest.raises(ValueError, match="chunk_size"):
+            _run_wm_sequences(vit, e_seq, a_seq, chunk_size=0)

@@ -34,11 +34,12 @@ from exp.saccade.data import (
     VideoFrameSource,
     div2k_data_root,
     eval_clip_starts,
+    lsdir_data_root,
     open_video_source,
     tours_data_root,
     train_videos,
 )
-from exp.saccade.fovea import action_to_focus, focus_resize
+from exp.saccade.fovea import action_to_focus, focus_resize_multi
 from exp.saccade.pa import (
     PA_GRID,
     PAEncoder,
@@ -49,7 +50,7 @@ from exp.saccade.pa import (
     pa_terms,
 )
 from exp.saccade.policies import make_policy
-from exp.saccade.schema import SaccadeConf
+from exp.saccade.schema import DataConf, LsdirDataConf, MeasureConf, SaccadeConf
 from exp.saccade.stream import CUTOFF_RADIUS, OUT_SIZE, RETENTION_RADIUS
 from exp.saccade.vae import PatchVAE, build_vae, merge
 from exp.saccade.world_model import (
@@ -59,6 +60,7 @@ from exp.saccade.world_model import (
     SpatialSlotMinGRU,
     StatefulMinGRUStack,
     WorldModel,
+    _init_mingru_stack,
     _init_window_vit,
 )
 
@@ -78,6 +80,7 @@ __all__ = [
     "build_s1_eval_set",
     "build_s2_eval_set",
     "evaluate_checkpoint",
+    "evaluate_scene_decoder_oracle",
     "fit_glimpse_decoder",
     "fit_scene_decoder",
     "fit_scene_ridge",
@@ -169,7 +172,12 @@ def build_models(
                 entry_channels=m.wm_entry_channels,
                 d_model=m.d_belief,
                 layers=m.wm_layers,
+                entry_mlp=m.wm_entry_mlp,
+                entry_hidden=m.wm_entry_hidden,
+                pre_norm=m.wm_pre_norm,
             )
+            if m.wm_entry_mlp or m.wm_pre_norm:
+                _init_mingru_stack(wm, param=m.param)
             slot_dim: int | None = None
             mem_grid = MEM_GRID
         elif m.backbone == "spatial_slot":
@@ -204,10 +212,12 @@ def build_models(
             d_belief=m.d_belief,
             width=m.act_pred_width,
             heads=m.act_pred_heads,
+            depth=m.act_pred_depth,
             target_dim=d_in_pa,
             grid=PA_GRID,
             mem_grid=mem_grid,
             slot_dim=slot_dim,
+            param=m.param,
         )
 
     return SaccadeModels(
@@ -227,27 +237,45 @@ def _warp_glimpses(
     retention_radius: float = RETENTION_RADIUS,
     cutoff_radius: float = CUTOFF_RADIUS,
     batch_size: int = _WARP_BATCH,
+    device: torch.device | str | None = None,
 ) -> Tensor:
-    """Warp ``frames_u8`` ``(N, 3, H, W)`` at ``actions`` ``(N, 2)`` into uint8 ``(N, 3, S, S)``
-    in slices of at most ``batch_size`` frames to bound peak float32 memory."""
+    """Warp ``frames_u8`` ``(N, 3, H, W)`` at ``actions`` ``(N, 2)`` or ``(N, K, 2)``
+    into uint8 ``(N, 3, S, S)`` or ``(N, K, 3, S, S)`` in slices of at most
+    ``batch_size`` source frames on ``device`` (defaulting to ``frames_u8.device``).
+    """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     n, _, h, w = frames_u8.shape
+    if actions.ndim not in (2, 3) or actions.shape[0] != n or actions.shape[-1] != 2:
+        raise ValueError(
+            f"actions must have shape ({n}, 2) or ({n}, K, 2), got {tuple(actions.shape)}"
+        )
+    dev = frames_u8.device if device is None else torch.device(device)
+    is_single = actions.ndim == 2
     if n == 0:
-        return torch.empty((0, 3, out_size, out_size), dtype=torch.uint8)
+        out_shape = (
+            (0, 3, out_size, out_size)
+            if is_single
+            else (0, actions.shape[1], 3, out_size, out_size)
+        )
+        return torch.empty(out_shape, dtype=torch.uint8, device=dev)
     chunks: list[Tensor] = []
     for i in range(0, n, batch_size):
-        f_chunk = frames_u8[i : i + batch_size].to(dtype=torch.float32)
+        f_chunk = frames_u8[i : i + batch_size].to(device=dev, dtype=torch.float32)
         f_chunk.div_(255.0)
-        focus = action_to_focus(actions[i : i + batch_size].float(), (w, h))
-        warped = focus_resize(
+        a_chunk = actions[i : i + batch_size].to(device=dev, dtype=torch.float32)
+        focus = action_to_focus(a_chunk, (w, h))
+        focus_multi = focus[:, None, :] if is_single else focus
+        warped = focus_resize_multi(
             f_chunk,
-            focus,
+            focus_multi,
             retention_radius=retention_radius,
             cutoff_radius=cutoff_radius,
             out_size=(out_size, out_size),
             decay_rate=None,
         )
+        if is_single:
+            warped = warped.squeeze(1)
         chunks.append((warped * 255.0).round().clamp(0, 255).to(torch.uint8))
     return torch.cat(chunks, dim=0)
 
@@ -261,13 +289,15 @@ def _warp_indexed(
     retention_radius: float = RETENTION_RADIUS,
     cutoff_radius: float = CUTOFF_RADIUS,
     batch_size: int = _WARP_BATCH,
+    device: torch.device | str | None = None,
 ) -> Tensor:
     """Warp ``frames_u8[frame_indices]`` at ``actions`` in slices of ``<= batch_size``."""
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     n = int(frame_indices.shape[0])
+    dev = frames_u8.device if device is None else torch.device(device)
     if n == 0:
-        return torch.empty((0, 3, out_size, out_size), dtype=torch.uint8)
+        return torch.empty((0, 3, out_size, out_size), dtype=torch.uint8, device=dev)
     chunks: list[Tensor] = []
     for i in range(0, n, batch_size):
         idx = frame_indices[i : i + batch_size]
@@ -279,6 +309,7 @@ def _warp_indexed(
                 retention_radius=retention_radius,
                 cutoff_radius=cutoff_radius,
                 batch_size=batch_size,
+                device=dev,
             )
         )
     return torch.cat(chunks, dim=0)
@@ -370,6 +401,13 @@ def _vae_sanity(
     }
 
 
+def _safe_effective_rank(x: Tensor) -> float:
+    """Compute ``effective_rank(x.cpu())``, returning ``nan`` on non-finite inputs."""
+    if not bool(torch.isfinite(x).all()):
+        return math.nan
+    return effective_rank(x.cpu()) if x.shape[0] > 1 else 1.0
+
+
 def _pa_sanity(
     models: SaccadeModels,
     y_tokens: Tensor,
@@ -391,7 +429,7 @@ def _pa_sanity(
     )
     return {
         "pa_val_rel": pa_mse / max(var_y, 1e-12),
-        "pa_rank": effective_rank(e_pooled.cpu()) if e_pooled.shape[0] > 1 else 1.0,
+        "pa_rank": _safe_effective_rank(e_pooled),
     }
 
 
@@ -399,12 +437,18 @@ def _run_wm_sequences(
     wm: WorldModel,
     e_seq: Tensor,
     a_seq: Tensor,
+    *,
+    chunk_size: int = 16,
 ) -> tuple[Tensor, list[tuple[Tensor, ...]] | None]:
     """Run ``wm`` over ``(B, T, 64, d_in)`` with segment reset at ``t=0``.
 
     For recurrent minGRU backbones, also returns per-step recurrent states AFTER
     each step ``t`` (so step ``t``'s input state is ``step_states[t - 1]``).
+    For ``CausalWindowViT``, chunks along the batch dimension by ``chunk_size``
+    to bound peak ``forward_windows`` memory when ``B * T * W`` is large.
     """
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     b, length = e_seq.shape[:2]
     resets = torch.zeros(b, length, dtype=torch.bool, device=e_seq.device)
     resets[:, 0] = True
@@ -431,9 +475,21 @@ def _run_wm_sequences(
             step_states.append(states)
         return torch.stack(b_list, dim=1), step_states
 
-    seg_ids = torch.zeros(b, length, dtype=torch.long, device=e_seq.device)
-    b_seq = wm.forward_windows(e_seq, a_seq, prefix_len=0, segment_ids=seg_ids)
-    return b_seq, None
+    chunks: list[Tensor] = []
+    for start in range(0, b, chunk_size):
+        end = min(start + chunk_size, b)
+        seg_ids = torch.zeros(
+            end - start, length, dtype=torch.long, device=e_seq.device
+        )
+        chunks.append(
+            wm.forward_windows(
+                e_seq[start:end],
+                a_seq[start:end],
+                prefix_len=0,
+                segment_ids=seg_ids,
+            )
+        )
+    return torch.cat(chunks, dim=0), None
 
 
 @dataclass(frozen=True)
@@ -479,15 +535,14 @@ class S1EvalSet:
         a_ctx = torch.stack(
             [_scan_trajectory(policy, max_d, ctx_gen) for _ in range(n_f)], dim=0
         )  # (N_f, max_d, 2)
-        ctx_idx = torch.arange(n_f).repeat_interleave(max_d)
-        o_ctx = _warp_indexed(
+        o_ctx = _warp_glimpses(
             self.frames,
-            ctx_idx,
-            a_ctx.reshape(n_f * max_d, 2),
+            a_ctx,
             out_size=self.out_size,
             retention_radius=self.retention_radius,
             cutoff_radius=self.cutoff_radius,
-        ).reshape(n_f, max_d, 3, self.out_size, self.out_size)
+            device=dev,
+        )  # (N_f, max_d, 3, S, S)
 
         _, e_ctx_flat = _encode_stage12(
             models, o_ctx.flatten(0, 1), precision=precision
@@ -513,9 +568,7 @@ class S1EvalSet:
             )
         )
         wm_feats = b_seq[:, -1] if n_f > 1 else b_seq.flatten(0, 1)
-        metrics["wm_rank"] = (
-            effective_rank(wm_feats.cpu()) if wm_feats.shape[0] > 1 else 1.0
-        )
+        metrics["wm_rank"] = _safe_effective_rank(wm_feats)
 
         var_e = float(
             (e_tgt - e_tgt.mean(dim=(0, 1), keepdim=True))
@@ -701,6 +754,7 @@ class S2EvalSet:
             out_size=self.out_size,
             retention_radius=self.retention_radius,
             cutoff_radius=self.cutoff_radius,
+            device=dev,
         ).reshape(n_c, length, 3, self.out_size, self.out_size)
 
         y_ctx_flat, e_ctx_flat = _encode_stage12(
@@ -722,9 +776,7 @@ class S2EvalSet:
             )
         )
         wm_feats = b_seq.flatten(0, 1)
-        metrics["wm_rank"] = (
-            effective_rank(wm_feats.cpu()) if wm_feats.shape[0] > 1 else 1.0
-        )
+        metrics["wm_rank"] = _safe_effective_rank(wm_feats)
 
         # Accumulators per axis: list of (pred, pred_no_act, copy_pred, tgt, da_norm)
         axes: dict[
@@ -785,10 +837,11 @@ class S2EvalSet:
                 frames_f = self.clips[:, t + dt_val]
                 o_fut = _warp_glimpses(
                     frames_f,
-                    a_own.cpu(),
+                    a_own,
                     out_size=self.out_size,
                     retention_radius=self.retention_radius,
                     cutoff_radius=self.cutoff_radius,
+                    device=dev,
                 )
                 _, tgt = _encode_stage12(models, o_fut, precision=precision)
                 dt_vec = torch.full((n_c,), dt_val, dtype=torch.long, device=dev)
@@ -1096,11 +1149,22 @@ class ZurichEvalSet:
         if stage == "auto":
             stage = "s1" if conf.data.static_steps > 1 else "s2"
         if stage == "s1":
+            clip_len = (
+                min(conf.data.static_steps, conf.measure.eval_clip_len)
+                if conf.data.static_steps > 1
+                else conf.measure.eval_clip_len
+            )
+            clip_len = max(1, clip_len)
+            depths = [
+                int(d) for d in conf.measure.eval_depths if 1 <= int(d) <= clip_len
+            ]
+            if not depths:
+                depths = [clip_len]
             s1 = build_s1_eval_set(
                 eval_source,
                 n_frames=conf.measure.eval_n_frames,
                 n_queries=conf.measure.eval_n_queries,
-                depths=conf.measure.eval_depths,
+                depths=depths,
                 out_size=conf.data.out_size,
                 retention_radius=conf.data.retention_radius,
                 cutoff_radius=conf.data.cutoff_radius,
@@ -1151,24 +1215,128 @@ class TokenwiseRidge:
     weight: Tensor  # (T, D_in + 1, D_out) float64
     alpha: float
 
-    def predict(self, x: Tensor) -> Tensor:
-        """Apply fitted tokenwise linear projection to ``x`` ``(N, T, D_in)``."""
-        xd = x.double()
-        z = (xd - self.mean.to(xd.device)) / self.std.to(xd.device)
-        ones = torch.ones(*z.shape[:-1], 1, dtype=torch.float64, device=z.device)
-        aug = torch.cat([z, ones], dim=-1)  # (N, T, D_in + 1)
-        return torch.einsum("ntk,tkd->ntd", aug, self.weight.to(z.device)).to(x.dtype)
+    def predict(self, x: Tensor, *, chunk_size: int = 512) -> Tensor:
+        """Apply fitted tokenwise linear projection to ``x`` ``(N, T, D_in)`` in chunks."""
+        n = x.shape[0]
+        if n == 0:
+            return torch.empty(
+                (0, self.weight.shape[0], self.weight.shape[2]),
+                dtype=x.dtype,
+                device=x.device,
+            )
+        preds: list[Tensor] = []
+        for i in range(0, n, chunk_size):
+            xd = x[i : i + chunk_size].double()
+            z = (xd - self.mean.to(xd.device)) / self.std.to(xd.device)
+            ones = torch.ones(*z.shape[:-1], 1, dtype=torch.float64, device=z.device)
+            aug = torch.cat([z, ones], dim=-1)  # (C, T, D_in + 1)
+            out = torch.einsum("ctk,tkd->ctd", aug, self.weight.to(z.device))
+            preds.append(out.to(x.dtype))
+        return torch.cat(preds, dim=0)
 
 
-def _solve_tokenwise_ridge(x_aug: Tensor, y: Tensor, alpha: float) -> Tensor:
-    """Solve ``(T, N, D+1) -> (T, N, K)`` in float64."""
-    _, n, d1 = x_aug.shape
-    xtx = torch.einsum("tni,tnj->tij", x_aug, x_aug)
-    xty = torch.einsum("tni,tnk->tik", x_aug, y)
-    eye = torch.eye(d1, dtype=torch.float64, device=x_aug.device)
+def _tokenwise_mean_std(
+    x: Tensor,
+    indices: Tensor | None,
+    *,
+    chunk_size: int,
+) -> tuple[Tensor, Tensor]:
+    """Compute per-token float64 ``(mean, std)`` in two chunked passes."""
+    _, t_tok, d_in = x.shape
+    count = int(x.shape[0]) if indices is None else int(indices.numel())
+    sum_x = torch.zeros((1, t_tok, d_in), dtype=torch.float64)
+    for i in range(0, count, chunk_size):
+        idx = (
+            slice(i, min(i + chunk_size, count))
+            if indices is None
+            else indices[i : i + chunk_size]
+        )
+        sum_x += x[idx].detach().double().cpu().sum(dim=0, keepdim=True)
+    mean = sum_x / max(count, 1)
+
+    sq_diff = torch.zeros((1, t_tok, d_in), dtype=torch.float64)
+    for i in range(0, count, chunk_size):
+        idx = (
+            slice(i, min(i + chunk_size, count))
+            if indices is None
+            else indices[i : i + chunk_size]
+        )
+        xc = x[idx].detach().double().cpu()
+        sq_diff += (xc - mean).square().sum(dim=0, keepdim=True)
+    std = (sq_diff / max(count, 1)).sqrt().clamp(min=1e-8)
+    return mean, std
+
+
+def _accumulate_tokenwise_ridge(
+    x: Tensor,
+    y: Tensor,
+    indices: Tensor | None,
+    mean: Tensor,
+    std: Tensor,
+    *,
+    chunk_size: int,
+) -> tuple[Tensor, Tensor]:
+    """Accumulate ``xtx: (T, D+1, D+1)`` and ``xty: (T, D+1, K)`` in float64 chunks."""
+    _, t_tok, d_in = x.shape
+    k_out = y.shape[2]
+    d1 = d_in + 1
+    count = int(x.shape[0]) if indices is None else int(indices.numel())
+    xtx = torch.zeros((t_tok, d1, d1), dtype=torch.float64)
+    xty = torch.zeros((t_tok, d1, k_out), dtype=torch.float64)
+    for i in range(0, count, chunk_size):
+        idx = (
+            slice(i, min(i + chunk_size, count))
+            if indices is None
+            else indices[i : i + chunk_size]
+        )
+        xc = x[idx].detach().double().cpu()
+        yc = y[idx].detach().double().cpu()
+        z = (xc - mean) / std
+        ones = torch.ones((z.shape[0], t_tok, 1), dtype=torch.float64)
+        aug = torch.cat([z, ones], dim=-1).transpose(0, 1)  # (T, C, D+1)
+        yt = yc.transpose(0, 1)  # (T, C, K)
+        xtx += torch.bmm(aug.transpose(1, 2), aug)
+        xty += torch.bmm(aug.transpose(1, 2), yt)
+    return xtx, xty
+
+
+def _solve_tokenwise_from_gram(
+    xtx: Tensor, xty: Tensor, n_rows: int, alpha: float
+) -> Tensor:
+    """Solve ``(xtx + reg) W = xty`` per token in float64."""
+    d1 = xtx.shape[-1]
+    eye = torch.eye(d1, dtype=torch.float64)
     eye[-1, -1] = 1e-12  # no ridge penalty on intercept, guard singular N=1
-    reg = (alpha * max(n, 1)) * eye[None]
+    reg = (alpha * max(n_rows, 1)) * eye[None]
     return torch.linalg.solve(xtx + reg, xty)
+
+
+def _eval_tokenwise_ridge_mse(
+    x: Tensor,
+    y: Tensor,
+    indices: Tensor,
+    mean: Tensor,
+    std: Tensor,
+    weight: Tensor,
+    *,
+    chunk_size: int,
+) -> float:
+    """Evaluate tokenwise ridge MSE over ``indices`` in float64 chunks."""
+    count = int(indices.numel())
+    t_tok = x.shape[1]
+    sq_sum = 0.0
+    n_elems = 0
+    for i in range(0, count, chunk_size):
+        idx = indices[i : i + chunk_size]
+        xc = x[idx].detach().double().cpu()
+        yc = y[idx].detach().double().cpu()
+        z = (xc - mean) / std
+        ones = torch.ones((z.shape[0], t_tok, 1), dtype=torch.float64)
+        aug = torch.cat([z, ones], dim=-1)  # (C, T, D+1)
+        pred = torch.einsum("ctd,tdk->ctk", aug, weight)
+        sq_sum += float((pred - yc).square().sum())
+        n_elems += yc.numel()
+    return sq_sum / max(n_elems, 1)
 
 
 def fit_tokenwise_ridge(
@@ -1176,12 +1344,15 @@ def fit_tokenwise_ridge(
     target_train: Tensor,
     *,
     alphas: Sequence[float] = PROBE_RIDGES,
+    chunk_size: int = 512,
 ) -> TokenwiseRidge:
     """Fit per-token ridge regression mapping ``ActionPredictor`` outputs
     ``(N, 64, D_in)`` to Stage 1 VAE latents ``(N, 64, D_out)``.
 
-    Never fitted on held-out ``Zurich``; selects ``alpha`` on an 80/20 split of
-    ``pred_train`` when ``N >= 5`` and refits on all training rows.
+    Accumulates sufficient statistics in float64 chunks of at most ``chunk_size``
+    rows so peak CPU memory stays bounded even for large ``N`` and ``D_in``.
+    Never fitted on held-out evaluation data; selects ``alpha`` on an 80/20
+    split of ``pred_train`` when ``N >= 5`` and refits on all training rows.
     """
     if pred_train.ndim != 3 or target_train.ndim != 3:
         raise ValueError(
@@ -1192,39 +1363,45 @@ def fit_tokenwise_ridge(
         raise ValueError(
             f"shape mismatch: {tuple(pred_train.shape)} vs {tuple(target_train.shape)}"
         )
-    n, _, _ = pred_train.shape
-    xd = pred_train.double().cpu()
-    yd = target_train.double().cpu()
-    mean = xd.mean(0, keepdim=True)
-    std = xd.std(0, unbiased=False, keepdim=True).clamp(min=1e-8)
-
-    def make_aug(x: Tensor) -> Tensor:
-        z = (x - mean) / std
-        ones = torch.ones(*z.shape[:-1], 1, dtype=torch.float64)
-        return torch.cat([z, ones], dim=-1).transpose(0, 1)  # (T, N, D+1)
-
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     alpha_list = list(alphas)
+    if not alpha_list:
+        raise ValueError("alphas must contain at least one penalty value")
+
+    n = int(pred_train.shape[0])
     best_alpha = alpha_list[0]
     if n >= 5 and len(alpha_list) > 1:
         cut = max(1, (n * 4) // 5)
         perm = torch.randperm(n, generator=torch.Generator().manual_seed(0))
         fit_i, val_i = perm[:cut], perm[cut:]
-        x_fit = make_aug(xd[fit_i])
-        y_fit = yd[fit_i].transpose(0, 1)
-        x_val = make_aug(xd[val_i])
-        y_val = yd[val_i].transpose(0, 1)
+        mean_tr, std_tr = _tokenwise_mean_std(pred_train, fit_i, chunk_size=chunk_size)
+        xtx_tr, xty_tr = _accumulate_tokenwise_ridge(
+            pred_train, target_train, fit_i, mean_tr, std_tr, chunk_size=chunk_size
+        )
+        n_fit = int(fit_i.numel())
         best_err = math.inf
         for alpha in alpha_list:
-            w = _solve_tokenwise_ridge(x_fit, y_fit, alpha)
-            pred_v = torch.einsum("tni,tik->tnk", x_val, w)
-            err = float((pred_v - y_val).square().mean())
+            w = _solve_tokenwise_from_gram(xtx_tr, xty_tr, n_fit, alpha)
+            err = _eval_tokenwise_ridge_mse(
+                pred_train,
+                target_train,
+                val_i,
+                mean_tr,
+                std_tr,
+                w,
+                chunk_size=chunk_size,
+            )
             if err < best_err:
                 best_err = err
                 best_alpha = alpha
+        del xtx_tr, xty_tr
 
-    x_all = make_aug(xd)
-    y_all = yd.transpose(0, 1)
-    weight = _solve_tokenwise_ridge(x_all, y_all, best_alpha)
+    mean, std = _tokenwise_mean_std(pred_train, None, chunk_size=chunk_size)
+    xtx_all, xty_all = _accumulate_tokenwise_ridge(
+        pred_train, target_train, None, mean, std, chunk_size=chunk_size
+    )
+    weight = _solve_tokenwise_from_gram(xtx_all, xty_all, n, best_alpha)
     return TokenwiseRidge(mean=mean, std=std, weight=weight, alpha=best_alpha)
 
 
@@ -1290,6 +1467,10 @@ class SceneDecoder(nn.Module):
         super().__init__()
         self.d_belief = d_belief
         self.val_rel_internal: float | None = None
+        self.register_buffer("_b_mean", torch.zeros(1, d_belief), persistent=False)
+        self.register_buffer("_b_sd", torch.ones(1, d_belief), persistent=False)
+        self._b_mean: Tensor
+        self._b_sd: Tensor
         self.embed = nn.Linear(d_belief, 128 * 4 * 4)
         self.unflatten = nn.Unflatten(1, (128, 4, 4))
         self.stages = nn.Sequential(
@@ -1429,7 +1610,8 @@ def fit_scene_decoder(
     dev = b_train.device
     b_tr_raw = b_train[tr_mask].detach().float().cpu()
     mean = b_tr_raw.mean(0, keepdim=True)
-    sd = max(float(b_tr_raw.var(0, unbiased=False).mean().sqrt()), 1e-12)
+    sd_raw = b_tr_raw.std(0, unbiased=False, keepdim=True)
+    sd = torch.where(sd_raw > 1e-6, sd_raw, torch.ones_like(sd_raw))
     b_tr_std = ((b_tr_raw - mean) / sd).to(dev)
     tr_c_ids = c_ids[tr_mask]
 
@@ -1494,8 +1676,8 @@ def fit_scene_decoder(
 
     if best_state is not None:
         dec.load_state_dict(best_state)
-    dec.register_buffer("_b_mean", mean.cpu(), persistent=False)
-    dec.register_buffer("_b_sd", torch.tensor(sd), persistent=False)
+    dec.register_buffer("_b_mean", mean.to(dev), persistent=False)
+    dec.register_buffer("_b_sd", sd.to(dev), persistent=False)
 
     if b_va_std is not None and va_c_ids is not None and va_clips is not None:
         with torch.no_grad():
@@ -1559,8 +1741,84 @@ class SceneRidge:
         return torch.cat(preds, dim=0)
 
 
+def _scene_mean_std(
+    b_train: Tensor,
+    row_indices: Tensor | None,
+    *,
+    chunk_size: int,
+    device: torch.device,
+) -> tuple[Tensor, Tensor]:
+    """Compute per-column float64 ``(mean, std)`` on ``device`` in two chunked passes."""
+    d = b_train.shape[1]
+    count = int(b_train.shape[0]) if row_indices is None else int(row_indices.numel())
+    sum_x = torch.zeros((1, d), dtype=torch.float64, device=device)
+    for i in range(0, count, chunk_size):
+        idx = (
+            slice(i, min(i + chunk_size, count))
+            if row_indices is None
+            else row_indices[i : i + chunk_size]
+        )
+        bd = b_train[idx].detach().to(device=device, dtype=torch.float64)
+        sum_x += bd.sum(dim=0, keepdim=True)
+    mean = sum_x / max(count, 1)
+
+    sq_diff = torch.zeros((1, d), dtype=torch.float64, device=device)
+    for i in range(0, count, chunk_size):
+        idx = (
+            slice(i, min(i + chunk_size, count))
+            if row_indices is None
+            else row_indices[i : i + chunk_size]
+        )
+        bd = b_train[idx].detach().to(device=device, dtype=torch.float64)
+        sq_diff += (bd - mean).square().sum(dim=0, keepdim=True)
+    std = (sq_diff / max(count, 1)).sqrt().clamp(min=1e-8)
+    return mean, std
+
+
+def _chunked_frame_var(
+    frames_u8: Tensor,
+    c_ids: Tensor,
+    *,
+    out_size: int,
+    chunk_size: int,
+    device: torch.device,
+    per_pixel_mean: bool,
+) -> tuple[float, float, int]:
+    """Compute ``(var, y_sq_sum, n_elems)`` in float64 over ``frames_u8[c_ids]`` on ``device``."""
+    n = int(c_ids.numel())
+    sum_y = (
+        torch.zeros((1, 3, out_size, out_size), dtype=torch.float64, device=device)
+        if per_pixel_mean
+        else torch.zeros((), dtype=torch.float64, device=device)
+    )
+    y_sq_sum = 0.0
+    n_elems = 0
+    for i in range(0, n, chunk_size):
+        y_raw = frames_u8[c_ids[i : i + chunk_size]].to(
+            device=device, non_blocking=(device.type == "cuda")
+        )
+        yf = _squash_frames_double(y_raw, size=out_size)
+        if per_pixel_mean:
+            sum_y += yf.sum(dim=0, keepdim=True)
+        else:
+            sum_y += yf.sum()
+        y_sq_sum += float(yf.square().sum())
+        n_elems += yf.numel()
+    ref_mean = sum_y / max(n, 1) if per_pixel_mean else sum_y / max(n_elems, 1)
+
+    sq_sum = 0.0
+    for i in range(0, n, chunk_size):
+        y_raw = frames_u8[c_ids[i : i + chunk_size]].to(
+            device=device, non_blocking=(device.type == "cuda")
+        )
+        yf = _squash_frames_double(y_raw, size=out_size)
+        sq_sum += float((yf - ref_mean).square().sum())
+    return max(sq_sum / max(n_elems, 1), 1e-12), y_sq_sum, n_elems
+
+
 def _accumulate_scene_ridge(
-    b_sub: Tensor,
+    b_train: Tensor,
+    row_indices: Tensor | None,
     frames_u8: Tensor,
     c_ids_sub: Tensor,
     mean: Tensor,
@@ -1568,18 +1826,27 @@ def _accumulate_scene_ridge(
     *,
     out_size: int,
     chunk_size: int,
+    device: torch.device,
 ) -> tuple[Tensor, Tensor]:
-    """Accumulate ``X_aug^T X_aug`` and ``X_aug^T Y`` in float64 chunks."""
-    d = b_sub.shape[1]
+    """Accumulate ``X_aug^T X_aug`` and ``X_aug^T Y`` in float64 chunks on ``device``."""
+    d = b_train.shape[1]
     p_dim = 3 * out_size * out_size
-    xtx = torch.zeros((d + 1, d + 1), dtype=torch.float64)
-    xty = torch.zeros((d + 1, p_dim), dtype=torch.float64)
-    for i in range(0, b_sub.shape[0], chunk_size):
-        bd = b_sub[i : i + chunk_size].detach().double().cpu()
+    count = int(b_train.shape[0]) if row_indices is None else int(row_indices.numel())
+    xtx = torch.zeros((d + 1, d + 1), dtype=torch.float64, device=device)
+    xty = torch.zeros((d + 1, p_dim), dtype=torch.float64, device=device)
+    for i in range(0, count, chunk_size):
+        idx = (
+            slice(i, min(i + chunk_size, count))
+            if row_indices is None
+            else row_indices[i : i + chunk_size]
+        )
+        bd = b_train[idx].detach().to(device=device, dtype=torch.float64)
         z = (bd - mean) / std
-        ones = torch.ones((z.shape[0], 1), dtype=torch.float64)
+        ones = torch.ones((z.shape[0], 1), dtype=torch.float64, device=device)
         aug = torch.cat([z, ones], dim=-1)
-        y_raw = frames_u8[c_ids_sub[i : i + chunk_size]].cpu()
+        y_raw = frames_u8[c_ids_sub[i : i + chunk_size]].to(
+            device=device, non_blocking=(device.type == "cuda")
+        )
         yf = _squash_frames_double(y_raw, size=out_size).reshape(z.shape[0], p_dim)
         xtx += aug.T @ aug
         xty += aug.T @ yf
@@ -1596,18 +1863,27 @@ def fit_scene_ridge(
     out_size: int = OUT_SIZE[0],
     split_seed: int = EVAL_SEED + 30,
     chunk_size: int = 256,
+    device: torch.device | str | None = None,
 ) -> SceneRidge:
     """Fit closed-form float64 linear Ridge mapping ``b_train`` ``(N, D)`` ->
     squash-resized ``frames_train_u8`` ``(N_clips, 3, H, W)``.
 
-    Selects ``alpha`` on the leak-free internal clip validation split (never
-    touching held-out eval data), then refits on all training clips.
+    Accumulates sufficient statistics and solves linear systems in ``float64`` on
+    ``device`` (defaulting to ``b_train.device``) and returns CPU tensors inside
+    ``SceneRidge``. Selects ``alpha`` via sufficient-statistics validation on the
+    leak-free internal clip validation split, then refits on all training clips.
     """
     if b_train.ndim != 2:
         raise ValueError(f"b_train must be 2-D (N, D), got {tuple(b_train.shape)}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     alpha_list = list(alphas)
     if not alpha_list:
         raise ValueError("alphas must contain at least one penalty value")
+
+    target_device = b_train.device if device is None else torch.device(device)
+    if target_device.type == "cuda":
+        torch.cuda.empty_cache()
 
     n_samples, d = b_train.shape
     n_clips = int(frames_train_u8.shape[0])
@@ -1623,77 +1899,109 @@ def fit_scene_ridge(
         va_clips = None
 
     d1 = d + 1
-    eye = torch.eye(d1, dtype=torch.float64)
+    eye = torch.eye(d1, dtype=torch.float64, device=target_device)
     eye[-1, -1] = 0.0  # unpenalized intercept
     best_alpha = alpha_list[0]
     val_rel_internal: float | None = None
 
     if va_clips is not None and bool(va_mask.any()) and len(alpha_list) > 1:
-        b_tr_d = b_train[tr_mask].detach().double().cpu()
-        mean_tr = b_tr_d.mean(0, keepdim=True)
-        std_tr = b_tr_d.std(0, unbiased=False, keepdim=True).clamp(min=1e-8)
+        tr_idx = torch.nonzero(tr_mask, as_tuple=False).squeeze(1)
+        va_idx = torch.nonzero(va_mask, as_tuple=False).squeeze(1)
+        mean_tr, std_tr = _scene_mean_std(
+            b_train, tr_idx, chunk_size=chunk_size, device=target_device
+        )
         xtx_tr, xty_tr = _accumulate_scene_ridge(
-            b_tr_d,
+            b_train,
+            tr_idx,
             frames_train_u8,
-            c_ids[tr_mask],
+            c_ids[tr_idx],
             mean_tr,
             std_tr,
             out_size=out_size,
             chunk_size=chunk_size,
+            device=target_device,
         )
-        n_tr_rows = int(tr_mask.sum())
-        b_va_d = b_train[va_mask].detach().double().cpu()
-        c_va = c_ids[va_mask]
-        p_dim = 3 * out_size * out_size
+        c_va = c_ids[va_idx]
+        xtx_va, xty_va = _accumulate_scene_ridge(
+            b_train,
+            va_idx,
+            frames_train_u8,
+            c_va,
+            mean_tr,
+            std_tr,
+            out_size=out_size,
+            chunk_size=chunk_size,
+            device=target_device,
+        )
+        va_var, y_va_sq_sum, n_va_elems = _chunked_frame_var(
+            frames_train_u8,
+            c_va,
+            out_size=out_size,
+            chunk_size=chunk_size,
+            device=target_device,
+            per_pixel_mean=len(va_clips) >= 2,
+        )
+        n_tr_rows = int(tr_idx.numel())
         best_err = math.inf
         for alpha in alpha_list:
             reg = (alpha * max(n_tr_rows, 1)) * eye
             reg[-1, -1] = 1e-12
             w = torch.linalg.solve(xtx_tr + reg, xty_tr)
-            sq_sum = 0.0
-            n_elems = 0
-            for i in range(0, b_va_d.shape[0], chunk_size):
-                bd = b_va_d[i : i + chunk_size]
-                z = (bd - mean_tr) / std_tr
-                aug = torch.cat(
-                    [z, torch.ones((z.shape[0], 1), dtype=torch.float64)], dim=-1
-                )
-                pred = aug @ w
-                yf = _squash_frames_double(
-                    frames_train_u8[c_va[i : i + chunk_size]].cpu(), size=out_size
-                ).reshape(z.shape[0], p_dim)
-                sq_sum += float((pred - yf).square().sum())
-                n_elems += yf.numel()
-            err = sq_sum / max(n_elems, 1)
+            # ||X_va W - Y_va||_F^2 = tr(W^T (X_va^T X_va W - 2 X_va^T Y_va)) + ||Y_va||_F^2
+            res = xtx_va @ w
+            res.sub_(xty_va, alpha=2.0)
+            res.mul_(w)
+            sq_sum = float(res.sum()) + y_va_sq_sum
+            del res, w
+            err = max(sq_sum, 0.0) / max(n_va_elems, 1)
             if err < best_err:
                 best_err = err
                 best_alpha = alpha
-        y_va_all = _squash_frames_double(frames_train_u8[c_va].cpu(), size=out_size)
-        ref_mean = (
-            y_va_all.mean(0, keepdim=True) if len(va_clips) >= 2 else y_va_all.mean()
-        )
-        va_var = float((y_va_all - ref_mean).square().mean().clamp(min=1e-12))
         val_rel_internal = best_err / va_var
 
-    b_all_d = b_train.detach().double().cpu()
-    mean_all = b_all_d.mean(0, keepdim=True)
-    std_all = b_all_d.std(0, unbiased=False, keepdim=True).clamp(min=1e-8)
-    xtx_all, xty_all = _accumulate_scene_ridge(
-        b_all_d,
-        frames_train_u8,
-        c_ids,
-        mean_all,
-        std_all,
-        out_size=out_size,
-        chunk_size=chunk_size,
-    )
+        # Reuse disjoint (tr, va) Gram matrices by affine re-standardization M.
+        mean_all, std_all = _scene_mean_std(
+            b_train, None, chunk_size=chunk_size, device=target_device
+        )
+        a_scale = (std_tr / std_all).squeeze(0)
+        b_shift = ((mean_tr - mean_all) / std_all).squeeze(0)
+        xtx_sum = xtx_tr + xtx_va
+        del xtx_tr, xtx_va
+        m = torch.zeros((d1, d1), dtype=torch.float64, device=target_device)
+        m[:d, :d].diagonal().copy_(a_scale)
+        m[d, :d] = b_shift
+        m[d, d] = 1.0
+        xtx_all = m.T @ xtx_sum @ m
+        del xtx_sum, m
+
+        xty_tr.add_(xty_va)
+        del xty_va
+        xty_tr[:d].mul_(a_scale[:, None])
+        xty_tr[:d].add_(b_shift[:, None] * xty_tr[d : d + 1])
+        xty_all = xty_tr
+    else:
+        mean_all, std_all = _scene_mean_std(
+            b_train, None, chunk_size=chunk_size, device=target_device
+        )
+        xtx_all, xty_all = _accumulate_scene_ridge(
+            b_train,
+            None,
+            frames_train_u8,
+            c_ids,
+            mean_all,
+            std_all,
+            out_size=out_size,
+            chunk_size=chunk_size,
+            device=target_device,
+        )
+
     reg_all = (best_alpha * max(n_samples, 1)) * eye
     reg_all[-1, -1] = 1e-12
     weight = torch.linalg.solve(xtx_all + reg_all, xty_all)
     return SceneRidge(
-        mean=mean_all,
-        std=std_all,
-        weight=weight,
+        mean=mean_all.cpu(),
+        std=std_all.cpu(),
+        weight=weight.cpu(),
         alpha=best_alpha,
         out_shape=(3, out_size, out_size),
         val_rel_internal=val_rel_internal,
@@ -1746,6 +2054,13 @@ def _open_sources_for_eval(
         )
         tr_sources = [open_video_source(data_root, conf.data.div2k.train_split)]
         ev_source = open_video_source(data_root, conf.data.div2k.valid_split)
+        return tr_sources, ev_source
+    if conf.data.source == "lsdir":
+        data_root = (
+            lsdir_data_root(conf.data.lsdir.data_version) if root is None else root
+        )
+        tr_sources = [open_video_source(data_root, conf.data.lsdir.train_split)]
+        ev_source = open_video_source(data_root, conf.data.lsdir.valid_split)
         return tr_sources, ev_source
     data_root = tours_data_root(conf.data.tours.data_version) if root is None else root
     held_out = conf.data.tours.held_out
@@ -1849,16 +2164,15 @@ def _collect_posthoc_samples(
                 [_scan_trajectory(policy, clip_len, ctx_gen) for _ in range(n)], dim=0
             )
             if static_frame:
-                ctx_idx = torch.arange(n, dtype=torch.long).repeat_interleave(clip_len)
-                o_ctx = _warp_indexed(
+                o_ctx = _warp_glimpses(
                     raw,
-                    ctx_idx,
-                    a_ctx.reshape(n * clip_len, 2),
+                    a_ctx,
                     out_size=out_size,
                     retention_radius=retention_radius,
                     cutoff_radius=cutoff_radius,
-                ).reshape(n, clip_len, 3, out_size, out_size)
-                raw_sq_f = _squash_frames(raw, size=out_size).cpu()
+                    device=dev,
+                )
+                raw_sq_f = _squash_frames(raw.to(dev), size=out_size).cpu()
                 raw_sq_u8 = (raw_sq_f * 255.0).round().clamp(0, 255).to(torch.uint8)
                 frame_unique_list.append(raw_sq_u8)
                 clips_view: Tensor | None = None
@@ -1870,6 +2184,7 @@ def _collect_posthoc_samples(
                     out_size=out_size,
                     retention_radius=retention_radius,
                     cutoff_radius=cutoff_radius,
+                    device=dev,
                 ).reshape(n, clip_len, 3, out_size, out_size)
                 raw_sq_f = torch.empty(0)
 
@@ -1899,6 +2214,7 @@ def _collect_posthoc_samples(
                         out_size=out_size,
                         retention_radius=retention_radius,
                         cutoff_radius=cutoff_radius,
+                        device=dev,
                     )
                     e_pred_q = models.action_predictor(
                         b_seq[:, src_t], a_q.to(dev), dt_vec
@@ -2020,6 +2336,7 @@ def evaluate_checkpoint(
     ref_vae: PatchVAE | None = None,
     posthoc_steps: int | None = None,
     posthoc_batch: int | None = None,
+    posthoc_lr: float | None = None,
     run_posthoc: bool = True,
 ) -> dict[str, Any]:
     """Run Layer 1/2a/3-axis eval + optional Layer 2b posthoc probes on one checkpoint."""
@@ -2034,6 +2351,7 @@ def evaluate_checkpoint(
 
     steps = conf.measure.posthoc_steps if posthoc_steps is None else posthoc_steps
     batch = conf.measure.posthoc_batch if posthoc_batch is None else posthoc_batch
+    lr = conf.measure.posthoc_lr if posthoc_lr is None else posthoc_lr
     is_s1 = z_eval.stage == "s1"
     clip_len = (
         min(conf.data.static_steps, conf.measure.eval_clip_len)
@@ -2115,6 +2433,7 @@ def evaluate_checkpoint(
         tr_data["o_ctx"].to(dev),
         steps=steps,
         batch=batch,
+        lr=lr,
         seed=conf.seed + 3,
     )
     with torch.no_grad():
@@ -2155,6 +2474,7 @@ def evaluate_checkpoint(
             frames_tr_unique,
             steps=steps,
             batch=batch,
+            lr=lr,
             weight_decay=conf.measure.posthoc_weight_decay,
             val_frac=conf.measure.posthoc_val_frac,
             clip_ids=c_tr_all,
@@ -2167,6 +2487,7 @@ def evaluate_checkpoint(
             val_frac=conf.measure.posthoc_val_frac,
             clip_ids=c_tr_all,
             out_size=conf.data.out_size,
+            device=dev,
         )
 
         ctx_preds: list[Tensor] = []
@@ -2210,6 +2531,7 @@ def evaluate_checkpoint(
             tr_data["frames_final"],
             steps=steps,
             batch=batch,
+            lr=lr,
             weight_decay=conf.measure.posthoc_weight_decay,
             val_frac=conf.measure.posthoc_val_frac,
             clip_ids=tr_data["clip_ids_final"],
@@ -2222,6 +2544,7 @@ def evaluate_checkpoint(
             val_frac=conf.measure.posthoc_val_frac,
             clip_ids=tr_data["clip_ids_final"],
             out_size=conf.data.out_size,
+            device=dev,
         )
         s_mse, s_rel, s_tgt, s_pred = _eval_scene_decoder(
             s_dec,
@@ -2287,6 +2610,7 @@ def posthoc_run(
     device: str | None = None,
     posthoc_steps: int | None = None,
     posthoc_batch: int | None = None,
+    posthoc_lr: float | None = None,
 ) -> Path:
     """Evaluate checkpoints of ``run_dir`` into ``out`` (default ``run_dir / 'posthoc'``)."""
     cfg_raw = yaml.safe_load((run_dir / "config.yaml").read_text())
@@ -2326,6 +2650,7 @@ def posthoc_run(
             ref_vae=ref_vae,
             posthoc_steps=posthoc_steps,
             posthoc_batch=posthoc_batch,
+            posthoc_lr=posthoc_lr,
             run_posthoc=True,
         )
         rows.append(
@@ -2341,10 +2666,225 @@ def posthoc_run(
     return out_dir
 
 
+def _sample_static_squashed_frames(
+    sources: Sequence[VideoFrameSource],
+    n_clips: int,
+    *,
+    out_size: int,
+    seed: int,
+    device: torch.device,
+    batch_size: int = _WARP_BATCH,
+) -> Tensor:
+    """Sample up to ``n_clips`` frames across ``sources`` and squash-resize to uint8 ``(N, 3, S, S)``."""
+    slots = [len(src) for src in sources]
+    total_slots = sum(slots)
+    if total_slots < 1:
+        raise ValueError("sources must contain at least 1 frame")
+    target_clips = min(n_clips, total_slots)
+    takes = [0] * len(sources)
+    rem = target_clips
+    while rem > 0:
+        progressed = False
+        for i, avail in enumerate(slots):
+            if takes[i] < avail and rem > 0:
+                takes[i] += 1
+                rem -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    chunks: list[Tensor] = []
+    for i, (src, take) in enumerate(zip(sources, takes, strict=True)):
+        if take <= 0:
+            continue
+        starts = eval_clip_starts(len(src), clips=take, length=1, seed=seed + i)
+        idx_list = starts.tolist()
+        for b0 in range(0, len(idx_list), batch_size):
+            raw = src.read_slice(idx_list[b0 : b0 + batch_size])
+            sq_f = _squash_frames(raw.to(device), size=out_size)
+            chunks.append((sq_f * 255.0).round().clamp(0, 255).to(torch.uint8).cpu())
+    return torch.cat(chunks, dim=0)
+
+
+@torch.no_grad()
+def _extract_oracle_features(
+    frames_sq_u8: Tensor,
+    *,
+    vae: PatchVAE,
+    pa_encoder: PAEncoder | None = None,
+    world_model: WorldModel | None = None,
+    oracle_mode: str = "vae",
+    precision: str = "fp32",
+    batch_size: int = 128,
+) -> Tensor:
+    """Extract deterministic full-image oracle features ``(N, D_feat)`` on CPU."""
+    dev = vae.log_sigma.device
+    feats: list[Tensor] = []
+    for chunk in frames_sq_u8.split(batch_size):
+        mu, _ = vae.posterior(chunk.to(dev))
+        if oracle_mode == "vae":
+            feat = mu.flatten(1)
+        else:
+            assert pa_encoder is not None
+            e_full = encode_full(pa_encoder, merge(mu), precision=precision)
+            entry_conv = getattr(world_model, "entry_conv", None)
+            if isinstance(entry_conv, nn.Conv2d):
+                img = e_full.reshape(e_full.shape[0], PA_GRID, PA_GRID, -1).movedim(
+                    -1, -3
+                )
+                feat = entry_conv(img).flatten(1)
+            else:
+                feat = e_full.flatten(1)
+        feats.append(feat.detach().float().cpu())
+    return torch.cat(feats, dim=0)
+
+
+def evaluate_scene_decoder_oracle(
+    train_sources: Sequence[VideoFrameSource],
+    eval_source: VideoFrameSource,
+    conf: SaccadeConf,
+    *,
+    models: SaccadeModels | None = None,
+    oracle_mode: str = "vae",
+    device: torch.device | str | None = None,
+    posthoc_train_clips: int | None = None,
+    posthoc_eval_clips: int | None = None,
+    posthoc_steps: int | None = None,
+    posthoc_batch: int | None = None,
+    lr: float | None = None,
+    out_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run Stage 0 full-image ``SceneDecoder`` & ``SceneRidge`` oracle check.
+
+    Extracts deterministic full-image VAE (``mu.flatten(1)``) or PA-Full
+    features from squash-resized ``128x128`` frames, fits ``SceneDecoder`` and
+    ``SceneRidge`` strictly on the internal train/val split of ``train_sources``,
+    and evaluates on held-out ``eval_source``.
+    """
+    if oracle_mode not in ("vae", "pa"):
+        raise ValueError(f"oracle_mode must be 'vae' or 'pa', got {oracle_mode!r}")
+    dev_str = conf.device if device is None else str(device)
+    dev = torch.device(dev_str)
+
+    if models is None:
+        if oracle_mode == "vae":
+            vae = build_vae(
+                seed=conf.seed,
+                device=dev_str,
+                patch=conf.model.vae_patch,
+                channels=conf.model.vae_channels,
+                width=conf.model.vae_width,
+            )
+            pa_enc = None
+            wm: WorldModel | None = None
+        else:
+            if not conf.model.use_pa:
+                raise ValueError("oracle_mode='pa' requires model.use_pa=True")
+            built = build_models(conf, device=dev_str)
+            vae = built.vae
+            pa_enc = built.pa_encoder
+            wm = built.world_model
+    else:
+        vae = models.vae.to(dev)
+        pa_enc = models.pa_encoder.to(dev) if models.pa_encoder is not None else None
+        wm = models.world_model.to(dev)
+        if oracle_mode == "pa" and pa_enc is None:
+            raise ValueError("oracle_mode='pa' requires models.pa_encoder")
+
+    n_tr_req = (
+        conf.measure.posthoc_train_clips
+        if posthoc_train_clips is None
+        else posthoc_train_clips
+    )
+    n_ev_req = (
+        conf.measure.posthoc_eval_clips
+        if posthoc_eval_clips is None
+        else posthoc_eval_clips
+    )
+    steps = conf.measure.posthoc_steps if posthoc_steps is None else posthoc_steps
+    batch = conf.measure.posthoc_batch if posthoc_batch is None else posthoc_batch
+    eff_lr = conf.measure.posthoc_lr if lr is None else lr
+    out_size = conf.data.out_size
+
+    tr_sq_u8 = _sample_static_squashed_frames(
+        train_sources, n_tr_req, out_size=out_size, seed=EVAL_SEED + 10, device=dev
+    )
+    ev_sq_u8 = _sample_static_squashed_frames(
+        [eval_source], n_ev_req, out_size=out_size, seed=EVAL_SEED + 20, device=dev
+    )
+
+    feat_tr = _extract_oracle_features(
+        tr_sq_u8,
+        vae=vae,
+        pa_encoder=pa_enc,
+        world_model=wm,
+        oracle_mode=oracle_mode,
+        precision=conf.model.precision,
+    )
+    feat_ev = _extract_oracle_features(
+        ev_sq_u8,
+        vae=vae,
+        pa_encoder=pa_enc,
+        world_model=wm,
+        oracle_mode=oracle_mode,
+        precision=conf.model.precision,
+    )
+
+    s_dec = fit_scene_decoder(
+        feat_tr.to(dev),
+        tr_sq_u8,
+        steps=steps,
+        batch=batch,
+        lr=eff_lr,
+        weight_decay=conf.measure.posthoc_weight_decay,
+        val_frac=conf.measure.posthoc_val_frac,
+        out_size=out_size,
+        seed=conf.seed + 4,
+    )
+    s_ridge = fit_scene_ridge(
+        feat_tr,
+        tr_sq_u8,
+        val_frac=conf.measure.posthoc_val_frac,
+        out_size=out_size,
+        device=dev,
+    )
+    s_mse, s_rel, s_tgt, s_pred = _eval_scene_decoder(
+        s_dec, feat_ev.to(dev), ev_sq_u8, out_size=out_size
+    )
+    sl_mse, sl_rel, sl_tgt, sl_pred = _eval_scene_ridge(
+        s_ridge, feat_ev, ev_sq_u8, out_size=out_size
+    )
+
+    summary: dict[str, Any] = {
+        "oracle_mode": oracle_mode,
+        "oracle_feat_dim": int(feat_tr.shape[1]),
+        "oracle_n_train": int(feat_tr.shape[0]),
+        "oracle_n_eval": int(ev_sq_u8.shape[0]),
+        "oracle_scene_mse": s_mse,
+        "oracle_scene_val_rel": s_rel,
+        "oracle_scene_lin_mse": sl_mse,
+        "oracle_scene_lin_val_rel": sl_rel,
+        "oracle_scene_lin_alpha": float(s_ridge.alpha),
+        "oracle_scene_val_rel_internal": s_dec.val_rel_internal,
+        "oracle_scene_lin_val_rel_internal": s_ridge.val_rel_internal,
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _save_scene_png(out_dir / "oracle_scene_recon.png", s_tgt, s_pred)
+        _save_scene_png(out_dir / "oracle_scene_lin_recon.png", sl_tgt, sl_pred)
+        write_json(out_dir / "oracle_summary.json", summary)
+    return summary
+
+
 def main(argv: Sequence[str] | None = None) -> Path:
-    """CLI entry point: ``python -m exp.saccade.eval <run_dir> [...]``."""
+    """CLI entry point: ``python -m exp.saccade.eval <run_dir> [...]`` or ``--oracle``."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run_dir", type=Path)
+    parser.add_argument(
+        "run_dir",
+        type=Path,
+        nargs="?",
+        help="Run directory (optional when --oracle is set)",
+    )
     parser.add_argument("--root", type=Path, help="Prepared dataset root")
     parser.add_argument(
         "--out", type=Path, help="Output directory (default: run_dir/posthoc)"
@@ -2359,8 +2899,143 @@ def main(argv: Sequence[str] | None = None) -> Path:
     )
     parser.add_argument("--device", type=str, help="Device override (e.g. cpu, cuda)")
     parser.add_argument("--fit-steps", type=int, help="Posthoc decoder training steps")
+    parser.add_argument("--steps", type=int, help="Alias for --fit-steps")
     parser.add_argument("--fit-batch", type=int, help="Posthoc decoder batch size")
+    parser.add_argument("--fit-lr", type=float, help="Posthoc decoder learning rate")
+    parser.add_argument(
+        "--oracle",
+        action="store_true",
+        help="Run Stage 0 full-image SceneDecoder oracle check",
+    )
+    parser.add_argument(
+        "--oracle-mode",
+        choices=("vae", "pa"),
+        default="vae",
+        help="Oracle feature extractor mode (default: vae)",
+    )
+    parser.add_argument(
+        "--source",
+        choices=("lsdir", "div2k", "tours", "synthetic"),
+        help="Dataset source override when running --oracle without run_dir",
+    )
+    parser.add_argument(
+        "--split",
+        type=str,
+        help="Training split override (e.g. train or div2k_train)",
+    )
+    parser.add_argument(
+        "--train-clips",
+        type=int,
+        help="Posthoc training clips override for --oracle",
+    )
+    parser.add_argument(
+        "--eval-clips",
+        type=int,
+        help="Posthoc eval clips override for --oracle",
+    )
     args = parser.parse_args(argv)
+    steps = args.fit_steps if args.fit_steps is not None else args.steps
+
+    if args.oracle:
+        if args.run_dir is not None and (args.run_dir / "config.yaml").is_file():
+            cfg_raw = yaml.safe_load((args.run_dir / "config.yaml").read_text())
+            conf = from_dict(cfg_raw)
+        else:
+            source = "lsdir" if args.source is None else args.source
+            lsdir_conf = LsdirDataConf(
+                train_split=args.split if args.split is not None else "train"
+            )
+            data_conf = DataConf(
+                source=source,
+                lsdir=lsdir_conf,
+                static_steps=32,
+                src_width=1280,
+                src_height=720,
+                out_size=128,
+                retention_radius=32.0,
+                cutoff_radius=720.0,
+            )
+            measure_conf = MeasureConf(
+                stage="s1",
+                duration=307200.0,
+                every=307200.0,
+                eval_clip_len=32,
+                posthoc_lr=1e-3,
+                posthoc_train_clips=12000,
+                posthoc_eval_clips=100,
+                posthoc_steps=12000,
+                posthoc_batch=128,
+            )
+            conf = SaccadeConf(
+                name="saccade/oracle",
+                device="cpu" if args.device is None else args.device,
+                data=data_conf,
+                measure=measure_conf,
+            )
+
+        if args.device is not None:
+            conf = dataclasses.replace(conf, device=args.device)
+        if args.split is not None:
+            if conf.data.source == "lsdir":
+                conf = dataclasses.replace(
+                    conf,
+                    data=dataclasses.replace(
+                        conf.data,
+                        lsdir=dataclasses.replace(
+                            conf.data.lsdir, train_split=args.split
+                        ),
+                    ),
+                )
+            elif conf.data.source == "div2k":
+                conf = dataclasses.replace(
+                    conf,
+                    data=dataclasses.replace(
+                        conf.data,
+                        div2k=dataclasses.replace(
+                            conf.data.div2k, train_split=args.split
+                        ),
+                    ),
+                )
+
+        configure_determinism(conf.device)
+        tr_sources, ev_source = _open_sources_for_eval(conf, root=args.root)
+        models: SaccadeModels | None = None
+        if args.ckpt is not None:
+            if args.run_dir is None:
+                parser.error("--ckpt with --oracle requires run_dir")
+            models = build_models(conf)
+            ckpt.load_eval(
+                _resolve_ckpt_path(args.run_dir, args.ckpt), models.modules()
+            )
+
+        out_dir = (
+            args.out
+            if args.out is not None
+            else (
+                args.run_dir / "oracle"
+                if args.run_dir is not None
+                else Path("outputs/oracle")
+            )
+        )
+        summary = evaluate_scene_decoder_oracle(
+            tr_sources,
+            ev_source,
+            conf,
+            models=models,
+            oracle_mode=args.oracle_mode,
+            device=conf.device,
+            posthoc_train_clips=args.train_clips,
+            posthoc_eval_clips=args.eval_clips,
+            posthoc_steps=steps,
+            posthoc_batch=args.fit_batch,
+            lr=args.fit_lr,
+            out_dir=out_dir,
+        )
+        print(json.dumps(summary, indent=2))
+        return out_dir
+
+    if args.run_dir is None:
+        parser.error("run_dir is required unless --oracle is set")
     return posthoc_run(
         args.run_dir,
         root=args.root,
@@ -2368,8 +3043,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
         ckpt_path=args.ckpt,
         ref_vae_ckpt=args.ref_vae,
         device=args.device,
-        posthoc_steps=args.fit_steps,
+        posthoc_steps=steps,
         posthoc_batch=args.fit_batch,
+        posthoc_lr=args.fit_lr,
     )
 
 
