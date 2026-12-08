@@ -1,0 +1,37 @@
+# @package _global_
+# Stage 1: static-frame saccade sanity & ablations (K=32, L=16, short budget).
+name: saccade/s1
+program: saccade
+tags: [saccade, s1]
+seed: 0
+device: cpu
+data:
+  source: tours
+  policy: uniform
+  static_steps: 32
+  chunk_size: 16
+  s_max: 64
+model:
+  learner: bp
+  backbone: mingru
+  use_trace: false
+  use_pa: true
+  param: mup
+  precision: bf16
+  compile_model: true
+optim:
+  kind: rmsprop
+  tau: 1.0e5
+  tau_v: 300.0
+measure:
+  stage: s1
+  duration: 32000.0
+  every: 3200.0
+  ckpt_every: 16000.0
+  eval_n_frames: 64
+  eval_n_queries: 16
+  eval_depths: [1, 2, 4, 8, 16, 32]
+ctl:
+  log_every: 32.0
+  resume_every: 3200.0
+  viz_every: 16000.0

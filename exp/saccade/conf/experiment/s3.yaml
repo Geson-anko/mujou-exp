@@ -1,0 +1,40 @@
+# @package _global_
+# Stage 3: 5-node local PC-ALM on continuous 10fps video stream (L=16, 1 loop = 48,000 s).
+name: saccade/s3
+program: saccade
+tags: [saccade, s3, pc-alm]
+seed: 0
+device: cpu
+time:
+  learn_interval: 0.012
+data:
+  source: tours
+  policy: uniform
+  static_steps: 1
+  chunk_size: 16
+  s_max: 64
+model:
+  learner: pc-alm
+  backbone: mingru
+  use_trace: false
+  use_pa: true
+  param: mup
+  precision: bf16
+  compile_model: false
+optim:
+  kind: rmsprop
+  tau: 1.0e5
+  tau_v: 300.0
+measure:
+  stage: s2
+  duration: 48000.0
+  every: 4800.0
+  ckpt_every: 12000.0
+  eval_n_clips: 32
+  eval_clip_len: 64
+  eval_probe_times: [15, 31, 47, 63]
+  eval_deltas: [1, 2, 4, 8, 16]
+ctl:
+  log_every: 16.0
+  resume_every: 4800.0
+  viz_every: 12000.0

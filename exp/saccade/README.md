@@ -1,0 +1,19 @@
+# saccade: 中心窩センサーと厳密因果ストリームによる視覚行動世界モデル
+
+高解像度映像（Walking Tours `854×480` 統一、10 fps）を、中心窩リサイズ（[focus-resize](https://github.com/Geson-anko/focus-resize)）による固定小解像度（`128×128`）の観測系列だけで扱い、厳密因果の単一ストリーム上で 3 段・5 ノード（`VAENode -> [PAEncoderNode ⇄ PAPredictorNode] -> [WorldModelNode ⇄ ActionPredictorNode]`）の局所・非同期 `PC-ALM`（`mujou.pc`）により視覚行動世界モデルを学ぶ実験。
+
+- 全体計画（問い・仮説・センサー仕様・3 段 5 ノード PC-ALM 構成・評価プロトコル・S0〜S3 + S4 ロードマップ・確定した設計判断）: [PLAN.md](PLAN.md)
+- 直交する 4 走査ポリシーの比較実験計画（S0〜S3 詳細、S4 は今後の発展）: [plans/policy-comparison.md](plans/policy-comparison.md)
+- Stage 0〜3 の定量的実験結果と仮説 H1〜H5 判定の正本: [results/README.md](results/README.md)
+- Stage 0〜3 の結果を、構成図・学習曲線・3 seed 分布・posthoc 再構成画像つきで読める 1 枚の HTML レポート: [report.html](report.html)（ブラウザで開く。再生成: `uv run python -m exp.saccade.report.build`）
+- DIV2K 静止画（720p）の空間統合と 5 ノード局所 `PC-ALM` の実験計画（Stage D0〜D3・`SpatialSlotMinGRU`・仮説 `H_D1`〜`H_D5`）: [plans/div2k-static.md](plans/div2k-static.md)
+- DIV2K 静止画（720p）の定量的実験結果と仮説 `H_D1`〜`H_D5` 判定の正本: [results/div2k_static/README.md](results/div2k_static/README.md)
+- DIV2K 静止画（720p）の結果を、構成図・文脈曲線・3 seed 分布・等倍ロスレス復元画像つきで読める 1 枚の HTML レポート: [report-div2k.html](report-div2k.html)（ブラウザで開く。再生成: `uv run python -m exp.saccade.report.build_div2k`）
+- LSDIR 720p ヒューリスティックなし静止画スケーリング実験計画（Stage 0〜3・標準 `StatefulMinGRUStack`・仮説 `H_S0`〜`H_S4`）: [plans/static-scaling.md](plans/static-scaling.md)
+- LSDIR 720p ヒューリスティックなし静止画スケーリング実験結果と仮説 `H_S0`〜`H_S4` 判定の正本: [results/static_scaling/README.md](results/static_scaling/README.md)
+- LSDIR 720p ヒューリスティックなし静止画スケーリングの結果を、スケーリング曲線・Oracle 上限・3 seed 分布・等倍ロスレス復元画像つきで読める 1 枚の HTML レポート: [report-static-scaling.html](report-static-scaling.html)（ブラウザで開く。再生成: `uv run python -m exp.saccade.report.build_static_scaling`）
+- 2D 行動空間走査ポリシーの可視化とカバレッジ比較: [policy-viz.html](policy-viz.html)（ブラウザで開く。再生成: `uv run python -m exp.saccade.policy_viz --out exp/saccade/policy-viz.html`）
+- 状態
+  - Stage 0〜3（Walking Tours `854×480`）完了（S4 能動視覚・ズーム制御は今後の発展）。480p 供給（Mode B）の選定から、静止画 S1・連続動画 1 周 3 seed / 3 周 S2・5 ノード局所 `PC-ALM`（S3, BP との差 `< 0.001`）までを完走し、[results/README.md](results/README.md) と [report.html](report.html) に記録済み。
+  - DIV2K 静止画（`1280×720`, Stage D0〜D3）完了。過学習を防ぐ `eval.py` と `SpatialSlotMinGRU` により `scene_val_rel = 0.5066`（`scene_lin_val_rel = 0.5006`、`r2` seed 1 は `0.4986` / `0.4983`）を達成し、4 ポリシーの 3-seed 再現性と、5 ノード局所 `PC-ALM` と `BP` の一致（`|Δ val_rel| <= 0.0001`）を確認した。仮説 `H_D1`〜`H_D5` はすべて支持として [results/div2k_static/README.md](results/div2k_static/README.md) と [report-div2k.html](report-div2k.html) に記録済み。
+  - LSDIR 720p ヒューリスティックなし静止画スケーリング（Stage 0〜3, BP）完了。黒帯なし `lsdir-720p-af037b6a813b`（`84,991` 枚）・`K = L = 64`・`B_img = 16`・`PA 512×8 + StatefulMinGRUStack (d=2048, l=8) + ActionPredictor (512, 4)`・`10τ〜15τ` の長期学習のみで、held-out `DIV2K_valid_HR` 上で `scene_val_rel = 0.3698 ± 0.0030`（最良 `0.3674`、`scene_lin_val_rel = 0.3764 ± 0.0016`、`wm_rank = 60.61 ± 1.66`）を達成し、空間スロット `SpatialSlotMinGRU`（`0.5066`）から誤差を `-0.137` 改善して `PA-Full` オラクル天井（`0.318–0.338`、`15τ` 後 `0.3379`）まで `+0.029` 差に迫った。目標 `<= 0.30` に届かなかったため `H_S3` は棄却（`H_S0`〜`H_S2` は支持、`H_S4` は不成立/棄却）とし、[results/static_scaling/README.md](results/static_scaling/README.md) と [report-static-scaling.html](report-static-scaling.html) に記録済み。

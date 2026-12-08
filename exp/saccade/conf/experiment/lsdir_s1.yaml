@@ -1,0 +1,67 @@
+# @package _global_
+# Static LSDIR 720p fundamental scaling preset (B_img=16, K=L=32, plain minGRU, BP).
+name: saccade/lsdir_s1
+program: saccade
+tags: [saccade, lsdir, s1]
+seed: 0
+device: cpu
+data:
+  source: lsdir
+  lsdir:
+    data_version: lsdir-720p-af037b6a813b
+    train_split: train
+    valid_split: valid
+    held_out: valid
+  policy: r2
+  static_steps: 32
+  chunk_size: 32
+  batch_size: 16
+  glimpse_micro_batch: 256
+  lag_sampling: uniform
+  shuffle: true
+  gpu_fovea: true
+  s_max: 128
+  src_width: 1280
+  src_height: 720
+  out_size: 128
+  retention_radius: 32.0
+  cutoff_radius: 720.0
+model:
+  learner: bp
+  backbone: mingru
+  d_belief: 1024
+  wm_layers: 4
+  wm_entry_mlp: true
+  wm_pre_norm: true
+  act_pred_width: 256
+  act_pred_heads: 4
+  act_pred_depth: 1
+  use_trace: false
+  use_pa: true
+  param: mup
+  precision: bf16
+  compile_model: true
+optim:
+  kind: rmsprop
+  tau: 30000.0
+  tau_m: 460.8
+  tau_v: 5120.0
+measure:
+  stage: s1
+  duration: 307200.0
+  every: 30720.0
+  ckpt_every: 153600.0
+  eval_n_frames: 100
+  eval_n_queries: 16
+  eval_clip_len: 128
+  eval_depths: [1, 2, 4, 8, 16, 32, 64, 128]
+  posthoc_final: true
+  posthoc_train_clips: 12000
+  posthoc_eval_clips: 100
+  posthoc_steps: 12000
+  posthoc_batch: 128
+  posthoc_lr: 0.001
+ctl:
+  log_every: 512.0
+  resume_every: 76800.0
+  viz_every: 153600.0
