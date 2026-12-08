@@ -33,6 +33,7 @@ from exp.saccade.data import (
     finalize_dataset,
     list_manifest_videos,
     load_eval_clips,
+    lsdir_data_root,
     open_video_source,
     prepare_video,
     projected_dataset_frames,
@@ -128,6 +129,18 @@ class TestManifestAndPaths:
         (ds / "index.json").write_text("{}")
         assert div2k_data_root("div2k-720p-abc123") == ds
 
+    def test_lsdir_data_root_env_and_missing_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("MUJOU_EXP_DATA", str(tmp_path))
+        with pytest.raises(EnvError, match="no prepared LSDIR"):
+            lsdir_data_root("lsdir-720p-missing")
+
+        ds = tmp_path / "lsdir-720p-abc123"
+        ds.mkdir()
+        (ds / "index.json").write_text("{}")
+        assert lsdir_data_root("lsdir-720p-abc123") == ds
+
     def test_validate_manifest_file_rejects_bad_size(self, tmp_path: Path):
         mp4 = tmp_path / "Zurich.mp4"
         mp4.write_bytes(b"wrong-size")
@@ -196,15 +209,27 @@ class TestJpegPack:
             is_enabled = getattr(sys, "_is_gil_enabled")
             assert not is_enabled()
 
-    def test_module_imports_do_not_enable_gil_or_import_dynamo(self):
+    def test_module_imports_do_not_enable_gil_or_import_dynamo(self, tmp_path: Path):
+        pack_dir = tmp_path / "subproc_pack"
         proc = subprocess.run(
             [
                 sys.executable,
                 "-c",
                 (
+                    "import sys, torch; "
+                    "from pathlib import Path; "
                     "import exp.saccade.data, exp.saccade.stream; "
                     "from exp.lib.provenance import assert_free_threaded; "
-                    "assert_free_threaded('import')"
+                    "from exp.saccade.data import JpegPackReader, JpegPackWriter; "
+                    "assert_free_threaded('import'); "
+                    f"p = Path({str(pack_dir)!r}); "
+                    "w = JpegPackWriter(p, (3, 16, 16), quality=92); "
+                    "w.append(torch.zeros((3, 16, 16), dtype=torch.uint8)); "
+                    "w.close(); "
+                    "r = JpegPackReader(p); "
+                    "_ = r[0]; "
+                    "assert_free_threaded('jpeg_pack_roundtrip'); "
+                    "assert not any(m == 'torchvision' or m.startswith('torchvision.') for m in sys.modules)"
                 ),
             ],
             capture_output=True,
@@ -381,6 +406,36 @@ class TestU8FrameSource:
         frames_path.write_bytes(bytes(bad))
         with pytest.raises(ValueError, match="sha256"):
             reader.verify()
+
+    def test_open_video_source_dispatches_per_split_format(self, tmp_path: Path):
+        src = SyntheticVideoSource(4, height=128, width=192, seed=17)
+        frames = [*src.iter_from(0)]
+        root = tmp_path / "mixed_root"
+        with JpegPackWriter(root / "train", (3, 128, 192), quality=92) as w:
+            for f in frames:
+                w.append(f)
+        with U8Writer(root / "valid", (3, 128, 192)) as w:
+            for f in frames:
+                w.append(f)
+        top = {
+            "format": "mixed",
+            "fps": 1.0,
+            "width": 192,
+            "height": 128,
+            "videos": {
+                "train": {"format": "jpeg_pack", "frames": 4},
+                "valid": {"format": "u8", "frames": 4},
+            },
+        }
+        (root / INDEX).write_text(json.dumps(top))
+
+        tr = open_video_source(root, "train")
+        va = open_video_source(root, "valid")
+        assert isinstance(tr, JpegPackReader)
+        assert isinstance(va, U8FrameSource)
+        assert torch.equal(va[2], frames[2])
+        mae = (tr[2].float() - frames[2].float()).abs().mean().item()
+        assert mae < 2.0
 
     def test_concurrent_u8_reads_keep_gil_disabled(self, tmp_path: Path):
         src = SyntheticVideoSource(12, height=48, width=64, seed=5)

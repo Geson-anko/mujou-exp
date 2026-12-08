@@ -141,11 +141,41 @@ def _add_mingru_mults(
     for p in wm.entry_conv.parameters():
         _set_mult(out, p, 1.0)
 
-    # Input layer maps fixed-size 2050-dim entry vector -> d_model.
-    _set_mult(out, wm.first.gate.weight, 1.0)
+    if wm.entry_mlp is not None:
+        lin0 = wm.entry_mlp[0]
+        lin2 = wm.entry_mlp[2]
+        if not isinstance(lin0, nn.Linear) or not isinstance(lin2, nn.Linear):
+            raise ValueError(
+                "expected nn.Linear layers in StatefulMinGRUStack.entry_mlp"
+            )
+        _set_mult(out, lin0.weight, 1.0)
+        if lin0.bias is not None:
+            _set_mult(out, lin0.bias, 1.0)
+        k_entry = wm.entry_hidden / base_width
+        entry_mult = 1.0 / k_entry
+        _set_mult(out, lin2.weight, entry_mult)
+        if lin2.bias is not None:
+            _set_mult(out, lin2.bias, 1.0)
+        first_mult = entry_mult
+    else:
+        # Input layer maps fixed-size 2050-dim entry vector -> d_model.
+        first_mult = 1.0
+
+    _set_mult(out, wm.first.gate.weight, first_mult)
     _set_mult(out, wm.first.gate.bias, 1.0)
-    _set_mult(out, wm.first.candidate.weight, 1.0)
+    _set_mult(out, wm.first.candidate.weight, first_mult)
     _set_mult(out, wm.first.candidate.bias, 1.0)
+
+    if wm.norms is not None:
+        for norm in wm.norms:
+            if not isinstance(norm, nn.RMSNorm):
+                raise ValueError(
+                    f"expected RMSNorm in StatefulMinGRUStack.norms, got {type(norm).__name__}"
+                )
+            if norm.weight is not None:
+                _set_mult(out, norm.weight, 1.0)
+    if wm.out_norm is not None and wm.out_norm.weight is not None:
+        _set_mult(out, wm.out_norm.weight, 1.0)
 
     # Residual hidden layers map d_model -> d_model.
     for layer in wm.rest:
@@ -249,19 +279,43 @@ def _add_action_predictor_mults(
         if pred.slot_dim is not None
         else pred.d_belief / wm_base_width
     )
+    k_pred = pred.width / wm_base_width
+    pred_mult = 1.0 / k_pred
+
     _set_mult(out, pred.mem_proj.weight, 1.0 / k_mem)
     if pred.mem_proj.bias is not None:
         _set_mult(out, pred.mem_proj.bias, 1.0)
 
     _set_mult(out, pred.query_base, 1.0)
 
-    for mod in (*pred.cond_mlp, pred.block, pred.norm_out, pred.out):
-        for sub in mod.modules():
-            if isinstance(sub, (nn.Linear, nn.LayerNorm)):
+    cond0 = pred.cond_mlp[0]
+    cond2 = pred.cond_mlp[2]
+    if not isinstance(cond0, nn.Linear) or not isinstance(cond2, nn.Linear):
+        raise ValueError("expected nn.Linear layers in ActionPredictor.cond_mlp")
+    _set_mult(out, cond0.weight, 1.0)
+    if cond0.bias is not None:
+        _set_mult(out, cond0.bias, 1.0)
+    _set_mult(out, cond2.weight, pred_mult)
+    if cond2.bias is not None:
+        _set_mult(out, cond2.bias, 1.0)
+
+    for blk in (pred.block, *pred.extra_blocks):
+        for sub in blk.modules():
+            if isinstance(sub, nn.Linear):
+                _set_mult(out, sub.weight, pred_mult)
+                if sub.bias is not None:
+                    _set_mult(out, sub.bias, 1.0)
+            elif isinstance(sub, nn.LayerNorm):
                 if sub.weight is not None:
                     _set_mult(out, sub.weight, 1.0)
                 if sub.bias is not None:
                     _set_mult(out, sub.bias, 1.0)
+
+    for p in pred.norm_out.parameters():
+        _set_mult(out, p, 1.0)
+    _set_mult(out, pred.out.weight, pred_mult)
+    if pred.out.bias is not None:
+        _set_mult(out, pred.out.bias, 1.0)
 
 
 def mup_mults(

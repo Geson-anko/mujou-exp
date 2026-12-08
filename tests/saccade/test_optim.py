@@ -206,6 +206,98 @@ class TestMupMults:
         with pytest.raises(ValueError, match="width"):
             mup_mults(pa_encoder=enc, pa_predictor=pred)
 
+    def test_mingru_entry_mlp_prenorm_and_scaled_action_predictor_mults(self):
+        wm, act = build_world_model(
+            "mingru",
+            seed=0,
+            d_belief=1024,
+            entry_hidden=512,
+            entry_mlp=True,
+            pre_norm=True,
+            act_pred_width=512,
+            act_pred_heads=8,
+            act_pred_depth=3,
+            param="mup",
+        )
+        assert isinstance(wm, StatefulMinGRUStack)
+        assert wm.entry_mlp is not None
+        assert wm.norms is not None and wm.out_norm is not None
+
+        mults = mup_mults(world_model=wm, action_predictor=act)
+        all_params = [p for mod in (wm, act) for p in mod.parameters()]
+        assert all(p in mults for p in all_params)
+
+        k_entry = 512.0 / 256.0  # 2.0
+        k_wm = 1024.0 / 256.0  # 4.0
+        k_pred = 512.0 / 256.0  # 2.0
+
+        for p in wm.entry_conv.parameters():
+            assert mults[p] == 1.0
+        assert mults[wm.entry_mlp[0].weight] == 1.0  # type: ignore[index]
+        assert mults[wm.entry_mlp[0].bias] == 1.0  # type: ignore[index]
+        assert mults[wm.entry_mlp[2].weight] == pytest.approx(1.0 / k_entry)  # type: ignore[index]
+        assert mults[wm.entry_mlp[2].bias] == 1.0  # type: ignore[index]
+        assert mults[wm.first.gate.weight] == pytest.approx(1.0 / k_entry)
+        assert mults[wm.first.gate.bias] == 1.0
+        assert mults[wm.first.candidate.weight] == pytest.approx(1.0 / k_entry)
+        assert mults[wm.first.candidate.bias] == 1.0
+        for norm in wm.norms:
+            assert norm.weight is not None  # type: ignore[union-attr]
+            assert mults[norm.weight] == 1.0  # type: ignore[index]
+        assert wm.out_norm.weight is not None
+        assert mults[wm.out_norm.weight] == 1.0
+        for layer in wm.rest:
+            assert isinstance(layer, ResidualMinGRU)
+            assert mults[layer.cell.gate.weight] == pytest.approx(1.0 / k_wm)
+            assert mults[layer.cell.gate.bias] == 1.0
+            assert mults[layer.cell.candidate.weight] == pytest.approx(1.0 / k_wm)
+            assert mults[layer.cell.candidate.bias] == 1.0
+
+        assert mults[act.mem_proj.weight] == pytest.approx(1.0 / k_wm)
+        assert mults[act.mem_proj.bias] == 1.0
+        assert mults[act.query_base] == 1.0
+        assert mults[act.cond_mlp[0].weight] == 1.0  # type: ignore[index]
+        assert mults[act.cond_mlp[0].bias] == 1.0  # type: ignore[index]
+        assert mults[act.cond_mlp[2].weight] == pytest.approx(1.0 / k_pred)  # type: ignore[index]
+        assert mults[act.cond_mlp[2].bias] == 1.0  # type: ignore[index]
+        assert len(act.extra_blocks) == 2
+        for blk in (act.block, *act.extra_blocks):
+            for sub in blk.modules():
+                if isinstance(sub, nn.Linear):
+                    assert mults[sub.weight] == pytest.approx(1.0 / k_pred)
+                    if sub.bias is not None:
+                        assert mults[sub.bias] == 1.0
+                elif isinstance(sub, nn.LayerNorm):
+                    if sub.weight is not None:
+                        assert mults[sub.weight] == 1.0
+                    if sub.bias is not None:
+                        assert mults[sub.bias] == 1.0
+        for p in act.norm_out.parameters():
+            assert mults[p] == 1.0
+        assert mults[act.out.weight] == pytest.approx(1.0 / k_pred)
+        assert mults[act.out.bias] == 1.0
+
+        # pre_norm=True without entry_mlp keeps first at 1.0; k_pred=1 parity at width=256.
+        wm_no_mlp, act_w256 = build_world_model(
+            "mingru",
+            seed=1,
+            d_belief=512,
+            entry_mlp=False,
+            pre_norm=True,
+            act_pred_width=256,
+            act_pred_heads=4,
+            act_pred_depth=3,
+        )
+        assert isinstance(wm_no_mlp, StatefulMinGRUStack)
+        mults_2 = mup_mults(world_model=wm_no_mlp, action_predictor=act_w256)
+        assert mults_2[wm_no_mlp.first.gate.weight] == 1.0
+        assert mults_2[wm_no_mlp.first.candidate.weight] == 1.0
+        assert mults_2[act_w256.cond_mlp[2].weight] == 1.0  # type: ignore[index]
+        assert mults_2[act_w256.out.weight] == 1.0
+        for blk in (act_w256.block, *act_w256.extra_blocks):
+            for p in blk.parameters():
+                assert mults_2[p] == 1.0
+
 
 class TestTimeScaledODEAndResume:
     @pytest.mark.parametrize("kind", ["rmsprop", "adamw"])

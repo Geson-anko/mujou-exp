@@ -5,8 +5,10 @@ import math
 import pytest
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 
-from exp.saccade.pa import ENC_WIDTH, INIT_STD, TOKEN_DIM, build_pa
+from exp.lib.mingru import ResidualMinGRU
+from exp.saccade.pa import ENC_WIDTH, INIT_STD, RMS_EPS, TOKEN_DIM, build_pa
 from exp.saccade.vae import build_vae
 from exp.saccade.world_model import (
     BELIEF_DIM,
@@ -277,6 +279,229 @@ class TestStatefulMinGRUStack:
             assert ga is not None and gb is not None
             for a_g, b_g in zip(ga, gb, strict=True):
                 assert torch.equal(a_g, b_g)
+
+    @pytest.mark.parametrize(
+        ("entry_mlp", "pre_norm"),
+        [(True, False), (False, True), (True, True)],
+        ids=["entry_mlp", "pre_norm", "entry_mlp+pre_norm"],
+    )
+    @pytest.mark.parametrize("zero_s0", [True, False], ids=["s0=0", "s0!=0"])
+    def test_entry_mlp_and_prenorm_scan_matches_step_by_step_float64(
+        self, entry_mlp: bool, pre_norm: bool, zero_s0: bool
+    ):
+        torch.manual_seed(10)
+        wm = StatefulMinGRUStack(
+            d_in_pa=16,
+            grid=4,
+            entry_channels=8,
+            d_model=12,
+            layers=4,
+            entry_mlp=entry_mlp,
+            entry_hidden=16,
+            pre_norm=pre_norm,
+        ).double()
+        b, length = 3, 7
+        e_seq = torch.randn(b, length, 16, 16, dtype=torch.float64, requires_grad=True)
+        a_seq = torch.randn(b, length, 2, dtype=torch.float64, requires_grad=True)
+        if zero_s0:
+            states = tuple(
+                torch.zeros(b, 12, dtype=torch.float64, requires_grad=True)
+                for _ in range(4)
+            )
+        else:
+            states = tuple(
+                torch.randn(b, 12, dtype=torch.float64, requires_grad=True)
+                for _ in range(4)
+            )
+        resets = torch.tensor(
+            [
+                [False, False, True, False, False, True, False],
+                [True, False, False, True, False, False, False],
+                [False, False, False, False, False, False, True],
+            ]
+        )
+
+        b_scan, next_scan = wm(e_seq, a_seq, states, resets)
+        b_ref, next_ref = _step_by_step_oracle(wm, e_seq, a_seq, states, resets)
+
+        torch.testing.assert_close(b_scan, b_ref, rtol=0, atol=1e-12)
+        for s_g, s_w in zip(next_scan, next_ref, strict=True):
+            torch.testing.assert_close(s_g, s_w, rtol=0, atol=1e-12)
+
+        w_out = torch.randn_like(b_scan)
+        w_next = [torch.randn_like(s) for s in next_scan]
+        loss_scan = (b_scan * w_out).sum() + sum(
+            (s * w).sum() for s, w in zip(next_scan, w_next, strict=True)
+        )
+        loss_ref = (b_ref * w_out).sum() + sum(
+            (s * w).sum() for s, w in zip(next_ref, w_next, strict=True)
+        )
+
+        wrt = [e_seq, a_seq, *states, *wm.parameters()]
+        g_scan = torch.autograd.grad(loss_scan, wrt)
+        g_ref = torch.autograd.grad(loss_ref, wrt)
+        for ga, gb in zip(g_scan, g_ref, strict=True):
+            torch.testing.assert_close(ga, gb, rtol=0, atol=1e-12)
+
+    def test_prenorm_residual_adds_to_unnormed_stream_and_retains_unnormed_states(self):
+        torch.manual_seed(11)
+        wm = StatefulMinGRUStack(
+            d_in_pa=8,
+            grid=4,
+            entry_channels=4,
+            d_model=4,
+            layers=2,
+            entry_mlp=True,
+            entry_hidden=8,
+            pre_norm=True,
+        ).double()
+        assert wm.norms is not None and wm.out_norm is not None
+        norm0 = wm.norms[0]
+        layer0 = wm.rest[0]
+        assert isinstance(norm0, torch.nn.RMSNorm)
+        assert isinstance(layer0, ResidualMinGRU)
+        assert norm0.weight is not None
+        with torch.no_grad():
+            norm0.weight.copy_(torch.tensor([0.5, 2.0, 1.5, 0.25], dtype=torch.float64))
+            wm.out_norm.weight.copy_(
+                torch.tensor([3.0, 0.5, 1.0, 2.0], dtype=torch.float64)
+            )
+
+        e_seq = torch.randn(2, 1, 16, 8, dtype=torch.float64) * 5.0
+        a_seq = torch.randn(2, 1, 2, dtype=torch.float64)
+        s0 = torch.randn(2, 4, dtype=torch.float64) * 3.0
+        s1 = torch.randn(2, 4, dtype=torch.float64) * 3.0
+
+        u = wm.encode_inputs(e_seq, a_seq)
+        y0 = wm.first(u[:, 0], s0)
+        y_in = F.rms_norm(y0, (4,), norm0.weight, eps=RMS_EPS)
+        h1 = layer0.cell(F.gelu(y_in), s1)
+        # Residual adds h1 to un-normed y0 (not y_in), while next_states retains (y0, h1).
+        want_b = F.rms_norm(y0 + h1, (4,), wm.out_norm.weight, eps=RMS_EPS)
+
+        b_scan, next_scan = wm(e_seq, a_seq, (s0, s1))
+        b_step, next_step = wm.step_forward(u[:, 0], (s0, s1))
+
+        torch.testing.assert_close(b_scan[:, 0], want_b, rtol=0, atol=1e-12)
+        torch.testing.assert_close(b_step, want_b, rtol=0, atol=1e-12)
+        torch.testing.assert_close(next_scan[0], y0, rtol=0, atol=1e-12)
+        torch.testing.assert_close(next_scan[1], h1, rtol=0, atol=1e-12)
+        torch.testing.assert_close(next_step[0], y0, rtol=0, atol=1e-12)
+        torch.testing.assert_close(next_step[1], h1, rtol=0, atol=1e-12)
+
+    @pytest.mark.parametrize(
+        ("entry_mlp", "pre_norm"),
+        [(True, False), (False, True), (True, True)],
+    )
+    def test_make_traces_raises_for_entry_mlp_or_pre_norm(
+        self, entry_mlp: bool, pre_norm: bool
+    ):
+        wm = StatefulMinGRUStack(
+            d_in_pa=16,
+            grid=4,
+            entry_channels=8,
+            d_model=12,
+            layers=2,
+            entry_mlp=entry_mlp,
+            entry_hidden=16,
+            pre_norm=pre_norm,
+        )
+        with pytest.raises(ValueError, match="MinGRUTrace"):
+            wm.make_traces((1,))
+
+    @pytest.mark.parametrize("param", ["mup", "sp"])
+    def test_init_mingru_stack_mup_scaling_and_bf16_autocast(self, param: str):
+        wm_small, _ = build_world_model(
+            "mingru",
+            seed=0,
+            d_belief=512,
+            entry_hidden=512,
+            entry_mlp=True,
+            pre_norm=True,
+            param=param,
+        )
+        wm_big, _ = build_world_model(
+            "mingru",
+            seed=0,
+            d_belief=2048,
+            entry_hidden=1024,
+            entry_mlp=True,
+            pre_norm=True,
+            param=param,
+        )
+        assert isinstance(wm_small, StatefulMinGRUStack)
+        assert isinstance(wm_big, StatefulMinGRUStack)
+        assert wm_small.entry_mlp is not None and wm_big.entry_mlp is not None
+        assert wm_small.norms is not None and wm_big.norms is not None
+        assert wm_small.out_norm is not None and wm_big.out_norm is not None
+
+        for wm, d_belief, entry_hidden in (
+            (wm_small, 512, 512),
+            (wm_big, 2048, 1024),
+        ):
+            assert wm.entry_mlp is not None
+            assert wm.norms is not None and wm.out_norm is not None
+            lin0 = wm.entry_mlp[0]
+            lin2 = wm.entry_mlp[2]
+            assert isinstance(lin0, torch.nn.Linear) and isinstance(
+                lin2, torch.nn.Linear
+            )
+            k_wm = d_belief / 256.0
+            k_entry = entry_hidden / 256.0
+            entry_std = INIT_STD * (k_entry**-0.5 if param == "mup" else 1.0)
+            wm_std = INIT_STD * (k_wm**-0.5 if param == "mup" else 1.0)
+
+            assert 0.8 * INIT_STD < float(lin0.weight.detach().std()) < 1.2 * INIT_STD
+            assert torch.equal(lin0.bias, torch.zeros_like(lin0.bias))
+            assert 0.8 * entry_std < float(lin2.weight.detach().std()) < 1.2 * entry_std
+            assert torch.equal(lin2.bias, torch.zeros_like(lin2.bias))
+            for lin in (wm.first.gate, wm.first.candidate):
+                assert (
+                    0.8 * entry_std < float(lin.weight.detach().std()) < 1.2 * entry_std
+                )
+                assert torch.equal(lin.bias, torch.zeros_like(lin.bias))
+            for layer in wm.rest:
+                assert isinstance(layer, ResidualMinGRU)
+                for lin in (layer.cell.gate, layer.cell.candidate):
+                    assert (
+                        0.8 * wm_std < float(lin.weight.detach().std()) < 1.2 * wm_std
+                    )
+                    assert torch.equal(lin.bias, torch.zeros_like(lin.bias))
+            for norm in wm.norms:
+                assert isinstance(norm, torch.nn.RMSNorm)
+                assert norm.weight is not None
+                assert torch.equal(norm.weight, torch.ones_like(norm.weight))
+            assert wm.out_norm.weight is not None
+            assert torch.equal(wm.out_norm.weight, torch.ones_like(wm.out_norm.weight))
+
+        # pre_norm=True without entry_mlp keeps first at INIT_STD.
+        wm_prenorm, _ = build_world_model(
+            "mingru",
+            seed=0,
+            d_belief=1024,
+            entry_mlp=False,
+            pre_norm=True,
+            param="mup",
+        )
+        assert isinstance(wm_prenorm, StatefulMinGRUStack)
+        assert (
+            0.8 * INIT_STD
+            < float(wm_prenorm.first.gate.weight.detach().std())
+            < 1.2 * INIT_STD
+        )
+
+        # Verify bf16 autocast runs cleanly with finite gradients.
+        e_seq = torch.randn(2, 3, 64, ENC_WIDTH, dtype=torch.float32)
+        a_seq = torch.rand(2, 3, 2, dtype=torch.float32) * 2.0 - 1.0
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            b_seq, next_states = wm_small(e_seq, a_seq)
+        assert torch.isfinite(b_seq).all()
+        loss = b_seq.float().square().mean() + sum(
+            s.float().square().mean() for s in next_states
+        )
+        loss.backward()
+        for p in wm_small.parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all()
 
 
 class TestSpatialSlotMinGRU:
@@ -580,6 +805,56 @@ class TestActionPredictor:
         # All-invalid mask yields 0 loss and exact 0 gradient.
         all_false = torch.zeros(4, dtype=torch.bool)
         loss0 = wm_loss(pred, tgt_nan, all_false)
-        assert float(loss0) == 0.0
+        assert float(loss0.detach()) == 0.0
         g0 = torch.autograd.grad(loss0, pred)[0]
         assert torch.equal(g0, torch.zeros_like(g0))
+
+    @pytest.mark.parametrize("param", ["mup", "sp"])
+    def test_scaled_width_and_depth_init_and_depth1_backward_compat(self, param: str):
+        torch.manual_seed(0)
+        pred = ActionPredictor(
+            d_belief=512,
+            width=512,
+            heads=8,
+            depth=3,
+            target_dim=ENC_WIDTH,
+            param=param,
+        )
+        assert len(pred.extra_blocks) == 2
+        b = torch.randn(3, 512)
+        a_q = torch.rand(3, 2) * 2.0 - 1.0
+        dt = torch.tensor([0, 2, 8])
+        out = pred(b, a_q, dt)
+        assert out.shape == (3, 64, ENC_WIDTH)
+
+        k_pred = 512.0 / 256.0
+        scale = k_pred**-0.5 if param == "mup" else 1.0
+        hid_std = INIT_STD * scale
+        out_std = (1.0 / math.sqrt(512.0)) * scale
+        mem_std = INIT_STD * ((512.0 / 256.0) ** -0.5)
+
+        cond0 = pred.cond_mlp[0]
+        cond2 = pred.cond_mlp[2]
+        assert isinstance(cond0, torch.nn.Linear) and isinstance(cond2, torch.nn.Linear)
+        assert 0.8 * INIT_STD < float(cond0.weight.detach().std()) < 1.2 * INIT_STD
+        assert 0.8 * hid_std < float(cond2.weight.detach().std()) < 1.2 * hid_std
+        for blk in (pred.block, *pred.extra_blocks):
+            for mod in blk.modules():
+                if isinstance(mod, torch.nn.Linear):
+                    assert (
+                        0.8 * hid_std < float(mod.weight.detach().std()) < 1.2 * hid_std
+                    )
+        assert 0.8 * out_std < float(pred.out.weight.detach().std()) < 1.2 * out_std
+        assert (
+            0.8 * mem_std < float(pred.mem_proj.weight.detach().std()) < 1.2 * mem_std
+        )
+
+        # depth=1 keeps state_dict backward compatible (no extra_blocks keys).
+        pred_d1 = ActionPredictor(
+            d_belief=BELIEF_DIM, width=PRED_WIDTH, depth=1, target_dim=ENC_WIDTH
+        )
+        assert len(pred_d1.extra_blocks) == 0
+        assert not any(k.startswith("extra_blocks") for k in pred_d1.state_dict())
+
+        with pytest.raises(ValueError, match="depth"):
+            ActionPredictor(depth=0)

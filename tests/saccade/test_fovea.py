@@ -11,6 +11,7 @@ from exp.saccade.fovea import (
     action_to_focus,
     build_sampling_grid,
     focus_resize,
+    focus_resize_multi,
 )
 
 
@@ -248,3 +249,186 @@ class TestFocusResize:
         assert focus.grad is not None
         assert torch.isfinite(focus.grad).all()
         assert focus.grad.abs().sum().item() > 0.0
+
+
+class TestFocusResizeMulti:
+    @pytest.mark.parametrize("decay_rate", [None, 0.05])
+    @pytest.mark.parametrize("num_glimpses", [1, 5])
+    def test_matches_stacked_focus_resize_float64_and_uint8(
+        self, decay_rate: float | None, num_glimpses: int
+    ):
+        gen = torch.Generator().manual_seed(123)
+        batch, channels, height, width = 3, 3, 24, 32
+        out_size = (14, 10)  # non-square (out_w, out_h) catches axis swaps
+        images = (
+            torch.rand(
+                (batch, channels, height, width), generator=gen, dtype=torch.float64
+            )
+            * 255.0
+        )
+        # Mix interior, near-border, and out-of-bounds focus coordinates.
+        focus = torch.stack(
+            [
+                torch.rand((batch, num_glimpses), generator=gen, dtype=torch.float64)
+                * (width + 4.0)
+                - 2.0,
+                torch.rand((batch, num_glimpses), generator=gen, dtype=torch.float64)
+                * (height + 4.0)
+                - 2.0,
+            ],
+            dim=-1,
+        )
+        r, R = 3.0, 20.0
+
+        actual = focus_resize_multi(
+            images,
+            focus,
+            retention_radius=r,
+            cutoff_radius=R,
+            out_size=out_size,
+            decay_rate=decay_rate,
+        )
+        assert actual.shape == (batch, num_glimpses, channels, out_size[1], out_size[0])
+
+        stacked_ref = torch.stack(
+            [
+                focus_resize(
+                    images,
+                    focus[:, k],
+                    retention_radius=r,
+                    cutoff_radius=R,
+                    out_size=out_size,
+                    decay_rate=decay_rate,
+                )
+                for k in range(num_glimpses)
+            ],
+            dim=1,
+        )
+
+        max_diff = (actual - stacked_ref).abs().max().item()
+        assert max_diff < 1e-12
+
+        actual_u8 = actual.clamp(0.0, 255.0).round().to(torch.uint8)
+        ref_u8 = stacked_ref.clamp(0.0, 255.0).round().to(torch.uint8)
+        assert torch.equal(actual_u8, ref_u8)
+
+    @pytest.mark.parametrize("decay_rate", [None, 0.05])
+    def test_gradients_match_stacked_focus_resize(self, decay_rate: float | None):
+        gen = torch.Generator().manual_seed(77)
+        batch, num_glimpses = 3, 4
+        out_size = (12, 10)
+        base_images = torch.rand((batch, 3, 22, 28), generator=gen, dtype=torch.float64)
+        base_focus = torch.stack(
+            [
+                torch.rand((batch, num_glimpses), generator=gen, dtype=torch.float64)
+                * 24.0
+                + 2.0,
+                torch.rand((batch, num_glimpses), generator=gen, dtype=torch.float64)
+                * 18.0
+                + 2.0,
+            ],
+            dim=-1,
+        )
+        weights = torch.randn(
+            (batch, num_glimpses, 3, out_size[1], out_size[0]),
+            generator=gen,
+            dtype=torch.float64,
+        )
+
+        images_multi = base_images.clone().requires_grad_(True)
+        focus_multi = base_focus.clone().requires_grad_(True)
+        out_multi = focus_resize_multi(
+            images_multi,
+            focus_multi,
+            retention_radius=2.5,
+            cutoff_radius=16.0,
+            out_size=out_size,
+            decay_rate=decay_rate,
+        )
+        (out_multi * weights).sum().backward()
+
+        images_ref = base_images.clone().requires_grad_(True)
+        focus_ref = base_focus.clone().requires_grad_(True)
+        out_ref = torch.stack(
+            [
+                focus_resize(
+                    images_ref,
+                    focus_ref[:, k],
+                    retention_radius=2.5,
+                    cutoff_radius=16.0,
+                    out_size=out_size,
+                    decay_rate=decay_rate,
+                )
+                for k in range(num_glimpses)
+            ],
+            dim=1,
+        )
+        (out_ref * weights).sum().backward()
+
+        assert images_multi.grad is not None and images_ref.grad is not None
+        assert focus_multi.grad is not None and focus_ref.grad is not None
+        assert torch.isfinite(images_multi.grad).all()
+        assert torch.isfinite(focus_multi.grad).all()
+        assert images_multi.grad.abs().sum().item() > 0.0
+        assert focus_multi.grad.abs().sum().item() > 0.0
+        assert (images_multi.grad - images_ref.grad).abs().max().item() < 1e-12
+        assert (focus_multi.grad - focus_ref.grad).abs().max().item() < 1e-12
+
+    @pytest.mark.parametrize(
+        (
+            "images_shape",
+            "images_dtype",
+            "focus_shape",
+            "focus_dtype",
+            "out_size",
+            "msg",
+        ),
+        [
+            ((3, 16, 16), torch.float32, (2, 3, 2), torch.float32, (8, 8), "images"),
+            ((2, 3, 16, 16), torch.uint8, (2, 3, 2), torch.float32, (8, 8), "floating"),
+            ((2, 3, 16, 1), torch.float32, (2, 3, 2), torch.float32, (8, 8), "spatial"),
+            ((2, 3, 1, 16), torch.float32, (2, 3, 2), torch.float32, (8, 8), "spatial"),
+            ((2, 3, 16, 16), torch.float32, (2, 2), torch.float32, (8, 8), "focus"),
+            ((2, 3, 16, 16), torch.float32, (3, 3, 2), torch.float32, (8, 8), "focus"),
+            ((2, 3, 16, 16), torch.float32, (2, 3, 3), torch.float32, (8, 8), "focus"),
+            ((2, 3, 16, 16), torch.float32, (2, 0, 2), torch.float32, (8, 8), "K >= 1"),
+            ((2, 3, 16, 16), torch.float32, (2, 3, 2), torch.int64, (8, 8), "floating"),
+            ((2, 3, 16, 16), torch.float32, (2, 3, 2), torch.float64, (8, 8), "dtype"),
+            (
+                (2, 3, 16, 16),
+                torch.float32,
+                (2, 3, 2),
+                torch.float32,
+                (1, 8),
+                "out_size",
+            ),
+            (
+                (2, 3, 16, 16),
+                torch.float32,
+                (2, 3, 2),
+                torch.float32,
+                (8, 1),
+                "out_size",
+            ),
+        ],
+    )
+    def test_invalid_inputs_raise_value_error(
+        self,
+        images_shape: tuple[int, ...],
+        images_dtype: torch.dtype,
+        focus_shape: tuple[int, ...],
+        focus_dtype: torch.dtype,
+        out_size: tuple[int, int],
+        msg: str,
+    ):
+        images = torch.zeros(images_shape, dtype=images_dtype)
+        focus = torch.zeros(focus_shape, dtype=focus_dtype)
+        with pytest.raises(ValueError) as exc:
+            focus_resize_multi(
+                images,
+                focus,
+                retention_radius=2.0,
+                cutoff_radius=12.0,
+                out_size=out_size,
+            )
+        assert msg in str(exc.value)

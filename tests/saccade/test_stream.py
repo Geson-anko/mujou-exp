@@ -10,13 +10,14 @@ from torch import Tensor
 
 from exp.lib.video_io import INDEX, U8Writer
 from exp.saccade.data import SyntheticVideoSource, VideoFrameSource
-from exp.saccade.fovea import action_to_focus, focus_resize
+from exp.saccade.fovea import action_to_focus, focus_resize, focus_resize_multi
 from exp.saccade.policies import POLICY_NAMES
 from exp.saccade.stream import (
     CUTOFF_RADIUS,
     OUT_SIZE,
     RETENTION_RADIUS,
     SRC_SIZE,
+    BatchedStaticSaccadeStream,
     CausalSaccadeStream,
     SaccadeChunk,
     SaccadeStep,
@@ -444,3 +445,208 @@ class TestStateDictResume:
         assert ref.current_location() == resumed.current_location()
         assert ref.steps_seen == resumed.steps_seen
         assert ref.frames_seen == resumed.frames_seen
+
+
+class TestLagSamplingAndBatchedStaticStream:
+    def test_uniform_vs_log_uniform_lag_distribution(self):
+        src = SyntheticVideoSource(600, height=64, width=96, seed=9)
+
+        def _make(lag_sampling: str) -> CausalSaccadeStream:
+            return CausalSaccadeStream(
+                {"v0": src},
+                policy="uniform",
+                static_steps=1,
+                s_max=32,
+                src_size=(96, 64),
+                out_size=(32, 32),
+                retention_radius=6.0,
+                cutoff_radius=40.0,
+                lag_sampling=lag_sampling,
+                policy_seed=1,
+                query_seed=2,
+            )
+
+        s_log = _make("log_uniform")
+        s_uni = _make("uniform")
+        c_log = s_log.next_chunk(600)
+        c_uni = s_uni.next_chunk(600)
+
+        lags_log = torch.where(c_log.is_past, c_log.tgt_offset, c_log.src_offset)[32:]
+        lags_uni = torch.where(c_uni.is_past, c_uni.tgt_offset, c_uni.src_offset)[32:]
+        assert int(lags_uni.min()) == 1
+        assert int(lags_uni.max()) == 32
+        # Uniform median on [1, 32] is ~16.5; log-uniform median is ~5.66.
+        assert 13.0 <= float(lags_uni.float().median()) <= 20.0
+        assert 3.0 <= float(lags_log.float().median()) <= 9.0
+        assert int((lags_uni > 16).sum()) > int((lags_log > 16).sum()) + 100
+
+        with pytest.raises(ValueError, match="lag_sampling"):
+            CausalSaccadeStream({"v0": src}, lag_sampling="exponential")
+
+    @pytest.mark.parametrize("lag_sampling", ["log_uniform", "uniform"])
+    @pytest.mark.parametrize(("static_steps", "chunk_size"), [(8, 4), (8, 8)])
+    def test_batched_b1_matches_causal_stream_bit_for_bit(
+        self, lag_sampling: str, static_steps: int, chunk_size: int
+    ):
+        src = SyntheticVideoSource(4, height=64, width=96, seed=17)
+        causal = CausalSaccadeStream(
+            {"v0": src},
+            policy="r2",
+            static_steps=static_steps,
+            s_max=16,
+            src_size=(96, 64),
+            out_size=(32, 32),
+            retention_radius=8.0,
+            cutoff_radius=48.0,
+            lag_sampling=lag_sampling,
+            policy_seed=5,
+            query_seed=7,
+        )
+        batched = BatchedStaticSaccadeStream(
+            {"v0": src},
+            policy="r2",
+            batch_size=1,
+            static_steps=static_steps,
+            s_max=16,
+            src_size=(96, 64),
+            out_size=(32, 32),
+            retention_radius=8.0,
+            cutoff_radius=48.0,
+            lag_sampling=lag_sampling,
+            shuffle=False,
+            policy_seed=5,
+            query_seed=7,
+        )
+
+        # Traverse >1 full epoch to verify wrap parity as well.
+        n_chunks = (5 * static_steps) // chunk_size
+        for _ in range(n_chunks):
+            c_ref = causal.next_chunk(chunk_size)
+            raw = batched.next_batch_raw(chunk_size)
+            focus = action_to_focus(raw.action, (96, 64))
+            warped = focus_resize_multi(
+                raw.frames_u8.float() / 255.0,
+                focus,
+                retention_radius=8.0,
+                cutoff_radius=48.0,
+                out_size=(32, 32),
+                decay_rate=None,
+            )[0]
+            obs = (warped * 255.0).round().clamp(0, 255).to(torch.uint8)
+
+            assert torch.equal(obs, c_ref.obs)
+            assert torch.equal(raw.action[0], c_ref.action)
+            assert torch.equal(raw.reset[0], c_ref.reset)
+            assert torch.equal(raw.seg_id[0], c_ref.seg_id)
+            assert torch.equal(raw.frame_idx[0], c_ref.frame_idx)
+            assert torch.equal(raw.query_valid[0], c_ref.query_valid)
+            assert torch.equal(raw.is_past[0], c_ref.is_past)
+            assert torch.equal(raw.src_offset[0], c_ref.src_offset)
+            assert torch.equal(raw.tgt_offset[0], c_ref.tgt_offset)
+            assert torch.equal(raw.delta_t[0], c_ref.delta_t)
+            assert torch.equal(raw.target_action[0], c_ref.target_action)
+
+    def test_batched_b3_independent_policies_resets_and_epoch_shuffle(self):
+        src = SyntheticVideoSource(10, height=64, width=96, seed=31)
+        stream = BatchedStaticSaccadeStream(
+            src,
+            policy="r2",
+            batch_size=3,
+            static_steps=8,
+            s_max=16,
+            src_size=(96, 64),
+            out_size=(32, 32),
+            retention_radius=8.0,
+            cutoff_radius=48.0,
+            lag_sampling="uniform",
+            shuffle=True,
+            policy_seed=10,
+            query_seed=20,
+            shuffle_seed=30,
+        )
+
+        seen_frames: list[int] = []
+        # 4 episodes of K=8 split into L=4 chunks -> 8 chunks -> 12 image draws.
+        for ep in range(4):
+            c0 = stream.next_batch_raw(4)
+            c1 = stream.next_batch_raw(4)
+            assert bool(c0.frame_changed.all())
+            assert not bool(c1.frame_changed.any())
+            assert torch.equal(c0.frames_u8, c1.frames_u8)
+
+            assert bool(c0.reset[:, 0].all())
+            assert not bool(c0.reset[:, 1:].any())
+            assert not bool(c1.reset.any())
+            assert not bool(c0.query_valid[:, 0].any())
+            assert bool(c0.query_valid[:, 1:].all())
+            assert bool(c1.query_valid.all())
+            assert bool((c0.delta_t == 0).all())
+            assert bool((c1.delta_t == 0).all())
+            assert bool((c0.seg_id == ep).all())
+            assert bool((c1.seg_id == ep).all())
+
+            # Independent policies yield distinct trajectories across streams.
+            assert not torch.equal(c0.action[0], c0.action[1])
+            assert not torch.equal(c0.action[1], c0.action[2])
+            seen_frames.extend(int(x) for x in c0.frame_idx[:, 0].tolist())
+
+        # First 10 draws cover all 10 images in the epoch without replacement.
+        assert len(seen_frames) == 12
+        assert set(seen_frames[:10]) == set(range(10))
+        assert seen_frames[:10] != list(range(10))
+        assert stream.epoch == 1
+        assert stream.frames_seen == 12
+        assert stream.steps_seen == 3 * 4 * 8
+
+    @pytest.mark.parametrize("pause_chunks", [0, 1, 2, 5])
+    def test_batched_state_dict_resume_is_bit_exact(
+        self, tmp_path: Path, pause_chunks: int
+    ):
+        def _make() -> BatchedStaticSaccadeStream:
+            return BatchedStaticSaccadeStream(
+                [
+                    ("a", SyntheticVideoSource(5, height=64, width=96, seed=1)),
+                    ("b", SyntheticVideoSource(4, height=64, width=96, seed=2)),
+                ],
+                policy="ior",
+                batch_size=3,
+                static_steps=6,
+                s_max=8,
+                src_size=(96, 64),
+                out_size=(32, 32),
+                retention_radius=6.0,
+                cutoff_radius=40.0,
+                lag_sampling="uniform",
+                shuffle=True,
+                policy_seed=101,
+                query_seed=202,
+                shuffle_seed=303,
+            )
+
+        ref = _make()
+        resumed = _make()
+        for _ in range(pause_chunks):
+            ref.next_batch_raw(3)
+
+        ckpt_path = tmp_path / "batched_stream.pt"
+        torch.save(ref.state_dict(), ckpt_path)
+        resumed.load_state_dict(torch.load(ckpt_path, weights_only=False))
+
+        for _ in range(4):
+            a = ref.next_batch_raw(3)
+            b = resumed.next_batch_raw(3)
+            assert torch.equal(a.frames_u8, b.frames_u8)
+            assert torch.equal(a.frame_changed, b.frame_changed)
+            assert torch.equal(a.action, b.action)
+            assert torch.equal(a.reset, b.reset)
+            assert torch.equal(a.seg_id, b.seg_id)
+            assert torch.equal(a.frame_idx, b.frame_idx)
+            assert torch.equal(a.query_valid, b.query_valid)
+            assert torch.equal(a.is_past, b.is_past)
+            assert torch.equal(a.src_offset, b.src_offset)
+            assert torch.equal(a.tgt_offset, b.tgt_offset)
+            assert torch.equal(a.delta_t, b.delta_t)
+            assert torch.equal(a.target_action, b.target_action)
+        assert ref.steps_seen == resumed.steps_seen
+        assert ref.frames_seen == resumed.frames_seen
+        assert ref.epoch == resumed.epoch

@@ -20,6 +20,7 @@ from exp.saccade.data import (
     SyntheticVideoSource,
     VideoFrameSource,
     div2k_data_root,
+    lsdir_data_root,
     open_video_source,
     tours_data_root,
     train_videos,
@@ -30,6 +31,7 @@ from exp.saccade.eval import (
     build_models,
     evaluate_checkpoint,
 )
+from exp.saccade.fovea import action_to_focus, focus_resize_multi
 from exp.saccade.optim import make_optimizers
 from exp.saccade.pa import PA_GRID, draw_spatial_rect_masks
 from exp.saccade.pc_net import (
@@ -41,7 +43,7 @@ from exp.saccade.pc_net import (
 )
 from exp.saccade.runner import Schedule, every
 from exp.saccade.schema import SaccadeConf
-from exp.saccade.stream import CausalSaccadeStream
+from exp.saccade.stream import BatchedStaticSaccadeStream, CausalSaccadeStream
 from exp.saccade.vae import picture as vae_picture
 
 __all__ = [
@@ -57,21 +59,23 @@ NOISE_SEED = 13
 
 def schedule_of(conf: SaccadeConf) -> Schedule:
     """Build ``runner.Schedule`` in chunk units from ``SaccadeConf``."""
-    chunk_dt = conf.data.chunk_size * conf.time.frame
+    advance_dt = conf.data.batch_size * conf.data.chunk_size * conf.time.frame
     m, ctl = conf.measure, conf.ctl
     ckpt_at = (
-        tuple(round(t / chunk_dt) for t in m.ckpt_times) if m.ckpt_every == 0.0 else ()
+        tuple(round(t / advance_dt) for t in m.ckpt_times)
+        if m.ckpt_every == 0.0
+        else ()
     )
     return Schedule(
-        units=round(m.duration / chunk_dt),
+        units=round(m.duration / advance_dt),
         unit="step",
-        seconds=chunk_dt,
-        log=every(ctl.log_every, chunk_dt),
-        evaluate=every(m.every, chunk_dt),
-        ckpt=every(m.ckpt_every, chunk_dt),
+        seconds=advance_dt,
+        log=every(ctl.log_every, advance_dt),
+        evaluate=every(m.every, advance_dt),
+        ckpt=every(m.ckpt_every, advance_dt),
         ckpt_at=ckpt_at,
-        viz=every(ctl.viz_every, chunk_dt),
-        resume=every(ctl.resume_every, chunk_dt),
+        viz=every(ctl.viz_every, advance_dt),
+        resume=every(ctl.resume_every, advance_dt),
         test=ctl.eval_test,
     )
 
@@ -105,6 +109,11 @@ def _resolve_sources(
         return [
             (d.div2k.train_split, open_video_source(root, d.div2k.train_split))
         ], open_video_source(root, d.div2k.valid_split)
+    if d.source == "lsdir":
+        root = lsdir_data_root(d.lsdir.data_version)
+        return [
+            (d.lsdir.train_split, open_video_source(root, d.lsdir.train_split))
+        ], open_video_source(root, d.lsdir.valid_split)
     root = tours_data_root(d.tours.data_version)
     held = d.tours.held_out
     tr_names = train_videos(root, held_out=held)
@@ -129,6 +138,9 @@ class SaccadeBuilt:
         self._run_dir = run_dir
         self._dev = torch.device(conf.device)
         self._chunk_len = conf.data.chunk_size
+        self._batch_size = conf.data.batch_size
+        self._glimpse_micro_batch = conf.data.glimpse_micro_batch
+        self._batched = conf.data.batch_size > 1 or conf.data.gpu_fovea
         self._dt_step = conf.time.frame
         self._beta = conf.model.beta
         self._precision = conf.model.precision
@@ -147,19 +159,44 @@ class SaccadeBuilt:
 
         self._train_sources = [src for _, src in tr_sources]
         self._eval_source = ev_source
-        self.stream = CausalSaccadeStream(
-            tr_sources,
-            policy=conf.data.policy,
-            static_steps=conf.data.static_steps,
-            s_max=conf.data.s_max,
-            frame_dt=conf.time.frame,
-            src_size=(conf.data.src_width, conf.data.src_height),
-            out_size=(conf.data.out_size, conf.data.out_size),
-            retention_radius=conf.data.retention_radius,
-            cutoff_radius=conf.data.cutoff_radius,
-            policy_seed=conf.seed,
-            query_seed=conf.seed + 1,
-        )
+        self.stream: CausalSaccadeStream | None
+        self.batch_stream: BatchedStaticSaccadeStream | None
+        self._gpu_frames_f: Tensor | None = None
+        if self._batched:
+            self.stream = None
+            self.batch_stream = BatchedStaticSaccadeStream(
+                tr_sources,
+                policy=conf.data.policy,
+                batch_size=self._batch_size,
+                static_steps=conf.data.static_steps,
+                s_max=conf.data.s_max,
+                frame_dt=conf.time.frame,
+                src_size=(conf.data.src_width, conf.data.src_height),
+                out_size=(conf.data.out_size, conf.data.out_size),
+                retention_radius=conf.data.retention_radius,
+                cutoff_radius=conf.data.cutoff_radius,
+                lag_sampling=conf.data.lag_sampling,
+                shuffle=conf.data.shuffle,
+                policy_seed=conf.seed,
+                query_seed=conf.seed + 1,
+                shuffle_seed=conf.seed,
+            )
+        else:
+            self.batch_stream = None
+            self.stream = CausalSaccadeStream(
+                tr_sources,
+                policy=conf.data.policy,
+                static_steps=conf.data.static_steps,
+                s_max=conf.data.s_max,
+                frame_dt=conf.time.frame,
+                src_size=(conf.data.src_width, conf.data.src_height),
+                out_size=(conf.data.out_size, conf.data.out_size),
+                retention_radius=conf.data.retention_radius,
+                cutoff_radius=conf.data.cutoff_radius,
+                lag_sampling=conf.data.lag_sampling,
+                policy_seed=conf.seed,
+                query_seed=conf.seed + 1,
+            )
         self.models: SaccadeModels = build_models(conf)
         self._eval_set = ZurichEvalSet.from_conf(conf, ev_source)
 
@@ -233,7 +270,7 @@ class SaccadeBuilt:
                 tau_v=conf.optim.tau_v,
                 eps=conf.optim.eps,
                 weight_decay=conf.optim.weight_decay,
-                time_scale=float(self._chunk_len),
+                time_scale=float(self._batch_size * self._chunk_len),
                 param=conf.model.param,
             )
             for name, mod in self.models.modules().items():
@@ -243,13 +280,19 @@ class SaccadeBuilt:
                 self.models.world_model,
                 s_max=conf.data.s_max,
                 use_trace=conf.model.use_trace,
+                batch_size=self._batch_size,
                 dtype=self.models.vae.log_sigma.dtype,
                 device=conf.device,
             )
 
         if resume is not None:
             h = resume["host"]
-            self.stream.load_state_dict(h["stream"])
+            if self._batched:
+                assert self.batch_stream is not None
+                self.batch_stream.load_state_dict(h["batch_stream"])
+            else:
+                assert self.stream is not None
+                self.stream.load_state_dict(h["stream"])
             self._noise_gen.set_state(h["noise_gen"])
             self._acc.copy_(h["acc"])
             self._last_obs = h["last_obs"]
@@ -266,28 +309,101 @@ class SaccadeBuilt:
         return self._schedule
 
     def advance(self) -> None:
-        chunk = self.stream.next_chunk(self._chunk_len)
         dt = self.models.vae.log_sigma.dtype
-        vae_grid = self.conf.data.out_size // self.conf.model.vae_patch
+        out_sz = self.conf.data.out_size
+        vae_grid = out_sz // self.conf.model.vae_patch
         vae_ch = self.conf.model.vae_channels
-        u = torch.rand(chunk.obs.shape, generator=self._noise_gen, dtype=dt)
-        eps = torch.randn(
-            (self._chunk_len, vae_grid, vae_grid, vae_ch),
-            generator=self._noise_gen,
-            dtype=dt,
-        )
-        pa_hidden = draw_spatial_rect_masks(
-            self._chunk_len, grid=PA_GRID, gen=self._noise_gen
-        )
-        sample = chunk_to_sample(
-            chunk,
-            u=u,
-            eps=eps,
-            pa_hidden=pa_hidden,
-            dtype=dt,
-            device=self._dev,
-        )
-        self._last_obs = chunk.obs[-min(8, len(chunk.obs)) :].clone()
+        if self._batched:
+            assert self.batch_stream is not None
+            raw = self.batch_stream.next_batch_raw(self._chunk_len)
+            if self._gpu_frames_f is None:
+                self._gpu_frames_f = (
+                    raw.frames_u8.to(device=self._dev, dtype=torch.float32) / 255.0
+                )
+            elif bool(raw.frame_changed.any()):
+                changed = raw.frame_changed
+                self._gpu_frames_f[changed] = (
+                    raw.frames_u8[changed].to(device=self._dev, dtype=torch.float32)
+                    / 255.0
+                )
+            act_f = raw.action.to(device=self._dev, dtype=torch.float32)
+            focus = action_to_focus(
+                act_f, (self.conf.data.src_width, self.conf.data.src_height)
+            )
+            warped = focus_resize_multi(
+                self._gpu_frames_f,
+                focus,
+                retention_radius=self.conf.data.retention_radius,
+                cutoff_radius=self.conf.data.cutoff_radius,
+                out_size=(out_sz, out_sz),
+                decay_rate=None,
+            )
+            obs_u8 = (warped * 255.0).round().clamp(0, 255).to(torch.uint8).contiguous()
+            u = torch.rand(obs_u8.shape, generator=self._noise_gen, dtype=dt).to(
+                self._dev
+            )
+            eps = torch.randn(
+                (self._batch_size, self._chunk_len, vae_grid, vae_grid, vae_ch),
+                generator=self._noise_gen,
+                dtype=dt,
+            ).to(self._dev)
+            pa_hidden = (
+                draw_spatial_rect_masks(
+                    self._batch_size * self._chunk_len,
+                    grid=PA_GRID,
+                    gen=self._noise_gen,
+                )
+                .reshape(self._batch_size, self._chunk_len, PA_GRID * PA_GRID)
+                .to(self._dev)
+            )
+            mask = torch.ones(
+                (self._batch_size, self._chunk_len), dtype=torch.bool, device=self._dev
+            )
+            sample: dict[str, Tensor] = {
+                "obs": obs_u8,
+                "u": u,
+                "eps": eps,
+                "pa_hidden": pa_hidden,
+                "a": raw.action.to(device=self._dev, dtype=dt),
+                "reset": raw.reset.to(device=self._dev, dtype=torch.bool),
+                "seg_id": raw.seg_id.to(device=self._dev, dtype=torch.long),
+                "query_valid": raw.query_valid.to(device=self._dev, dtype=torch.bool),
+                "src_offset": raw.src_offset.to(device=self._dev, dtype=torch.long),
+                "tgt_offset": raw.tgt_offset.to(device=self._dev, dtype=torch.long),
+                "delta_t": raw.delta_t.to(device=self._dev, dtype=torch.long),
+                "target_action": raw.target_action.to(device=self._dev, dtype=dt),
+                "mask": mask,
+            }
+            if self._chunk_len >= 8:
+                self._last_obs = obs_u8[0, -8:].detach().cpu().clone()
+            else:
+                flat_obs = obs_u8.reshape(-1, 3, out_sz, out_sz)
+                self._last_obs = (
+                    flat_obs[-min(8, len(flat_obs)) :].detach().cpu().clone()
+                )
+            if self._learner == "pc-alm":
+                sample = {k: v[0] for k, v in sample.items()}
+        else:
+            assert self.stream is not None
+            chunk = self.stream.next_chunk(self._chunk_len)
+            u = torch.rand(chunk.obs.shape, generator=self._noise_gen, dtype=dt)
+            eps = torch.randn(
+                (self._chunk_len, vae_grid, vae_grid, vae_ch),
+                generator=self._noise_gen,
+                dtype=dt,
+            )
+            pa_hidden = draw_spatial_rect_masks(
+                self._chunk_len, grid=PA_GRID, gen=self._noise_gen
+            )
+            sample = chunk_to_sample(
+                chunk,
+                u=u,
+                eps=eps,
+                pa_hidden=pa_hidden,
+                dtype=dt,
+                device=self._dev,
+            )
+            self._last_obs = chunk.obs[-min(8, len(chunk.obs)) :].clone()
 
         if self._learner == "pc-alm":
             assert self._net is not None and self._run is not None
@@ -329,6 +445,7 @@ class SaccadeBuilt:
                 dt_step=self._dt_step,
                 beta=self._beta,
                 precision=self._precision,
+                glimpse_micro_batch=self._glimpse_micro_batch,
             )
             n_val = float(out["n_valid"])
             self._acc += torch.tensor(
@@ -395,11 +512,16 @@ class SaccadeBuilt:
 
     def resume_state(self) -> tuple[Mapping[str, Any], dict[str, Any]]:
         host: dict[str, Any] = {
-            "stream": self.stream.state_dict(),
             "noise_gen": self._noise_gen.get_state(),
             "acc": self._acc.clone(),
             "last_obs": None if self._last_obs is None else self._last_obs.clone(),
         }
+        if self._batched:
+            assert self.batch_stream is not None
+            host["batch_stream"] = self.batch_stream.state_dict()
+        else:
+            assert self.stream is not None
+            host["stream"] = self.stream.state_dict()
         if self._learner == "pc-alm":
             assert self._run is not None
             return self._run.state_dict(), host

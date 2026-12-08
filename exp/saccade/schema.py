@@ -15,6 +15,7 @@ from omegaconf import MISSING
 
 __all__ = [
     "BACKBONES",
+    "LAG_SAMPLINGS",
     "LEARNERS",
     "OPTIMIZER_KINDS",
     "PARAM_MODES",
@@ -27,6 +28,7 @@ __all__ = [
     "CtlConf",
     "DataConf",
     "Div2kDataConf",
+    "LsdirDataConf",
     "MeasureConf",
     "ModelConf",
     "OptimConf",
@@ -38,7 +40,8 @@ __all__ = [
 
 PROGRAMS = ("saccade",)
 PHASES = ("explore", "confirm")
-SOURCES = ("tours", "div2k", "synthetic")
+SOURCES = ("tours", "div2k", "lsdir", "synthetic")
+LAG_SAMPLINGS = ("log_uniform", "uniform")
 POLICIES = (
     "uniform",
     "r2",
@@ -112,15 +115,31 @@ class Div2kDataConf:
 
 
 @dataclass(kw_only=True)
+class LsdirDataConf:
+    """Prepared 720p LSDIR dataset coordinates (read by provenance)."""
+
+    data_version: str = "lsdir-720p"
+    train_split: str = "train"
+    valid_split: str = "valid"
+    held_out: str = "valid"
+
+
+@dataclass(kw_only=True)
 class DataConf:
     """Causal monocular stream & foveated sensor configuration."""
 
     source: str = "tours"
     tours: ToursConf = field(default_factory=ToursConf)
     div2k: Div2kDataConf = field(default_factory=Div2kDataConf)
+    lsdir: LsdirDataConf = field(default_factory=LsdirDataConf)
     policy: str = "uniform"
     static_steps: int = 1  # 32 in S1, 1 in S2/S3
     chunk_size: int = 16  # 16 main, 10 for c=10, 1 for B=1 / MinGRUTrace
+    batch_size: int = 1
+    glimpse_micro_batch: int = 256
+    lag_sampling: str = "log_uniform"
+    shuffle: bool = False
+    gpu_fovea: bool = False
     s_max: int = 64
     src_width: int = 854
     src_height: int = 480
@@ -135,9 +154,12 @@ class DataConf:
     def __post_init__(self) -> None:
         _check_choice("data.source", self.source, SOURCES)
         _check_choice("data.policy", self.policy, POLICIES)
+        _check_choice("data.lag_sampling", self.lag_sampling, LAG_SAMPLINGS)
         for name in (
             "static_steps",
             "chunk_size",
+            "batch_size",
+            "glimpse_micro_batch",
             "s_max",
             "synthetic_videos",
             "synthetic_frames",
@@ -194,12 +216,15 @@ class ModelConf:
     wm_d_slot: int = 64
     wm_slot_sigma: float = 0.4
     wm_entry_hidden: int = 512
+    wm_entry_mlp: bool = False
+    wm_pre_norm: bool = False
     wm_vit_width: int = 384
     wm_vit_heads: int = 6
     wm_vit_depth: int = 2
     wm_window: int = 16
     act_pred_width: int = 256
     act_pred_heads: int = 4
+    act_pred_depth: int = 1
 
     def __post_init__(self) -> None:
         _check_choice("model.learner", self.learner, LEARNERS)
@@ -231,6 +256,7 @@ class ModelConf:
             "wm_window",
             "act_pred_width",
             "act_pred_heads",
+            "act_pred_depth",
         ):
             if getattr(self, name) < 1:
                 raise ValueError(
@@ -306,6 +332,7 @@ class MeasureConf:
     posthoc_batch: int = 64
     posthoc_train_clips: int = 800
     posthoc_eval_clips: int = 100
+    posthoc_lr: float = 3e-4
     posthoc_weight_decay: float = 1e-2
     posthoc_val_frac: float = 0.1
     ref_vae_ckpt: str | None = None
@@ -356,6 +383,7 @@ class MeasureConf:
                 "measure.posthoc_weight_decay must be finite and >= 0, "
                 f"got {self.posthoc_weight_decay!r}"
             )
+        _check_pos_finite("measure.posthoc_lr", self.posthoc_lr)
         if not (0.0 <= self.posthoc_val_frac < 1.0) or not math.isfinite(
             self.posthoc_val_frac
         ):
@@ -410,23 +438,54 @@ class SaccadeConf:
                 raise ValueError(
                     f"model.use_trace requires data.chunk_size=1, got {self.data.chunk_size}"
                 )
+            if self.data.batch_size > 1:
+                raise ValueError(
+                    f"model.use_trace requires data.batch_size=1, got {self.data.batch_size}"
+                )
+            if self.model.wm_entry_mlp or self.model.wm_pre_norm:
+                raise ValueError(
+                    "model.use_trace is incompatible with model.wm_entry_mlp or model.wm_pre_norm"
+                )
         if self.model.use_trace and self.model.compile_model:
             raise ValueError(
                 "model.use_trace and model.compile_model cannot both be True"
+            )
+        if self.data.batch_size > 1 or self.data.gpu_fovea:
+            if self.data.static_steps <= 1:
+                raise ValueError(
+                    "data.batch_size > 1 and data.gpu_fovea require static mode "
+                    f"(data.static_steps > 1), got {self.data.static_steps}"
+                )
+            if self.data.static_steps % self.data.chunk_size != 0:
+                raise ValueError(
+                    f"data.static_steps ({self.data.static_steps}) must be a multiple of "
+                    f"data.chunk_size ({self.data.chunk_size}) when batch_size > 1 or gpu_fovea=True"
+                )
+        if (
+            self.data.source == "lsdir"
+            and self.measure.eval_clip_len < self.data.static_steps
+        ):
+            raise ValueError(
+                f"measure.eval_clip_len ({self.measure.eval_clip_len}) must be >= "
+                f"data.static_steps ({self.data.static_steps}) when data.source == 'lsdir'"
             )
         if self.data.out_size % self.model.vae_patch != 0:
             raise ValueError(
                 f"data.out_size ({self.data.out_size}) must divide model.vae_patch ({self.model.vae_patch})"
             )
-        dt_chunk = self.data.chunk_size * self.time.frame
+        advance_dt = self.data.batch_size * self.data.chunk_size * self.time.frame
         for t in [*self.measure.ckpt_times, self.measure.duration]:
-            k = t / dt_chunk
+            k = t / advance_dt
             if abs(k - round(k)) > 1e-6:
                 raise ValueError(
-                    f"{t} s is not a whole number of chunks of {dt_chunk} s "
-                    f"(chunk_size={self.data.chunk_size} * frame={self.time.frame})"
+                    f"{t} s is not a whole number of chunks of {advance_dt} s "
+                    f"(batch_size={self.data.batch_size} * chunk_size={self.data.chunk_size} * frame={self.time.frame})"
                 )
         if self.model.learner == "pc-alm":
+            if self.data.batch_size > 1:
+                raise ValueError(
+                    f"model.learner='pc-alm' requires data.batch_size=1, got {self.data.batch_size}"
+                )
             min_li = 6 * self.time.period
             if self.time.learn_interval < min_li - 1e-12:
                 raise ValueError(

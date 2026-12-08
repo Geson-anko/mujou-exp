@@ -165,14 +165,21 @@ class _HistoryRing(Stateful):
         d_in_pa: int,
         dtype: torch.dtype,
         device: torch.device,
+        batch_size: int = 1,
     ) -> None:
         if capacity < 1:
             raise ValueError(f"ring capacity must be >= 1, got {capacity}")
+        if batch_size < 1:
+            raise ValueError(f"ring batch_size must be >= 1, got {batch_size}")
         self.capacity = capacity
-        self.b = torch.zeros(capacity, d_belief, dtype=dtype, device=device)
-        self.a = torch.zeros(capacity, ACTION_DIM, dtype=dtype, device=device)
-        self.e = torch.zeros(capacity, n_tok, d_in_pa, dtype=dtype, device=device)
-        self.seg = torch.full((capacity,), -1, dtype=torch.long, device=device)
+        self.batch_size = batch_size
+        lead: tuple[int, ...] = () if batch_size == 1 else (batch_size,)
+        self.b = torch.zeros(*lead, capacity, d_belief, dtype=dtype, device=device)
+        self.a = torch.zeros(*lead, capacity, ACTION_DIM, dtype=dtype, device=device)
+        self.e = torch.zeros(
+            *lead, capacity, n_tok, d_in_pa, dtype=dtype, device=device
+        )
+        self.seg = torch.full((*lead, capacity), -1, dtype=torch.long, device=device)
         self.length = torch.zeros((), dtype=torch.long)
 
     @property
@@ -182,30 +189,68 @@ class _HistoryRing(Stateful):
     def append_(
         self, b_seq: Tensor, a_seq: Tensor, e_seq: Tensor, seg_seq: Tensor
     ) -> None:
-        """Append ``L`` steps ``(L, ...)`` to the fixed-capacity ring."""
-        n_new = b_seq.shape[0]
+        """Append ``L`` steps ``(L, ...)`` (or ``(B, L, ...)``) to the fixed-capacity ring."""
+        if self.batch_size == 1:
+            if b_seq.ndim == 3:
+                if b_seq.shape[0] != 1:
+                    raise ValueError(f"expected batch_size=1, got {b_seq.shape[0]}")
+                b_seq = b_seq[0]
+                a_seq = a_seq[0]
+                e_seq = e_seq[0]
+                seg_seq = seg_seq[0]
+            n_new = b_seq.shape[0]
+            cap = self.capacity
+            cur = self.cur_len
+            with torch.no_grad():
+                if n_new >= cap:
+                    self.b.copy_(b_seq[-cap:])
+                    self.a.copy_(a_seq[-cap:])
+                    self.e.copy_(e_seq[-cap:])
+                    self.seg.copy_(seg_seq[-cap:])
+                    self.length.fill_(cap)
+                    return
+                keep = min(cur, cap - n_new)
+                if keep > 0:
+                    start = cur - keep
+                    self.b[:keep].copy_(self.b[start:cur].clone())
+                    self.a[:keep].copy_(self.a[start:cur].clone())
+                    self.e[:keep].copy_(self.e[start:cur].clone())
+                    self.seg[:keep].copy_(self.seg[start:cur].clone())
+                end = keep + n_new
+                self.b[keep:end].copy_(b_seq)
+                self.a[keep:end].copy_(a_seq)
+                self.e[keep:end].copy_(e_seq)
+                self.seg[keep:end].copy_(seg_seq)
+                self.length.fill_(end)
+            return
+
+        if b_seq.ndim != 3 or b_seq.shape[0] != self.batch_size:
+            raise ValueError(
+                f"expected ({self.batch_size}, L, ...) inputs, got {tuple(b_seq.shape)}"
+            )
+        n_new = b_seq.shape[1]
         cap = self.capacity
         cur = self.cur_len
         with torch.no_grad():
             if n_new >= cap:
-                self.b.copy_(b_seq[-cap:])
-                self.a.copy_(a_seq[-cap:])
-                self.e.copy_(e_seq[-cap:])
-                self.seg.copy_(seg_seq[-cap:])
+                self.b.copy_(b_seq[:, -cap:])
+                self.a.copy_(a_seq[:, -cap:])
+                self.e.copy_(e_seq[:, -cap:])
+                self.seg.copy_(seg_seq[:, -cap:])
                 self.length.fill_(cap)
                 return
             keep = min(cur, cap - n_new)
             if keep > 0:
                 start = cur - keep
-                self.b[:keep].copy_(self.b[start:cur].clone())
-                self.a[:keep].copy_(self.a[start:cur].clone())
-                self.e[:keep].copy_(self.e[start:cur].clone())
-                self.seg[:keep].copy_(self.seg[start:cur].clone())
+                self.b[:, :keep].copy_(self.b[:, start:cur].clone())
+                self.a[:, :keep].copy_(self.a[:, start:cur].clone())
+                self.e[:, :keep].copy_(self.e[:, start:cur].clone())
+                self.seg[:, :keep].copy_(self.seg[:, start:cur].clone())
             end = keep + n_new
-            self.b[keep:end].copy_(b_seq)
-            self.a[keep:end].copy_(a_seq)
-            self.e[keep:end].copy_(e_seq)
-            self.seg[keep:end].copy_(seg_seq)
+            self.b[:, keep:end].copy_(b_seq)
+            self.a[:, keep:end].copy_(a_seq)
+            self.e[:, keep:end].copy_(e_seq)
+            self.seg[:, keep:end].copy_(seg_seq)
             self.length.fill_(end)
 
     @override
@@ -517,6 +562,95 @@ def _assemble_window_vit_inputs(
         torch.cat(e_parts, dim=0)[None],
         torch.cat(a_parts, dim=0)[None],
         torch.cat(s_parts, dim=0)[None],
+        prefix_cap,
+    )
+
+
+def _resolve_queries_batched(
+    ring: _HistoryRing,
+    e_chunk: Tensor,
+    src_offset: Tensor,
+    tgt_offset: Tensor,
+    query_valid: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Batched ``(B_img, L, ...)`` counterpart of ``_resolve_queries``."""
+    b_img, length = e_chunk.shape[:2]
+    dev = e_chunk.device
+    k_idx = torch.arange(length, device=dev, dtype=torch.long)[None, :]
+    src_idx = k_idx - src_offset
+    tgt_idx = k_idx - tgt_offset
+    ring_len = ring.cur_len
+
+    if bool((query_valid & (src_idx < -ring_len)).any()):
+        raise ValueError(
+            f"query src_offset exceeds available ring history (ring_len={ring_len})"
+        )
+    if bool((query_valid & (tgt_idx < -ring_len)).any()):
+        raise ValueError(
+            f"query tgt_offset exceeds available ring history (ring_len={ring_len})"
+        )
+
+    cap = ring.capacity
+    ring_b = ring.b[None] if ring.b.ndim == 2 else ring.b
+    ring_e = ring.e[None] if ring.e.ndim == 3 else ring.e
+    b_idx = torch.arange(b_img, device=dev, dtype=torch.long)[:, None]
+
+    src_ring_pos = (ring_len + src_idx).clamp(0, cap - 1)
+    use_b_hist = query_valid & (src_idx < 0)
+    b_hist = torch.where(use_b_hist[:, :, None], ring_b[b_idx, src_ring_pos], 0.0)
+
+    e_from_chunk = e_chunk.detach()[b_idx, tgt_idx.clamp(min=0)]
+    tgt_ring_pos = (ring_len + tgt_idx).clamp(0, cap - 1)
+    e_from_ring = ring_e[b_idx, tgt_ring_pos]
+    e_tgt = torch.where(
+        query_valid[:, :, None, None],
+        torch.where((tgt_idx >= 0)[:, :, None, None], e_from_chunk, e_from_ring),
+        0.0,
+    )
+    return b_hist, src_idx, e_tgt
+
+
+def _assemble_window_vit_inputs_batched(
+    ring: _HistoryRing,
+    e_chunk: Tensor,
+    a_chunk: Tensor,
+    seg_chunk: Tensor,
+    window: int,
+) -> tuple[Tensor, Tensor, Tensor, int]:
+    """Batched ``(B_img, (window - 1) + L, ...)`` assembly for ``CausalWindowViT``."""
+    b_img = e_chunk.shape[0]
+    prefix_cap = window - 1
+    if prefix_cap == 0:
+        return e_chunk, a_chunk, seg_chunk, 0
+
+    avail = min(ring.cur_len, prefix_cap)
+    pad = prefix_cap - avail
+    dev = e_chunk.device
+    dt = e_chunk.dtype
+    e_parts: list[Tensor] = []
+    a_parts: list[Tensor] = []
+    s_parts: list[Tensor] = []
+    if pad > 0:
+        e_parts.append(
+            torch.zeros(b_img, pad, *e_chunk.shape[2:], dtype=dt, device=dev)
+        )
+        a_parts.append(torch.zeros(b_img, pad, ACTION_DIM, dtype=dt, device=dev))
+        s_parts.append(torch.full((b_img, pad), -1, dtype=torch.long, device=dev))
+    if avail > 0:
+        start = ring.cur_len - avail
+        ring_e = ring.e[None] if ring.e.ndim == 3 else ring.e
+        ring_a = ring.a[None] if ring.a.ndim == 2 else ring.a
+        ring_seg = ring.seg[None] if ring.seg.ndim == 1 else ring.seg
+        e_parts.append(ring_e[:, start : ring.cur_len])
+        a_parts.append(ring_a[:, start : ring.cur_len])
+        s_parts.append(ring_seg[:, start : ring.cur_len])
+    e_parts.append(e_chunk)
+    a_parts.append(a_chunk)
+    s_parts.append(seg_chunk)
+    return (
+        torch.cat(e_parts, dim=1),
+        torch.cat(a_parts, dim=1),
+        torch.cat(s_parts, dim=1),
         prefix_cap,
     )
 
@@ -1547,6 +1681,7 @@ class BPState:
     b_state: _StateTuple
     ring: _HistoryRing
     traces: _TraceList
+    batch_size: int = 1
 
     @classmethod
     def init(
@@ -1557,9 +1692,14 @@ class BPState:
         d_in_pa: int | None = None,
         n_tok: int = PA_GRID * PA_GRID,
         use_trace: bool = False,
+        batch_size: int = 1,
         dtype: torch.dtype | None = None,
         device: Device = "cpu",
     ) -> BPState:
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if use_trace and batch_size != 1:
+            raise ValueError(f"use_trace requires batch_size == 1, got {batch_size}")
         dev = torch.device(device)
         if isinstance(world_model, (StatefulMinGRUStack, SpatialSlotMinGRU)):
             dt = world_model.first.gate.weight.dtype if dtype is None else dtype
@@ -1568,7 +1708,9 @@ class BPState:
             window = 1
             if use_trace and not isinstance(world_model, StatefulMinGRUStack):
                 raise ValueError("use_trace requires StatefulMinGRUStack")
-            b_state = _StateTuple(world_model.init_state(1, device=dev, dtype=dt))
+            b_state = _StateTuple(
+                world_model.init_state(batch_size, device=dev, dtype=dt)
+            )
             traces = _TraceList(
                 world_model.make_traces((1,))
                 if (use_trace and isinstance(world_model, StatefulMinGRUStack))
@@ -1591,8 +1733,9 @@ class BPState:
             d_in_pa=in_pa,
             dtype=dt,
             device=dev,
+            batch_size=batch_size,
         )
-        return cls(b_state=b_state, ring=ring, traces=traces)
+        return cls(b_state=b_state, ring=ring, traces=traces, batch_size=batch_size)
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -1605,6 +1748,283 @@ class BPState:
         self.b_state.load_state_dict(state["b_state"])
         self.ring.load_state_dict(state["ring"])
         self.traces.load_state_dict(state["traces"])
+
+
+def _bp_chunk_step_batched(
+    *,
+    vae: PatchVAE,
+    pa_encoder: PAEncoder | None,
+    pa_predictor: PAPredictor | None,
+    world_model: WorldModel,
+    action_predictor: ActionPredictor,
+    state: BPState,
+    optimizers: Mapping[str, BoundOptimizer],
+    sample: Mapping[str, Tensor],
+    dt_step: float,
+    beta: float,
+    precision: str,
+    glimpse_micro_batch: int,
+) -> dict[str, Tensor]:
+    if len(state.traces.traces) > 0:
+        raise ValueError("use_trace is not supported for 5-D batched samples")
+    b_img, length = sample["obs"].shape[:2]
+    if b_img != state.batch_size:
+        raise ValueError(
+            f"sample batch_size {b_img} does not match state.batch_size {state.batch_size}"
+        )
+
+    amp_bf16 = precision == "bf16"
+    dt = vae.log_sigma.dtype
+    dev = vae.log_sigma.device
+    n_total = b_img * length
+    d_vals = math.prod(sample["obs"].shape[2:])
+
+    valid = sample["mask"]
+    valid_flat = valid.reshape(n_total)
+    obs_flat = sample["obs"].reshape(n_total, *sample["obs"].shape[2:])
+    u_flat = sample["u"].reshape(n_total, *sample["u"].shape[2:])
+    eps_flat = sample["eps"].reshape(n_total, *sample["eps"].shape[2:])
+    pa_hidden_flat = sample["pa_hidden"].reshape(
+        n_total, *sample["pa_hidden"].shape[2:]
+    )
+    has_valid_steps = bool(valid_flat.any())
+
+    # 1. Stage 1 VAE (micro-batched across N = B_img * L).
+    vae_params = [p for p in vae.parameters() if p.requires_grad]
+    y_tok_chunks: list[Tensor] = []
+    if has_valid_steps:
+        n_valid_steps = valid_flat.to(dt).sum().clamp(min=1)
+        weight_vae = n_total / n_valid_steps
+        g_vae_sum: list[Tensor] | None = None
+        elbo_sum = torch.zeros((), dtype=dt, device=dev)
+        nll_sum = torch.zeros((), dtype=dt, device=dev)
+        kl_sum = torch.zeros((), dtype=dt, device=dev)
+        sq_sum = torch.zeros((), dtype=dt, device=dev)
+
+        for start in range(0, n_total, glimpse_micro_batch):
+            end = min(start + glimpse_micro_batch, n_total)
+            obs_mb = obs_flat[start:end]
+            valid_mb = valid_flat[start:end]
+            if not bool(valid_mb.any()):
+                with torch.no_grad(), _autocast_ctx(dev, amp_bf16):
+                    mu_raw = vae.posterior(obs_mb)[0]
+                y_tok_chunks.append(merge(mu_raw.to(dt)).detach())
+                continue
+
+            u_mb = u_flat[start:end]
+            eps_mb = eps_flat[start:end]
+            u_clean = torch.where(rows(valid_mb, u_mb), u_mb.to(dt), 0.0)
+            eps_clean = torch.where(rows(valid_mb, eps_mb), eps_mb.to(dt), 0.0)
+            with _autocast_ctx(dev, amp_bf16):
+                mu_raw, lv_raw = vae.posterior(obs_mb)
+            mu, logvar = mu_raw.to(dt), lv_raw.to(dt)
+            z = mu + (0.5 * logvar).exp() * eps_clean
+            with _autocast_ctx(dev, amp_bf16):
+                y_hat = vae.decode(z).to(dt)
+            y_pix = (obs_mb.to(dt) + u_clean) / LEVELS
+            nll_b = torch.where(valid_mb, gauss_nll(y_pix, y_hat, vae.log_sigma), 0.0)
+            kl_b = torch.where(valid_mb, gauss_kl(mu, logvar).flatten(1).sum(1), 0.0)
+            loss_b = (
+                nll_b
+                if beta == 0.0
+                else (nll_b + kl_b if beta == 1.0 else nll_b + beta * kl_b)
+            )
+            elbo_b = loss_b / d_vals
+            energy_mb = weight_vae * elbo_b.sum()
+            g_mb = torch.autograd.grad(energy_mb, vae_params, materialize_grads=True)
+            if g_vae_sum is None:
+                g_vae_sum = list(g_mb)
+            else:
+                for acc, g in zip(g_vae_sum, g_mb, strict=True):
+                    acc.add_(g)
+            elbo_sum = elbo_sum + elbo_b.detach().sum()
+            nll_sum = nll_sum + nll_b.detach().sum()
+            kl_sum = kl_sum + kl_b.detach().sum()
+            sq_sum = (
+                sq_sum
+                + torch.where(
+                    valid_mb, (y_pix - y_hat.detach()).square().flatten(1).sum(1), 0.0
+                ).sum()
+            )
+            y_tok_chunks.append(merge(mu.detach()))
+
+        assert g_vae_sum is not None
+        g_vae = [g / n_total for g in g_vae_sum]
+        elbo_stat = elbo_sum / n_valid_steps
+        nll_stat = nll_sum / n_valid_steps
+        kl_stat = kl_sum / n_valid_steps
+        sq_stat = sq_sum / n_valid_steps
+        y_tok = torch.cat(y_tok_chunks, dim=0)
+    else:
+        g_vae = []
+        elbo_stat = torch.zeros((), dtype=dt, device=dev)
+        nll_stat = torch.zeros((), dtype=dt, device=dev)
+        kl_stat = torch.zeros((), dtype=dt, device=dev)
+        sq_stat = torch.zeros((), dtype=dt, device=dev)
+        with torch.no_grad(), _autocast_ctx(dev, amp_bf16):
+            for start in range(0, n_total, glimpse_micro_batch):
+                obs_mb = obs_flat[start : start + glimpse_micro_batch]
+                y_tok_chunks.append(merge(vae.posterior(obs_mb)[0].to(dt)).detach())
+        y_tok = torch.cat(y_tok_chunks, dim=0)
+
+    # 2. Stage 2 PA (micro-batched across N = B_img * L).
+    g_pa_enc: list[Tensor] = []
+    g_pa_pred: list[Tensor] = []
+    if pa_encoder is not None and pa_predictor is not None:
+        pa_enc_params = [p for p in pa_encoder.parameters() if p.requires_grad]
+        pa_pred_params = [p for p in pa_predictor.parameters() if p.requires_grad]
+        if has_valid_steps:
+            n_pa = valid_flat.to(dt).sum().clamp(min=1)
+            weight_pa = n_total / n_pa
+            pa_grads_sum: list[Tensor] | None = None
+            pa_loss_sum = torch.zeros((), dtype=dt, device=dev)
+            for start in range(0, n_total, glimpse_micro_batch):
+                end = min(start + glimpse_micro_batch, n_total)
+                valid_mb = valid_flat[start:end]
+                if not bool(valid_mb.any()):
+                    continue
+                y_mb = y_tok[start:end]
+                hidden_mb = pa_hidden_flat[start:end]
+                with _autocast_ctx(dev, amp_bf16):
+                    h_enc = pa_encoder(y_mb, hidden_mb).to(dt)
+                    h_ctx = torch.where(hidden_mb[..., None], 0.0, h_enc)
+                    y_pred = pa_predictor(h_ctx, hidden_mb).to(dt)
+                scored = rows(valid_mb, y_mb) & hidden_mb[..., None]
+                tgt_pa = torch.where(scored, y_mb, 0.0)
+                sq_pa = (y_pred - tgt_pa).square().mean(-1)
+                per_pa = torch.where(hidden_mb, sq_pa, 0.0).sum(1) / hidden_mb.sum(
+                    1
+                ).clamp(min=1)
+                per_pa_valid = torch.where(valid_mb, per_pa, 0.0)
+                energy_pa_mb = weight_pa * per_pa_valid.sum()
+                pa_grads_mb = torch.autograd.grad(
+                    energy_pa_mb,
+                    [*pa_enc_params, *pa_pred_params],
+                    materialize_grads=True,
+                )
+                if pa_grads_sum is None:
+                    pa_grads_sum = list(pa_grads_mb)
+                else:
+                    for acc, g in zip(pa_grads_sum, pa_grads_mb, strict=True):
+                        acc.add_(g)
+                pa_loss_sum = pa_loss_sum + per_pa_valid.detach().sum()
+
+            assert pa_grads_sum is not None
+            n_enc_p = len(pa_enc_params)
+            g_pa_enc = [g / n_total for g in pa_grads_sum[:n_enc_p]]
+            g_pa_pred = [g / n_total for g in pa_grads_sum[n_enc_p:]]
+            pa_loss_stat = pa_loss_sum / n_pa
+        else:
+            pa_loss_stat = torch.zeros((), dtype=dt, device=dev)
+
+        e_chunks: list[Tensor] = []
+        with torch.no_grad(), _autocast_ctx(dev, amp_bf16):
+            for start in range(0, n_total, glimpse_micro_batch):
+                y_mb = y_tok[start : start + glimpse_micro_batch]
+                e_chunks.append(pa_encoder(y_mb, None).to(dt).detach())
+        e_flat = torch.cat(e_chunks, dim=0)
+        e_seq = e_flat.reshape(b_img, length, *e_flat.shape[1:])
+    else:
+        pa_loss_stat = torch.zeros((), dtype=dt, device=dev)
+        e_seq = y_tok.reshape(b_img, length, *y_tok.shape[1:])
+
+    # 3. Stage 3 WorldModel + ActionPredictor over (B_img, L, ...).
+    eff_query_valid = sample["query_valid"] & valid
+    n_valid = int(eff_query_valid.sum())
+    has_valid_queries = n_valid > 0
+
+    b_hist, src_idx, e_tgt = _resolve_queries_batched(
+        state.ring, e_seq, sample["src_offset"], sample["tgt_offset"], eff_query_valid
+    )
+
+    wm_params = [p for p in world_model.parameters() if p.requires_grad]
+    act_params = [p for p in action_predictor.parameters() if p.requires_grad]
+    g_wm: list[Tensor] = []
+    g_act: list[Tensor] = []
+    next_b_state: tuple[Tensor, ...] | None = None
+
+    if isinstance(world_model, (StatefulMinGRUStack, SpatialSlotMinGRU)):
+        with _autocast_ctx(dev, amp_bf16):
+            b_seq_raw, next_b_state = world_model(
+                e_seq,
+                sample["a"],
+                state.b_state.tensors,
+                sample["reset"],
+            )
+        b_seq = b_seq_raw.to(dt)
+    else:
+        if (
+            length == world_model.window
+            and bool(sample["reset"][:, 0].all())
+            and not bool(sample["reset"][:, 1:].any())
+        ):
+            with _autocast_ctx(dev, amp_bf16):
+                b_seq = world_model(
+                    e_seq,
+                    sample["a"],
+                    resets=sample["reset"],
+                ).to(dt)
+        else:
+            e_full, a_full, seg_full, prefix_len = _assemble_window_vit_inputs_batched(
+                state.ring, e_seq, sample["a"], sample["seg_id"], world_model.window
+            )
+            with _autocast_ctx(dev, amp_bf16):
+                b_seq = world_model.forward_windows(
+                    e_full, a_full, prefix_len=prefix_len, segment_ids=seg_full
+                ).to(dt)
+
+    if has_valid_queries:
+        use_live = eff_query_valid & (src_idx >= 0)
+        b_idx = torch.arange(b_img, device=dev, dtype=torch.long)[:, None]
+        b_live = b_seq[b_idx, src_idx.clamp(min=0)]
+        b_q = torch.where(use_live[:, :, None], b_live, b_hist)
+        a_q = torch.where(eff_query_valid[:, :, None], sample["target_action"], 0.0)
+        delta_t = torch.where(eff_query_valid, sample["delta_t"], 0)
+        with _autocast_ctx(dev, amp_bf16):
+            pred = action_predictor(
+                b_q.reshape(n_total, -1),
+                a_q.reshape(n_total, ACTION_DIM),
+                delta_t.reshape(n_total),
+            ).to(dt)
+        loss_wm = wm_loss(
+            pred,
+            e_tgt.reshape(n_total, *e_tgt.shape[2:]),
+            eff_query_valid.reshape(n_total),
+        )
+        wm_and_act = torch.autograd.grad(
+            loss_wm, [*wm_params, *act_params], materialize_grads=True
+        )
+        n_wm_p = len(wm_params)
+        g_wm = list(wm_and_act[:n_wm_p])
+        g_act = list(wm_and_act[n_wm_p:])
+    else:
+        loss_wm = torch.zeros((), dtype=dt, device=dev)
+
+    # 4. Commit persistent states & step optimizers simultaneously from pre-update grads.
+    if has_valid_steps:
+        if next_b_state is not None:
+            state.b_state.set_(tuple(s.detach() for s in next_b_state))
+        state.ring.append_(b_seq.detach(), sample["a"], e_seq, sample["seg_id"])
+
+        optimizers["vae"].step_(g_vae, dt_step)
+        if pa_encoder is not None and pa_predictor is not None:
+            optimizers["pa_enc"].step_(g_pa_enc, dt_step)
+            optimizers["pa_pred"].step_(g_pa_pred, dt_step)
+    if has_valid_queries:
+        optimizers["wm"].step_(g_wm, dt_step)
+        optimizers["act_pred"].step_(g_act, dt_step)
+
+    return {
+        "elbo": elbo_stat.detach(),
+        "nll": nll_stat.detach(),
+        "kl": kl_stat.detach(),
+        "sq": sq_stat.detach(),
+        "pa_loss": pa_loss_stat.detach(),
+        "wm_loss": loss_wm.detach(),
+        "n_valid": torch.tensor(n_valid, dtype=torch.long, device=dev),
+        "b_seq": b_seq.detach(),
+        "e_seq": e_seq.detach(),
+    }
 
 
 def bp_chunk_step(
@@ -1620,8 +2040,13 @@ def bp_chunk_step(
     dt_step: float,
     beta: float = 1.0,
     precision: str = "fp32",
+    glimpse_micro_batch: int = 256,
 ) -> dict[str, Tensor]:
     """Exact local-stage BP reference step matching ``SaccadePC`` on ``sample``.
+
+    Supports both 4-D ``(L, ...)`` single-stream samples and 5-D ``(B_img, L, ...)``
+    parallel-stream samples (micro-batching Stage 1 and Stage 2 across ``N = B_img * L``
+    glimpses in slices of at most ``glimpse_micro_batch``).
 
     Computes all three stages from exact pre-update weights (with detached
     ``y_t`` entering PA and detached full-visible ``E_t`` entering Stage 3),
@@ -1634,6 +2059,30 @@ def bp_chunk_step(
         )
     if precision not in PRECISIONS:
         raise ValueError(f"precision must be one of {PRECISIONS}, not {precision!r}")
+    if glimpse_micro_batch < 1:
+        raise ValueError(f"glimpse_micro_batch must be >= 1, got {glimpse_micro_batch}")
+
+    obs_ndim = sample["obs"].ndim
+    if obs_ndim == 5:
+        return _bp_chunk_step_batched(
+            vae=vae,
+            pa_encoder=pa_encoder,
+            pa_predictor=pa_predictor,
+            world_model=world_model,
+            action_predictor=action_predictor,
+            state=state,
+            optimizers=optimizers,
+            sample=sample,
+            dt_step=dt_step,
+            beta=beta,
+            precision=precision,
+            glimpse_micro_batch=glimpse_micro_batch,
+        )
+    if obs_ndim != 4:
+        raise ValueError(
+            f"sample['obs'] must be 4-D (L, 3, H, W) or 5-D (B_img, L, 3, H, W), "
+            f"got {tuple(sample['obs'].shape)}"
+        )
 
     amp_bf16 = precision == "bf16"
     dt = vae.log_sigma.dtype

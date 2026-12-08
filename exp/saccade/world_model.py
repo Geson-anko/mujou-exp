@@ -27,6 +27,7 @@ from exp.saccade.pa import (
     INIT_STD,
     MLP_RATIO,
     PA_GRID,
+    RMS_EPS,
     HybridNormBlock,
     sincos_1d,
     sincos_2d,
@@ -82,6 +83,12 @@ _WM_BASE_WIDTH = 256
 _SLOT_BASE_WIDTH = 64
 
 
+def _apply_rms_norm(norm: nn.RMSNorm, x: Tensor) -> Tensor:
+    if norm.weight is not None and x.dtype != norm.weight.dtype:
+        return norm(x.to(norm.weight.dtype)).to(x.dtype)
+    return norm(x)
+
+
 def compress_entry(
     entry_conv: nn.Conv2d, e: Tensor, a: Tensor, grid: int = PA_GRID
 ) -> Tensor:
@@ -116,20 +123,45 @@ class StatefulMinGRUStack(nn.Module):
         action_dim: int = ACTION_DIM,
         d_model: int = BELIEF_DIM,
         layers: int = MINGRU_LAYERS,
+        entry_mlp: bool = False,
+        entry_hidden: int = ENTRY_HIDDEN,
+        pre_norm: bool = False,
     ) -> None:
         super().__init__()
         if layers < 1:
             raise ValueError(f"StatefulMinGRUStack requires >= 1 layer, got {layers}")
         if grid <= 0 or grid % 2 != 0:
             raise ValueError(f"grid must be a positive even integer, got {grid}")
+        if entry_mlp and entry_hidden < 1:
+            raise ValueError(f"entry_hidden must be >= 1, got {entry_hidden}")
         self.d_in_pa = d_in_pa
         self.grid = grid
         self.d_model = d_model
         self.layers = layers
+        self.entry_hidden = entry_hidden
+        self.pre_norm = pre_norm
         d_entry = entry_channels * (grid // 2) * (grid // 2) + action_dim
         self.entry_conv = nn.Conv2d(d_in_pa, entry_channels, kernel_size=2, stride=2)
-        self.first = MinGRU(d_entry, d_model)
+        if entry_mlp:
+            self.entry_mlp: nn.Sequential | None = nn.Sequential(
+                nn.Linear(d_entry, entry_hidden),
+                nn.GELU(),
+                nn.Linear(entry_hidden, entry_hidden),
+                nn.GELU(),
+            )
+            self.first = MinGRU(entry_hidden, d_model)
+        else:
+            self.entry_mlp = None
+            self.first = MinGRU(d_entry, d_model)
         self.rest = nn.ModuleList([ResidualMinGRU(d_model) for _ in range(layers - 1)])
+        if pre_norm:
+            self.norms: nn.ModuleList | None = nn.ModuleList(
+                [nn.RMSNorm(d_model, eps=RMS_EPS) for _ in range(layers - 1)]
+            )
+            self.out_norm: nn.RMSNorm | None = nn.RMSNorm(d_model, eps=RMS_EPS)
+        else:
+            self.norms = None
+            self.out_norm = None
 
     def init_state(
         self,
@@ -148,8 +180,13 @@ class StatefulMinGRUStack(nn.Module):
         )
 
     def encode_inputs(self, e_seq: Tensor, a_seq: Tensor) -> Tensor:
-        """Apply shared spatial entry compression and concatenate actions ``a_seq``."""
-        return compress_entry(self.entry_conv, e_seq, a_seq, self.grid)
+        """Apply shared spatial entry compression, concatenate actions ``a_seq``,
+        and apply the optional 2-layer entry MLP.
+        """
+        u = compress_entry(self.entry_conv, e_seq, a_seq, self.grid)
+        if self.entry_mlp is not None:
+            u = self.entry_mlp(u)
+        return u
 
     def scan_vectors(
         self,
@@ -183,9 +220,15 @@ class StatefulMinGRUStack(nn.Module):
         y = linear_scan(a0, g0 * c0, states[0])
         next_states: list[Tensor] = [y[..., -1, :]]
 
-        for layer, h0 in zip(self.rest, states[1:], strict=True):
+        for idx, (layer, h0) in enumerate(zip(self.rest, states[1:], strict=True)):
             assert isinstance(layer, ResidualMinGRU)
-            z = F.gelu(y)
+            if self.norms is not None:
+                norm = self.norms[idx]
+                assert isinstance(norm, nn.RMSNorm)
+                y_in = _apply_rms_norm(norm, y)
+            else:
+                y_in = y
+            z = F.gelu(y_in)
             g = torch.sigmoid(layer.cell.gate(z))
             c = layer.cell.candidate(z)
             a = (
@@ -197,6 +240,8 @@ class StatefulMinGRUStack(nn.Module):
             y = y + h
             next_states.append(h[..., -1, :])
 
+        if self.out_norm is not None:
+            y = _apply_rms_norm(self.out_norm, y)
         return y, tuple(next_states)
 
     @override
@@ -224,17 +269,29 @@ class StatefulMinGRUStack(nn.Module):
         s0 = self.first(u_t, states[0])
         y = s0
         next_states: list[Tensor] = [s0]
-        for layer, h_prev in zip(self.rest, states[1:], strict=True):
+        for idx, (layer, h_prev) in enumerate(zip(self.rest, states[1:], strict=True)):
             assert isinstance(layer, ResidualMinGRU)
-            y_next = layer(y, h_prev)
-            next_states.append(y_next - y)
-            y = y_next
+            if self.norms is not None:
+                norm = self.norms[idx]
+                assert isinstance(norm, nn.RMSNorm)
+                y_in = _apply_rms_norm(norm, y)
+            else:
+                y_in = y
+            h = layer.cell(F.gelu(y_in), h_prev)
+            y = y + h
+            next_states.append(h)
+        if self.out_norm is not None:
+            y = _apply_rms_norm(self.out_norm, y)
         return y, tuple(next_states)
 
     def make_traces(
         self, batch_shape: tuple[int, ...] = (1,)
     ) -> tuple[MinGRUTrace, ...]:
         """Construct ``MinGRUTrace`` instances for every layer in order."""
+        if self.entry_mlp is not None or self.pre_norm:
+            raise ValueError(
+                "MinGRUTrace is not supported when entry_mlp or pre_norm is enabled"
+            )
         cells: list[MinGRU] = [self.first]
         for layer in self.rest:
             assert isinstance(layer, ResidualMinGRU)
@@ -751,16 +808,23 @@ class ActionPredictor(nn.Module):
         d_belief: int = BELIEF_DIM,
         width: int = PRED_WIDTH,
         heads: int = PRED_HEADS,
+        depth: int = 1,
         target_dim: int = ENC_WIDTH,
         grid: int = PA_GRID,
         mem_grid: int = MEM_GRID,
         slot_dim: int | None = None,
         lag_dim: int = LAG_DIM,
         action_dim: int = ACTION_DIM,
+        param: str = "mup",
     ) -> None:
         super().__init__()
+        if depth < 1:
+            raise ValueError(f"ActionPredictor requires depth >= 1, got {depth}")
+        if param not in ("mup", "sp"):
+            raise ValueError(f"param must be 'mup' or 'sp', got {param!r}")
         self.d_belief = d_belief
         self.width = width
+        self.depth = depth
         self.target_dim = target_dim
         self.mem_slots = mem_grid * mem_grid
         self.slot_dim = slot_dim
@@ -795,15 +859,20 @@ class ActionPredictor(nn.Module):
             nn.Linear(width, width),
         )
         self.block = CrossAttentionBlock(width, heads)
+        self.extra_blocks = nn.ModuleList(
+            [CrossAttentionBlock(width, heads) for _ in range(depth - 1)]
+        )
         self.norm_out = nn.LayerNorm(width)
         self.out = nn.Linear(width, target_dim)
-        self._init_weights()
+        self._init_weights(param=param)
 
-    def _init_weights(self) -> None:
+    def _init_weights(self, param: str = "mup") -> None:
         if self.slot_dim is not None:
             k_wm = self.slot_dim / _SLOT_BASE_WIDTH
         else:
             k_wm = self.d_belief / _WM_BASE_WIDTH
+        k_pred = self.width / _WM_BASE_WIDTH
+        mup_scale = k_pred**-0.5 if param == "mup" else 1.0
         with torch.no_grad():
             for mod in self.modules():
                 if isinstance(mod, nn.Linear):
@@ -814,10 +883,18 @@ class ActionPredictor(nn.Module):
                 elif isinstance(mod, nn.LayerNorm):
                     nn.init.ones_(mod.weight)
                     nn.init.zeros_(mod.bias)
+            if mup_scale != 1.0:
+                cond2 = self.cond_mlp[2]
+                assert isinstance(cond2, nn.Linear)
+                cond2.weight.mul_(mup_scale)
+                for blk in (self.block, *self.extra_blocks):
+                    for mod in blk.modules():
+                        if isinstance(mod, nn.Linear):
+                            mod.weight.mul_(mup_scale)
             nn.init.trunc_normal_(
                 self.query_base, std=INIT_STD, a=-2 * INIT_STD, b=2 * INIT_STD
             )
-            out_std = 1.0 / math.sqrt(self.width)
+            out_std = (1.0 / math.sqrt(self.width)) * mup_scale
             nn.init.trunc_normal_(
                 self.out.weight, std=out_std, a=-2 * out_std, b=2 * out_std
             )
@@ -840,7 +917,56 @@ class ActionPredictor(nn.Module):
         cond = self.cond_mlp(torch.cat([a_q.to(b.dtype), lag_emb], dim=-1))
         q = self.query_base.to(b.dtype) + self.query_pos.to(b.dtype) + cond[:, None, :]
         x = self.block(q, mem)
+        for block in self.extra_blocks:
+            x = block(x, mem)
         return self.out(self.norm_out(x))
+
+
+def _init_mingru_stack(wm: StatefulMinGRUStack, param: str = "mup") -> None:
+    if param not in ("mup", "sp"):
+        raise ValueError(f"param must be 'mup' or 'sp', got {param!r}")
+    mup = param == "mup"
+    k_wm = wm.d_model / _WM_BASE_WIDTH
+    k_entry = wm.entry_hidden / _WM_BASE_WIDTH
+    entry_scale = k_entry**-0.5 if mup else 1.0
+    wm_scale = k_wm**-0.5 if mup else 1.0
+    with torch.no_grad():
+        if wm.entry_mlp is not None:
+            lin0 = wm.entry_mlp[0]
+            lin2 = wm.entry_mlp[2]
+            assert isinstance(lin0, nn.Linear) and isinstance(lin2, nn.Linear)
+            nn.init.trunc_normal_(
+                lin0.weight, std=INIT_STD, a=-2 * INIT_STD, b=2 * INIT_STD
+            )
+            if lin0.bias is not None:
+                nn.init.zeros_(lin0.bias)
+            std2 = INIT_STD * entry_scale
+            nn.init.trunc_normal_(lin2.weight, std=std2, a=-2 * std2, b=2 * std2)
+            if lin2.bias is not None:
+                nn.init.zeros_(lin2.bias)
+        first_std = INIT_STD * entry_scale if wm.entry_mlp is not None else INIT_STD
+        for lin in (wm.first.gate, wm.first.candidate):
+            nn.init.trunc_normal_(
+                lin.weight, std=first_std, a=-2 * first_std, b=2 * first_std
+            )
+            if lin.bias is not None:
+                nn.init.zeros_(lin.bias)
+        rest_std = INIT_STD * wm_scale
+        for layer in wm.rest:
+            assert isinstance(layer, ResidualMinGRU)
+            for lin in (layer.cell.gate, layer.cell.candidate):
+                nn.init.trunc_normal_(
+                    lin.weight, std=rest_std, a=-2 * rest_std, b=2 * rest_std
+                )
+                if lin.bias is not None:
+                    nn.init.zeros_(lin.bias)
+        if wm.norms is not None:
+            for norm in wm.norms:
+                assert isinstance(norm, nn.RMSNorm)
+                if norm.weight is not None:
+                    nn.init.ones_(norm.weight)
+        if wm.out_norm is not None and wm.out_norm.weight is not None:
+            nn.init.ones_(wm.out_norm.weight)
 
 
 def _init_window_vit(vit: CausalWindowViT, *, param: str = "mup") -> None:
@@ -882,7 +1008,12 @@ def build_world_model(
     d_slot: int = SLOT_DIM,
     slot_sigma: float = SLOT_SIGMA,
     entry_hidden: int = ENTRY_HIDDEN,
+    entry_mlp: bool = False,
+    pre_norm: bool = False,
     layers: int = MINGRU_LAYERS,
+    act_pred_width: int = PRED_WIDTH,
+    act_pred_heads: int = PRED_HEADS,
+    act_pred_depth: int = 1,
     param: str = "mup",
 ) -> tuple[WorldModel, ActionPredictor]:
     """Build ``(world_model, action_predictor)`` deterministically on CPU and move to ``device``."""
@@ -900,7 +1031,16 @@ def build_world_model(
         torch.manual_seed(seed)
         wm: WorldModel
         if backbone == "mingru":
-            wm = StatefulMinGRUStack(d_in_pa=d_in_pa, d_model=eff_belief, layers=layers)
+            wm = StatefulMinGRUStack(
+                d_in_pa=d_in_pa,
+                d_model=eff_belief,
+                layers=layers,
+                entry_mlp=entry_mlp,
+                entry_hidden=entry_hidden,
+                pre_norm=pre_norm,
+            )
+            if entry_mlp or pre_norm:
+                _init_mingru_stack(wm, param=param)
             slot_dim: int | None = None
             pred_mem_grid = MEM_GRID
         elif backbone == "spatial_slot":
@@ -926,9 +1066,13 @@ def build_world_model(
         torch.manual_seed(seed + 37)
         predictor = ActionPredictor(
             d_belief=eff_belief,
+            width=act_pred_width,
+            heads=act_pred_heads,
+            depth=act_pred_depth,
             target_dim=tgt_dim,
             mem_grid=pred_mem_grid,
             slot_dim=slot_dim,
+            param=param,
         )
     return wm.to(device), predictor.to(device)
 

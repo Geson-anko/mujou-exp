@@ -50,6 +50,20 @@ class TestPresetsAndValidation:
         assert c.data.static_steps == expected_static
         assert c.model.learner == expected_learner
         assert c.measure.duration == expected_dur
+        # Backward-compatible defaults for Stage 0-3 scaling extensions.
+        assert c.data.batch_size == 1
+        assert c.data.glimpse_micro_batch == 256
+        assert c.data.lag_sampling == "log_uniform"
+        assert c.data.shuffle is False
+        assert c.data.gpu_fovea is False
+        assert c.data.lsdir.data_version == "lsdir-720p"
+        assert c.data.lsdir.train_split == "train"
+        assert c.data.lsdir.valid_split == "valid"
+        assert c.data.lsdir.held_out == "valid"
+        assert c.model.wm_entry_mlp is False
+        assert c.model.wm_pre_norm is False
+        assert c.model.act_pred_depth == 1
+        assert c.measure.posthoc_lr == pytest.approx(3e-4)
         if preset in ("s3", "div2k_pc"):
             assert c.model.compile_model is False
         elif preset in ("s1", "s2", "div2k_s1"):
@@ -152,6 +166,198 @@ class TestPresetsAndValidation:
             compose(["+experiment=div2k_s1", "measure.posthoc_val_frac=1.0"])
         with pytest.raises(ValueError, match="posthoc_train_clips"):
             compose(["+experiment=div2k_s1", "measure.posthoc_train_clips=0"])
+        with pytest.raises(ValueError, match="posthoc_lr"):
+            compose(["+experiment=div2k_s1", "measure.posthoc_lr=0.0"])
+
+    def test_lsdir_and_batched_scaling_overrides_compose_and_roundtrip(self) -> None:
+        c = compose(
+            [
+                "+experiment=s1",
+                "data.source=lsdir",
+                "data.lsdir.data_version=lsdir-720p-0123456789ab",
+                "data.lsdir.train_split=div2k_train",
+                "data.policy=r2",
+                "data.static_steps=64",
+                "data.chunk_size=64",
+                "data.s_max=128",
+                "data.batch_size=16",
+                "data.glimpse_micro_batch=128",
+                "data.lag_sampling=uniform",
+                "data.shuffle=true",
+                "data.gpu_fovea=true",
+                "data.src_width=1280",
+                "data.src_height=720",
+                "data.retention_radius=32.0",
+                "data.cutoff_radius=720.0",
+                "model.wm_entry_mlp=true",
+                "model.wm_pre_norm=true",
+                "model.d_belief=2048",
+                "model.wm_layers=6",
+                "model.pa_width=512",
+                "model.pa_heads=8",
+                "model.pa_depth=8",
+                "model.act_pred_width=512",
+                "model.act_pred_heads=8",
+                "model.act_pred_depth=2",
+                "optim.kind=adamw",
+                "optim.tau=3.0e4",
+                "optim.tau_m=921.6",
+                "optim.tau_v=10240.0",
+                "measure.eval_clip_len=64",
+                "measure.eval_depths=[1,2,4,8,16,32,64,128]",
+                "measure.posthoc_lr=0.001",
+                "measure.duration=512000.0",
+                "measure.ckpt_every=256000.0",
+                "measure.every=51200.0",
+            ]
+        )
+        assert c.data.source == "lsdir"
+        assert c.data.lsdir.data_version == "lsdir-720p-0123456789ab"
+        assert c.data.lsdir.train_split == "div2k_train"
+        assert c.data.batch_size == 16
+        assert c.data.glimpse_micro_batch == 128
+        assert c.data.lag_sampling == "uniform"
+        assert c.data.shuffle is True
+        assert c.data.gpu_fovea is True
+        assert c.model.wm_entry_mlp is True
+        assert c.model.wm_pre_norm is True
+        assert c.model.act_pred_depth == 2
+        assert c.optim.kind == "adamw"
+        assert c.optim.tau_m == pytest.approx(921.6)
+        assert c.optim.tau_v == pytest.approx(10240.0)
+        assert c.measure.eval_clip_len == 64
+        assert c.measure.eval_depths == [1, 2, 4, 8, 16, 32, 64, 128]
+        assert c.measure.posthoc_lr == pytest.approx(0.001)
+        assert from_dict(to_dict(c)) == c
+
+    def test_batched_static_and_lsdir_validation_rejections(self) -> None:
+        # K % L != 0 with batch_size > 1 or gpu_fovea=true
+        with pytest.raises(ValueError, match="multiple of"):
+            compose(
+                [
+                    "+experiment=s1",
+                    "data.batch_size=2",
+                    "data.static_steps=32",
+                    "data.chunk_size=24",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=4.8",
+                ]
+            )
+        with pytest.raises(ValueError, match="multiple of"):
+            compose(
+                [
+                    "+experiment=s1",
+                    "data.gpu_fovea=true",
+                    "data.static_steps=32",
+                    "data.chunk_size=12",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=2.4",
+                ]
+            )
+        # static_steps <= 1 rejected when batch_size > 1 or gpu_fovea=true
+        with pytest.raises(ValueError, match="static_steps > 1"):
+            compose(
+                [
+                    "+experiment=tiny",
+                    "data.batch_size=2",
+                    "data.static_steps=1",
+                    "data.chunk_size=1",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=0.4",
+                ]
+            )
+        with pytest.raises(ValueError, match="static_steps > 1"):
+            compose(
+                [
+                    "+experiment=tiny",
+                    "data.gpu_fovea=true",
+                    "data.static_steps=1",
+                    "data.chunk_size=1",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=0.4",
+                ]
+            )
+        # eval_clip_len < static_steps when source == "lsdir"
+        with pytest.raises(ValueError, match="eval_clip_len"):
+            compose(
+                [
+                    "+experiment=s1",
+                    "data.source=lsdir",
+                    "data.static_steps=128",
+                    "data.chunk_size=128",
+                    "measure.eval_clip_len=64",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=25.6",
+                ]
+            )
+        # duration must be a multiple of advance_dt = batch_size * chunk_size * frame
+        with pytest.raises(ValueError, match="whole number of chunks"):
+            compose(
+                [
+                    "+experiment=s1",
+                    "data.batch_size=2",
+                    "data.static_steps=32",
+                    "data.chunk_size=16",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=1.6",
+                ]
+            )
+
+    def test_scaling_incompatibilities_and_bounds(self) -> None:
+        # use_trace incompatible with batch_size > 1, wm_entry_mlp, wm_pre_norm
+        with pytest.raises(ValueError, match="batch_size=1"):
+            compose(
+                [
+                    "+experiment=tiny",
+                    "model.use_trace=true",
+                    "data.chunk_size=1",
+                    "data.static_steps=4",
+                    "data.batch_size=2",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=0.4",
+                ]
+            )
+        with pytest.raises(ValueError, match="wm_entry_mlp"):
+            compose(
+                [
+                    "+experiment=tiny",
+                    "model.use_trace=true",
+                    "data.chunk_size=1",
+                    "model.wm_entry_mlp=true",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=0.4",
+                ]
+            )
+        with pytest.raises(ValueError, match="wm_pre_norm"):
+            compose(
+                [
+                    "+experiment=tiny",
+                    "model.use_trace=true",
+                    "data.chunk_size=1",
+                    "model.wm_pre_norm=true",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=0.4",
+                ]
+            )
+        # pc-alm incompatible with batch_size > 1
+        with pytest.raises(ValueError, match="pc-alm"):
+            compose(
+                [
+                    "+experiment=div2k_pc",
+                    "data.batch_size=2",
+                    "measure.ckpt_every=0.0",
+                    "measure.duration=6.4",
+                ]
+            )
+        # invalid choices and lower bounds
+        with pytest.raises(ValueError, match="data.lag_sampling"):
+            compose(["+experiment=tiny", "data.lag_sampling=geometric"])
+        with pytest.raises(ValueError, match="act_pred_depth"):
+            compose(["+experiment=tiny", "model.act_pred_depth=0"])
+        with pytest.raises(ValueError, match="glimpse_micro_batch"):
+            compose(["+experiment=tiny", "data.glimpse_micro_batch=0"])
+        with pytest.raises(ValueError, match="batch_size"):
+            compose(["+experiment=tiny", "data.batch_size=0"])
 
 
 class TestRoundTripAndFleetCompatibility:

@@ -19,10 +19,13 @@
 import copy
 import math
 import random
+from collections.abc import Mapping, Sequence
+from typing import Any, override
 
 import mujou.pc as pc
 import pytest
 import torch
+from mujou.pc.optim import BoundOptimizer
 from torch import Tensor
 
 import mujou
@@ -1040,3 +1043,501 @@ class TestStateDictResumeAndPrecision:
         assert net_bf.wm.ring.b.dtype == torch.float32
         for s in net_bf.wm.b_state.tensors:
             assert s.dtype == torch.float32 and torch.isfinite(s).all()
+
+
+def _make_batched_chunks(
+    batch_size: int,
+    chunk_size: int,
+    num_chunks: int,
+    *,
+    seed: int = 123,
+    dtype: torch.dtype = torch.float64,
+    s_max: int = 8,
+    partial_mask: bool = False,
+) -> list[dict[str, Tensor]]:
+    per_stream = [
+        _make_synthetic_chunks(
+            chunk_size,
+            num_chunks,
+            seed=seed + 100 * b,
+            dtype=dtype,
+            s_max=s_max,
+        )
+        for b in range(batch_size)
+    ]
+    batched: list[dict[str, Tensor]] = []
+    for c_idx in range(num_chunks):
+        keys = per_stream[0][c_idx].keys()
+        chunk = {
+            k: torch.stack([per_stream[b][c_idx][k] for b in range(batch_size)], dim=0)
+            for k in keys
+        }
+        if partial_mask and c_idx == 0 and batch_size > 1:
+            chunk["mask"][0, -1] = False
+        batched.append(chunk)
+    return batched
+
+
+class _RecordingBoundOpt(BoundOptimizer):
+    """Thin wrapper recording exact pre-step parameter gradients while delegating to ``inner``."""
+
+    def __init__(self, inner: BoundOptimizer) -> None:
+        self._inner = inner
+        self.last_grads: list[Tensor] = []
+
+    @override
+    def step_(self, grads: Sequence[Tensor], elapsed: float) -> None:
+        self.last_grads = [g.detach().clone() for g in grads]
+        self._inner.step_(list(grads), elapsed)
+
+    @override
+    def state_dict(self) -> Any:
+        return self._inner.state_dict()
+
+    @override
+    def load_state_dict(self, state: Any, /) -> None:
+        self._inner.load_state_dict(state)
+
+
+def _bind_recording(
+    opts: Mapping[str, Any], mods: Mapping[str, torch.nn.Module]
+) -> dict[str, _RecordingBoundOpt]:
+    return {
+        k: _RecordingBoundOpt(
+            opts[k].bind([p for p in m.parameters() if p.requires_grad])
+        )
+        for k, m in mods.items()
+    }
+
+
+def _assert_all_grads_close(
+    opts_a: Mapping[str, _RecordingBoundOpt],
+    opts_b: Mapping[str, _RecordingBoundOpt],
+    *,
+    rtol: float = 1e-12,
+    atol: float = 1e-12,
+) -> None:
+    for k in opts_a:
+        for ga, gb in zip(opts_a[k].last_grads, opts_b[k].last_grads, strict=True):
+            torch.testing.assert_close(ga, gb, rtol=rtol, atol=atol)
+
+
+class TestBatchedBPChunkStep:
+    @pytest.mark.parametrize(
+        ("backbone", "entry_mlp", "pre_norm", "act_depth"),
+        [
+            ("mingru", False, False, 1),
+            ("mingru", True, True, 2),
+            ("spatial_slot", False, False, 1),
+            ("window_vit", False, False, 1),
+        ],
+    )
+    def test_b1_5d_matches_4d_to_float64_machine_precision(
+        self,
+        backbone: str,
+        entry_mlp: bool,
+        pre_norm: bool,
+        act_depth: int,
+    ):
+        enc_width = 64
+        d_belief = 32
+        with torch.random.fork_rng(devices=[]):
+            vae_4d = build_vae(seed=30, width=8).to(torch.float64)
+            pa_enc_4d, pa_pred_4d = build_pa(
+                seed=31,
+                width=enc_width,
+                heads=2,
+                depth=2,
+                pred_width=32,
+                pred_heads=2,
+                pred_depth=1,
+            )
+            pa_enc_4d = pa_enc_4d.to(torch.float64)
+            pa_pred_4d = pa_pred_4d.to(torch.float64)
+            torch.manual_seed(32)
+            wm_4d: WorldModel
+            slot_dim: int | None = None
+            mem_grid = 4
+            if backbone == "mingru":
+                wm_4d = StatefulMinGRUStack(
+                    d_in_pa=enc_width,
+                    grid=PA_GRID,
+                    entry_channels=8,
+                    d_model=d_belief,
+                    layers=2,
+                    entry_mlp=entry_mlp,
+                    entry_hidden=16,
+                    pre_norm=pre_norm,
+                ).to(torch.float64)
+            elif backbone == "spatial_slot":
+                mem_grid = 2
+                slot_dim = 8
+                wm_4d = SpatialSlotMinGRU(
+                    d_in_pa=enc_width,
+                    grid=PA_GRID,
+                    entry_channels=8,
+                    mem_grid=mem_grid,
+                    d_slot=slot_dim,
+                    slot_sigma=0.4,
+                    entry_hidden=16,
+                    layers=2,
+                ).to(torch.float64)
+            else:
+                wm_4d = CausalWindowViT(
+                    d_in_pa=enc_width,
+                    grid=PA_GRID,
+                    entry_channels=8,
+                    width=48,
+                    heads=2,
+                    depth=2,
+                    d_out=d_belief,
+                    window=6,
+                ).to(torch.float64)
+            torch.manual_seed(33)
+            act_4d = ActionPredictor(
+                d_belief=d_belief,
+                width=32,
+                heads=2,
+                depth=act_depth,
+                target_dim=enc_width,
+                grid=PA_GRID,
+                mem_grid=mem_grid,
+                slot_dim=slot_dim,
+            ).to(torch.float64)
+
+        vae_5d = copy.deepcopy(vae_4d)
+        pa_enc_5d = copy.deepcopy(pa_enc_4d)
+        pa_pred_5d = copy.deepcopy(pa_pred_4d)
+        wm_5d = copy.deepcopy(wm_4d)
+        act_5d = copy.deepcopy(act_4d)
+
+        def _bind_all(vae_m, enc_m, pred_m, wm_m, act_m):
+            opts = make_optimizers(
+                vae=vae_m,
+                pa_encoder=enc_m,
+                pa_predictor=pred_m,
+                world_model=wm_m,
+                action_predictor=act_m,
+                kind="rmsprop",
+                tau=50.0,
+                time_scale=4.0,
+            )
+            return _bind_recording(
+                opts,
+                {
+                    "vae": vae_m,
+                    "pa_enc": enc_m,
+                    "pa_pred": pred_m,
+                    "wm": wm_m,
+                    "act_pred": act_m,
+                },
+            )
+
+        bound_4d = _bind_all(vae_4d, pa_enc_4d, pa_pred_4d, wm_4d, act_4d)
+        bound_5d = _bind_all(vae_5d, pa_enc_5d, pa_pred_5d, wm_5d, act_5d)
+        state_4d = BPState.init(wm_4d, s_max=8, batch_size=1, dtype=torch.float64)
+        state_5d = BPState.init(wm_5d, s_max=8, batch_size=1, dtype=torch.float64)
+
+        chunks_4d = _make_synthetic_chunks(4, 3, seed=71, dtype=torch.float64, s_max=8)
+        chunks_5d = [{k: v.unsqueeze(0) for k, v in c.items()} for c in chunks_4d]
+
+        for c4, c5 in zip(chunks_4d, chunks_5d, strict=True):
+            out_4d = bp_chunk_step(
+                vae=vae_4d,
+                pa_encoder=pa_enc_4d,
+                pa_predictor=pa_pred_4d,
+                world_model=wm_4d,
+                action_predictor=act_4d,
+                state=state_4d,
+                optimizers=bound_4d,
+                sample=c4,
+                dt_step=0.1,
+                beta=1.2,
+            )
+            out_5d = bp_chunk_step(
+                vae=vae_5d,
+                pa_encoder=pa_enc_5d,
+                pa_predictor=pa_pred_5d,
+                world_model=wm_5d,
+                action_predictor=act_5d,
+                state=state_5d,
+                optimizers=bound_5d,
+                sample=c5,
+                dt_step=0.1,
+                beta=1.2,
+                glimpse_micro_batch=2,
+            )
+
+            for k in ("elbo", "nll", "kl", "sq", "pa_loss", "wm_loss"):
+                torch.testing.assert_close(out_5d[k], out_4d[k], rtol=1e-12, atol=1e-12)
+            assert int(out_5d["n_valid"]) == int(out_4d["n_valid"])
+            torch.testing.assert_close(
+                out_5d["b_seq"], out_4d["b_seq"], rtol=1e-12, atol=1e-12
+            )
+            torch.testing.assert_close(
+                out_5d["e_seq"][0], out_4d["e_seq"], rtol=1e-12, atol=1e-12
+            )
+            _assert_all_grads_close(bound_5d, bound_4d, rtol=1e-12, atol=1e-12)
+            _assert_all_params_close(
+                [vae_5d, pa_enc_5d, pa_pred_5d, wm_5d, act_5d],
+                [vae_4d, pa_enc_4d, pa_pred_4d, wm_4d, act_4d],
+                rtol=1e-10,
+                atol=1e-10,
+            )
+
+    def test_glimpse_micro_batch_matches_full_batch_to_float64_precision(self):
+        vae_full, enc_full, pred_full, wm_full, act_full = _build_small_models(
+            backbone="mingru", seed=41, dtype=torch.float64
+        )
+        vae_mb = copy.deepcopy(vae_full)
+        enc_mb = copy.deepcopy(enc_full)
+        pred_mb = copy.deepcopy(pred_full)
+        wm_mb = copy.deepcopy(wm_full)
+        act_mb = copy.deepcopy(act_full)
+        assert enc_full is not None and pred_full is not None
+        assert enc_mb is not None and pred_mb is not None
+
+        def _bind(vae_m, enc_m, pred_m, wm_m, act_m):
+            opts = make_optimizers(
+                vae=vae_m,
+                pa_encoder=enc_m,
+                pa_predictor=pred_m,
+                world_model=wm_m,
+                action_predictor=act_m,
+                kind="adamw",
+                tau=40.0,
+                time_scale=12.0,
+            )
+            return _bind_recording(
+                opts,
+                {
+                    "vae": vae_m,
+                    "pa_enc": enc_m,
+                    "pa_pred": pred_m,
+                    "wm": wm_m,
+                    "act_pred": act_m,
+                },
+            )
+
+        bound_full = _bind(vae_full, enc_full, pred_full, wm_full, act_full)
+        bound_mb = _bind(vae_mb, enc_mb, pred_mb, wm_mb, act_mb)
+        state_full = BPState.init(wm_full, s_max=8, batch_size=3, dtype=torch.float64)
+        state_mb = BPState.init(wm_mb, s_max=8, batch_size=3, dtype=torch.float64)
+
+        chunks = _make_batched_chunks(
+            3, 4, 2, seed=99, dtype=torch.float64, s_max=8, partial_mask=True
+        )
+        for chunk in chunks:
+            out_full = bp_chunk_step(
+                vae=vae_full,
+                pa_encoder=enc_full,
+                pa_predictor=pred_full,
+                world_model=wm_full,
+                action_predictor=act_full,
+                state=state_full,
+                optimizers=bound_full,
+                sample=chunk,
+                dt_step=0.1,
+                glimpse_micro_batch=12,
+            )
+            out_mb = bp_chunk_step(
+                vae=vae_mb,
+                pa_encoder=enc_mb,
+                pa_predictor=pred_mb,
+                world_model=wm_mb,
+                action_predictor=act_mb,
+                state=state_mb,
+                optimizers=bound_mb,
+                sample=chunk,
+                dt_step=0.1,
+                glimpse_micro_batch=2,
+            )
+            for k in ("elbo", "nll", "kl", "sq", "pa_loss", "wm_loss"):
+                torch.testing.assert_close(
+                    out_mb[k], out_full[k], rtol=1e-12, atol=1e-12
+                )
+            torch.testing.assert_close(
+                out_mb["b_seq"], out_full["b_seq"], rtol=1e-12, atol=1e-12
+            )
+            _assert_all_grads_close(bound_mb, bound_full, rtol=1e-12, atol=1e-12)
+            _assert_all_params_close(
+                [vae_mb, enc_mb, pred_mb, wm_mb, act_mb],
+                [vae_full, enc_full, pred_full, wm_full, act_full],
+                rtol=1e-10,
+                atol=1e-10,
+            )
+
+    def test_batched_window_vit_direct_forward_matches_windows_and_mingru_resume(
+        self,
+    ):
+        # 1. CausalWindowViT(window=4) direct forward path (L == window, reset[:, 0].all())
+        #    matches forward_windows to < 1e-12 in float64.
+        vae_d, enc_d, pred_d, wm_d, act_d = _build_small_models(
+            backbone="window_vit", seed=51, dtype=torch.float64, window=4
+        )
+        assert isinstance(wm_d, CausalWindowViT)
+        assert enc_d is not None and pred_d is not None
+        opts_d = make_optimizers(
+            vae=vae_d,
+            pa_encoder=enc_d,
+            pa_predictor=pred_d,
+            world_model=wm_d,
+            action_predictor=act_d,
+            time_scale=12.0,
+        )
+        bound_d = {
+            k: opts_d[k].bind([p for p in m.parameters() if p.requires_grad])
+            for k, m in (
+                ("vae", vae_d),
+                ("pa_enc", enc_d),
+                ("pa_pred", pred_d),
+                ("wm", wm_d),
+                ("act_pred", act_d),
+            )
+        }
+        state_d = BPState.init(wm_d, s_max=4, batch_size=3, dtype=torch.float64)
+        chunk = _make_batched_chunks(3, 4, 1, seed=65, dtype=torch.float64, s_max=4)[0]
+        assert bool(chunk["reset"][:, 0].all()) and not bool(
+            chunk["reset"][:, 1:].any()
+        )
+
+        with torch.no_grad():
+            e_ref = enc_d(
+                merge(vae_d.posterior(chunk["obs"].reshape(12, 3, 128, 128))[0]), None
+            ).reshape(3, 4, 64, -1)
+            b_win = wm_d.forward_windows(
+                e_ref, chunk["a"], prefix_len=0, segment_ids=chunk["seg_id"]
+            )
+
+        out_d = bp_chunk_step(
+            vae=vae_d,
+            pa_encoder=enc_d,
+            pa_predictor=pred_d,
+            world_model=wm_d,
+            action_predictor=act_d,
+            state=state_d,
+            optimizers=bound_d,
+            sample=chunk,
+            dt_step=0.1,
+            glimpse_micro_batch=5,
+        )
+        torch.testing.assert_close(out_d["b_seq"], b_win, rtol=1e-12, atol=1e-12)
+
+        # 2. Batched (B_img=3, L=4) with StatefulMinGRUStack(entry_mlp=True, pre_norm=True)
+        #    + ActionPredictor(depth=2) and BPState resume.
+        vae_m = build_vae(seed=60, width=8).to(torch.float64)
+        enc_m, pred_m = build_pa(
+            seed=61, width=64, heads=2, depth=2, pred_width=32, pred_heads=2
+        )
+        enc_m, pred_m = enc_m.to(torch.float64), pred_m.to(torch.float64)
+        wm_m = StatefulMinGRUStack(
+            d_in_pa=64,
+            grid=PA_GRID,
+            entry_channels=8,
+            d_model=32,
+            layers=2,
+            entry_mlp=True,
+            entry_hidden=16,
+            pre_norm=True,
+        ).to(torch.float64)
+        act_m = ActionPredictor(
+            d_belief=32, width=32, heads=2, depth=2, target_dim=64, grid=PA_GRID
+        ).to(torch.float64)
+        opts_m = make_optimizers(
+            vae=vae_m,
+            pa_encoder=enc_m,
+            pa_predictor=pred_m,
+            world_model=wm_m,
+            action_predictor=act_m,
+            time_scale=12.0,
+        )
+        bound_m = {
+            k: opts_m[k].bind([p for p in m.parameters() if p.requires_grad])
+            for k, m in (
+                ("vae", vae_m),
+                ("pa_enc", enc_m),
+                ("pa_pred", pred_m),
+                ("wm", wm_m),
+                ("act_pred", act_m),
+            )
+        }
+        state_a = BPState.init(wm_m, s_max=8, batch_size=3, dtype=torch.float64)
+        state_b = BPState.init(wm_m, s_max=8, batch_size=3, dtype=torch.float64)
+        chunks_m = _make_batched_chunks(3, 4, 2, seed=72, dtype=torch.float64, s_max=8)
+
+        bp_chunk_step(
+            vae=vae_m,
+            pa_encoder=enc_m,
+            pa_predictor=pred_m,
+            world_model=wm_m,
+            action_predictor=act_m,
+            state=state_a,
+            optimizers=bound_m,
+            sample=chunks_m[0],
+            dt_step=0.1,
+            glimpse_micro_batch=4,
+        )
+        state_b.load_state_dict(copy.deepcopy(state_a.state_dict()))
+        assert torch.equal(state_a.ring.b, state_b.ring.b)
+        for sa, sb in zip(
+            state_a.b_state.tensors, state_b.b_state.tensors, strict=True
+        ):
+            assert torch.equal(sa, sb)
+
+        vae_m2 = copy.deepcopy(vae_m)
+        enc_m2 = copy.deepcopy(enc_m)
+        pred_m2 = copy.deepcopy(pred_m)
+        wm_m2 = copy.deepcopy(wm_m)
+        act_m2 = copy.deepcopy(act_m)
+        opts_m2 = make_optimizers(
+            vae=vae_m2,
+            pa_encoder=enc_m2,
+            pa_predictor=pred_m2,
+            world_model=wm_m2,
+            action_predictor=act_m2,
+            time_scale=12.0,
+        )
+        bound_m2 = {
+            k: opts_m2[k].bind([p for p in m.parameters() if p.requires_grad])
+            for k, m in (
+                ("vae", vae_m2),
+                ("pa_enc", enc_m2),
+                ("pa_pred", pred_m2),
+                ("wm", wm_m2),
+                ("act_pred", act_m2),
+            )
+        }
+        for k in bound_m2:
+            bound_m2[k].load_state_dict(copy.deepcopy(bound_m[k].state_dict()))
+
+        out_a = bp_chunk_step(
+            vae=vae_m,
+            pa_encoder=enc_m,
+            pa_predictor=pred_m,
+            world_model=wm_m,
+            action_predictor=act_m,
+            state=state_a,
+            optimizers=bound_m,
+            sample=chunks_m[1],
+            dt_step=0.1,
+            glimpse_micro_batch=4,
+        )
+        out_b = bp_chunk_step(
+            vae=vae_m2,
+            pa_encoder=enc_m2,
+            pa_predictor=pred_m2,
+            world_model=wm_m2,
+            action_predictor=act_m2,
+            state=state_b,
+            optimizers=bound_m2,
+            sample=chunks_m[1],
+            dt_step=0.1,
+            glimpse_micro_batch=4,
+        )
+        torch.testing.assert_close(out_a["b_seq"], out_b["b_seq"], rtol=0, atol=0)
+        _assert_all_params_close(
+            [vae_m, enc_m, pred_m, wm_m, act_m],
+            [vae_m2, enc_m2, pred_m2, wm_m2, act_m2],
+            rtol=0,
+            atol=0,
+        )

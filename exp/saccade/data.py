@@ -9,14 +9,14 @@ three reader modes behind a single ``VideoFrameSource`` protocol:
 - **Mode B** (``TranscodedMP4Source``): pre-transcoded 10 fps ``854 x 480``
   H.264 ``.mp4`` (``libx264 -crf 14 -preset veryfast -g 10``) + ``ffmpeg``.
 - **Mode C** (``JpegPackReader`` / ``JpegPackWriter``): indexed binary JPEG
-  pack (``frames.jpack`` + ``offsets.i64`` + ``index.json``) decoded with
-  ``torchvision.io.decode_jpeg`` for O(1) frame-exact seeking under free-threaded
-  Python (``Py_GIL_DISABLED``).
+  pack (``frames.jpack`` + ``offsets.i64`` + ``index.json``) encoded and decoded
+  with Pillow (``PIL.Image``) for O(1) frame-exact seeking under free-threaded
+  Python (``Py_GIL_DISABLED``) without importing ``torchvision``.
 """
 
 import argparse
-import ctypes
 import hashlib
+import io
 import json
 import math
 import os
@@ -31,7 +31,9 @@ from types import TracebackType
 from typing import Any, Protocol, Self
 
 import imageio_ffmpeg
+import numpy as np
 import torch
+from PIL import Image
 from torch import Tensor
 
 from exp.lib.rundir import EnvError
@@ -77,6 +79,7 @@ __all__ = [
     "list_dataset_videos",
     "list_manifest_videos",
     "load_eval_clips",
+    "lsdir_data_root",
     "main",
     "open_video_source",
     "prepare_video",
@@ -156,6 +159,22 @@ def div2k_data_root(data_version_name: str) -> Path:
     return root
 
 
+def lsdir_data_root(data_version: str = "lsdir-720p") -> Path:
+    """Resolve ``$MUJOU_EXP_DATA/<data_version>`` or ``.fleet/data/<data_version>``.
+
+    Raises:
+        EnvError: The resolved directory has no ``index.json``.
+    """
+    base = Path(os.environ.get(DATA_ENV, _REPO / ".fleet" / "data"))
+    root = base / data_version
+    if not (root / INDEX).is_file():
+        raise EnvError(
+            f"no prepared LSDIR dataset at {root}: copy {data_version} there "
+            f"or set {DATA_ENV} to its parent"
+        )
+    return root
+
+
 def list_manifest_videos(manifest: Path = MANIFEST, *, status: str = "ok") -> list[str]:
     """Return sorted video names in ``manifest`` matching ``status``."""
     entries: dict[str, Any] = json.loads(manifest.read_text())["videos"]
@@ -227,11 +246,6 @@ def _close_iter(it: Iterator[Tensor]) -> Iterator[Iterator[Tensor]]:
         close_fn = getattr(it, "close", None)
         if callable(close_fn):
             close_fn()
-
-
-def _tensor_bytes(x: Tensor) -> bytes:
-    x = x.contiguous()
-    return ctypes.string_at(x.data_ptr(), x.numel())
 
 
 def _validate_start_frame(start_frame: int, total: int) -> None:
@@ -521,9 +535,6 @@ class JpegPackWriter:
             raise ValueError(f"expected shape (3, H, W), got {shape}")
         if not (1 <= quality <= 100):
             raise ValueError(f"JPEG quality must lie in [1, 100], got {quality}")
-        import torchvision.io as tvio
-
-        self._tvio = tvio
         directory.mkdir(parents=True, exist_ok=True)
         self._dir = directory
         self._shape = tuple(int(x) for x in shape)
@@ -545,10 +556,10 @@ class JpegPackWriter:
                 f"expected uint8 CPU frame of shape {self._shape}, "
                 f"got {frame.dtype} {tuple(frame.shape)} on {frame.device}"
             )
-        encoded = self._tvio.encode_jpeg(frame.contiguous(), quality=self._quality)
-        if not isinstance(encoded, Tensor):
-            raise TypeError(f"expected Tensor from encode_jpeg, got {type(encoded)}")
-        data = _tensor_bytes(encoded)
+        hwc = frame.permute(1, 2, 0).contiguous().numpy()
+        buf = io.BytesIO()
+        Image.fromarray(hwc, mode="RGB").save(buf, format="JPEG", quality=self._quality)
+        data = buf.getvalue()
         self._file.write(data)
         self._hash.update(data)
         self._offsets.append(self._offsets[-1] + len(data))
@@ -591,13 +602,10 @@ class JpegPackWriter:
 
 class JpegPackReader:
     """Mode C reader: memory-mapped ``frames.jpack`` + ``offsets.i64`` decoded with
-    ``torchvision.io.decode_jpeg`` for O(1) frame-exact seeking.
+    Pillow (``PIL.Image``) for O(1) frame-exact seeking.
     """
 
     def __init__(self, directory: Path) -> None:
-        import torchvision.io as tvio
-
-        self._tvio = tvio
         self._dir = directory
         self.index: dict[str, Any] = json.loads((directory / INDEX).read_text())
         if self.index.get("format") != "jpeg_pack":
@@ -649,12 +657,11 @@ class JpegPackReader:
     def _decode_one(self, idx: int) -> Tensor:
         start = int(self._offsets[idx])
         end = int(self._offsets[idx + 1])
-        decoded = self._tvio.decode_jpeg(
-            self._pack[start:end], mode=self._tvio.ImageReadMode.RGB
-        )
-        if not isinstance(decoded, Tensor):
-            raise TypeError(f"expected Tensor from decode_jpeg, got {type(decoded)}")
-        return decoded
+        raw = self._pack[start:end].numpy()
+        with Image.open(io.BytesIO(raw)) as im:
+            rgb = im if im.mode == "RGB" else im.convert("RGB")
+            arr = np.array(rgb, dtype=np.uint8, copy=True)
+        return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
 
     def __getitem__(self, k: int | slice | Sequence[int] | Tensor) -> Tensor:
         if isinstance(k, int):
@@ -1077,7 +1084,7 @@ def open_video_source(root: Path, video: str) -> VideoFrameSource:
     top = json.loads((root / INDEX).read_text())
     if video not in top["videos"]:
         raise ValueError(f"{video!r} not in {root} ({sorted(top['videos'])})")
-    fmt = top["videos"][video].get("format", top["format"])
+    fmt = top["videos"][video].get("format", top.get("format"))
     vdir = root / video
     if fmt == "jpeg_pack":
         return JpegPackReader(vdir)
