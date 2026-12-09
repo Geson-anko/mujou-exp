@@ -4,6 +4,7 @@
 
 import ast
 import copy
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -14,11 +15,14 @@ import torch
 from torch import nn
 
 from exp.lib.mingru import ResidualMinGRU
+from exp.lib.optim import ScaledLR, StepAdamW, Warmup
 from exp.saccade.optim import (
     DEFAULT_TAU,
     DEFAULT_TAU_M,
     DEFAULT_TAU_V,
+    ScaledStepOptimizer,
     make_optimizers,
+    make_pretrain_optimizers,
     mup_mults,
 )
 from exp.saccade.pa import (
@@ -500,3 +504,388 @@ class TestTimeScaledODEAndResume:
         bound_b.step_(g2, 0.1)
         for p_a, p_b in zip(wm.parameters(), wm_copy.parameters(), strict=True):
             assert torch.equal(p_a, p_b)
+
+
+def _warmup_integral(t0: float, dt: float, duration: float) -> float:
+    """Exact integral int_{t0}^{t0+dt} min(1, s / duration) ds."""
+
+    def _antideriv(t: float) -> float:
+        return t * t / (2.0 * duration) if t <= duration else t - duration / 2.0
+
+    return _antideriv(t0 + dt) - _antideriv(t0)
+
+
+class TestWarmupAndPretrainOptimizers:
+    def test_make_optimizers_independent_vae_pa_warmup_oracle_and_zero_compat(self):
+        vae_a = build_vae(seed=3).double()
+        enc_a, pred_a = build_pa(
+            seed=3, width=64, heads=2, depth=1, pred_width=32, pred_heads=2
+        )
+        enc_a, pred_a = enc_a.double(), pred_a.double()
+        wm_a, act_a = build_world_model(
+            "mingru", seed=3, d_in_pa=64, d_belief=64, target_dim=64
+        )
+        wm_a, act_a = wm_a.double(), act_a.double()
+
+        vae_b = copy.deepcopy(vae_a)
+        enc_b, pred_b = copy.deepcopy(enc_a), copy.deepcopy(pred_a)
+        wm_b, act_b = copy.deepcopy(wm_a), copy.deepcopy(act_a)
+
+        vae_warmup_s = 0.5
+        pa_warmup_s = 1.2
+        opts_warm = make_optimizers(
+            vae=vae_a,
+            pa_encoder=enc_a,
+            pa_predictor=pred_a,
+            world_model=wm_a,
+            action_predictor=act_a,
+            kind="adamw",
+            vae_tau=50.0,
+            pa_tau=120.0,
+            wm_tau=80.0,
+            time_scale=2.0,
+            vae_warmup_s=vae_warmup_s,
+            pa_warmup_s=pa_warmup_s,
+        )
+        opts_ref = make_optimizers(
+            vae=vae_b,
+            pa_encoder=enc_b,
+            pa_predictor=pred_b,
+            world_model=wm_b,
+            action_predictor=act_b,
+            kind="adamw",
+            vae_tau=50.0,
+            pa_tau=120.0,
+            wm_tau=80.0,
+            time_scale=2.0,
+            vae_warmup_s=0.0,
+            pa_warmup_s=0.0,
+        )
+
+        assert isinstance(opts_warm["vae"], pc.optim.TimeScaled)
+        assert isinstance(opts_warm["vae"].optimizer, Warmup)
+        assert isinstance(opts_warm["vae"].optimizer.inner, ScaledLR)
+        assert isinstance(opts_warm["pa_enc"], pc.optim.TimeScaled)
+        assert isinstance(opts_warm["pa_enc"].optimizer, Warmup)
+        assert isinstance(opts_warm["pa_enc"].optimizer.inner, ScaledLR)
+        assert isinstance(opts_warm["pa_pred"], pc.optim.TimeScaled)
+        assert isinstance(opts_warm["pa_pred"].optimizer, Warmup)
+        assert isinstance(opts_warm["pa_pred"].optimizer.inner, ScaledLR)
+        assert isinstance(opts_warm["wm"], pc.optim.TimeScaled)
+        assert isinstance(opts_warm["wm"].optimizer, ScaledLR)
+        assert isinstance(opts_warm["act_pred"], pc.optim.TimeScaled)
+        assert isinstance(opts_warm["act_pred"].optimizer, ScaledLR)
+        assert isinstance(opts_ref["vae"], pc.optim.TimeScaled)
+        assert isinstance(opts_ref["vae"].optimizer, ScaledLR)
+
+        # Verify Warmup integral oracle on vae vs pa_enc independent ramping.
+        gen = torch.Generator().manual_seed(51)
+        dts = [
+            0.2,
+            0.2,
+            0.3,
+            0.5,
+            0.4,
+        ]  # t * 2.0 crosses vae_warmup_s=0.5 and pa_warmup_s=1.2
+        for key, mod_a, mod_b, warmup_s in (
+            ("vae", vae_a, vae_b, vae_warmup_s),
+            ("pa_enc", enc_a, enc_b, pa_warmup_s),
+        ):
+            pa_list = list(mod_a.parameters())
+            pb_list = list(mod_b.parameters())
+            ba = opts_warm[key].bind(pa_list)
+            bb = opts_ref[key].bind(pb_list)
+            t = 0.0
+            for dt in dts:
+                grads = [
+                    torch.randn(p.shape, generator=gen, dtype=torch.float64)
+                    for p in pa_list
+                ]
+                ba.step_(grads, dt)
+                bb.step_(grads, _warmup_integral(t * 2.0, dt * 2.0, warmup_s) / 2.0)
+                t += dt
+            for pa, pb in zip(pa_list, pb_list, strict=True):
+                torch.testing.assert_close(pa, pb, rtol=1e-13, atol=1e-13)
+
+        # Verify warmup_s=0.0 is bit-identical to default make_optimizers.
+        vae_c = copy.deepcopy(vae_b)
+        enc_c, pred_c = copy.deepcopy(enc_b), copy.deepcopy(pred_b)
+        wm_c, act_c = copy.deepcopy(wm_b), copy.deepcopy(act_b)
+        opts_default = make_optimizers(
+            vae=vae_c,
+            pa_encoder=enc_c,
+            pa_predictor=pred_c,
+            world_model=wm_c,
+            action_predictor=act_c,
+            kind="adamw",
+            vae_tau=50.0,
+            pa_tau=120.0,
+            wm_tau=80.0,
+            time_scale=2.0,
+        )
+        assert type(opts_default["vae"]) is type(opts_ref["vae"])
+        assert opts_default["vae"] == opts_ref["vae"]
+
+    @pytest.mark.parametrize("regime", ["adamw", "rmsprop", "step_adamw_cosine"])
+    def test_make_pretrain_optimizers_roundtrip_and_empty_bind(self, regime: str):
+        vae = build_vae(seed=5).double()
+        enc, pred = build_pa(
+            seed=5, width=128, heads=2, depth=1, pred_width=64, pred_heads=2
+        )
+        enc, pred = enc.double(), pred.double()
+
+        opts = make_pretrain_optimizers(
+            vae=vae,
+            pa_encoder=enc,
+            pa_predictor=pred,
+            pretrain_optim=regime,
+            vae_tau=50.0,
+            pa_tau=100.0,
+            weight_decay=0.01 if regime != "rmsprop" else 0.0,
+            time_scale=2.0,
+            vae_warmup_s=0.4,
+            pa_warmup_s=0.6,
+            step_dt=0.2,
+            decay_steps=10,
+            min_lr=0.1,
+            clip=1.0,
+        )
+        assert set(opts) == {"vae", "pa_enc", "pa_pred"}
+
+        # Empty-parameter bind([]) round-trip for frozen modules.
+        for opt in opts.values():
+            empty_a = opt.bind([])
+            empty_a.step_([], 0.2)
+            empty_a.step_([], 0.2)
+            saved_empty = copy.deepcopy(empty_a.state_dict())
+            empty_b = opt.bind([])
+            empty_b.load_state_dict(saved_empty)
+            empty_a.step_([], 0.2)
+            empty_b.step_([], 0.2)
+            assert empty_a.state_dict() == empty_b.state_dict()
+
+        # Full parameter state_dict round-trip resumes bit-exact.
+        vae_copy = copy.deepcopy(vae)
+        enc_copy, pred_copy = copy.deepcopy(enc), copy.deepcopy(pred)
+        opts_copy = make_pretrain_optimizers(
+            vae=vae_copy,
+            pa_encoder=enc_copy,
+            pa_predictor=pred_copy,
+            pretrain_optim=regime,
+            vae_tau=50.0,
+            pa_tau=100.0,
+            weight_decay=0.01 if regime != "rmsprop" else 0.0,
+            time_scale=2.0,
+            vae_warmup_s=0.4,
+            pa_warmup_s=0.6,
+            step_dt=0.2,
+            decay_steps=10,
+            min_lr=0.1,
+            clip=1.0,
+        )
+
+        gen = torch.Generator().manual_seed(61)
+        for key, mod_a, mod_b in (
+            ("vae", vae, vae_copy),
+            ("pa_enc", enc, enc_copy),
+            ("pa_pred", pred, pred_copy),
+        ):
+            pa_list = list(mod_a.parameters())
+            pb_list = list(mod_b.parameters())
+            ba = opts[key].bind(pa_list)
+            bb = opts_copy[key].bind(pb_list)
+            g1 = [
+                torch.randn(p.shape, generator=gen, dtype=torch.float64)
+                for p in pa_list
+            ]
+            g2 = [
+                torch.randn(p.shape, generator=gen, dtype=torch.float64)
+                for p in pa_list
+            ]
+            ba.step_(g1, 0.2)
+            saved = copy.deepcopy(ba.state_dict())
+            with torch.no_grad():
+                for pa, pb in zip(pa_list, pb_list, strict=True):
+                    pb.copy_(pa)
+            bb.load_state_dict(saved)
+            ba.step_(g2, 0.2)
+            bb.step_(g2, 0.2)
+            for pa, pb in zip(pa_list, pb_list, strict=True):
+                assert torch.equal(pa, pb)
+
+    def test_step_adamw_cosine_oracle_and_scaled_step_mup_grouping(self):
+        # 1. Exact cosine schedule & scalar AdamW step oracle
+        lr = 0.02
+        min_lr = 0.1
+        warmup_steps = 2
+        decay_steps = 6
+        b1, b2, eps = 0.9, 0.99, 1e-8
+        sched = StepAdamW(
+            lr=lr,
+            betas=(b1, b2),
+            eps=eps,
+            weight_decay=0.0,
+            warmup_steps=warmup_steps,
+            decay="cosine",
+            decay_steps=decay_steps,
+            min_lr=min_lr,
+        )
+        assert sched.lr_at(1) == pytest.approx(lr * 0.5, rel=0, abs=1e-15)
+        assert sched.lr_at(2) == pytest.approx(lr, rel=0, abs=1e-15)
+        assert sched.lr_at(4) == pytest.approx(
+            lr * (min_lr + (1.0 - min_lr) * 0.5), rel=0, abs=1e-15
+        )
+        assert sched.lr_at(6) == pytest.approx(lr * min_lr, rel=0, abs=1e-15)
+        assert sched.lr_at(9) == pytest.approx(lr * min_lr, rel=0, abs=1e-15)
+
+        p = torch.tensor([3.0], dtype=torch.float64)
+        bound = sched.bind([p])
+        m, v, w = 0.0, 0.0, 3.0
+        grads = [0.5, -0.25, 1.0, 0.1, -0.8, 0.2, 0.4]
+        for step_idx, g_val in enumerate(grads, start=1):
+            bound.step_([torch.tensor([g_val], dtype=torch.float64)], 0.1)
+            m = b1 * m + (1.0 - b1) * g_val
+            v = b2 * v + (1.0 - b2) * (g_val * g_val)
+            m_hat = m / (1.0 - b1**step_idx)
+            v_hat = v / (1.0 - b2**step_idx)
+            if step_idx <= warmup_steps:
+                eta = lr * step_idx / warmup_steps
+            else:
+                prog = min(
+                    1.0, (step_idx - warmup_steps) / (decay_steps - warmup_steps)
+                )
+                low = min_lr * lr
+                eta = low + (lr - low) * 0.5 * (1.0 + math.cos(math.pi * prog))
+            w -= eta * m_hat / (math.sqrt(v_hat) + eps)
+            assert abs(float(p.item()) - w) < 1e-14
+
+        # 2. ScaledStepOptimizer + mup_mults matches per-group StepAdamW bit-identically
+        vae = build_vae(seed=8).double()
+        enc, pred = build_pa(
+            seed=8, width=512, heads=4, depth=1, pred_width=64, pred_heads=2
+        )
+        enc, pred = enc.double(), pred.double()
+        enc_ref = copy.deepcopy(enc)
+
+        opts = make_pretrain_optimizers(
+            vae=vae,
+            pa_encoder=enc,
+            pa_predictor=pred,
+            pretrain_optim="step_adamw_cosine",
+            lr=0.002,
+            weight_decay=0.05,
+            decay_steps=8,
+            min_lr=0.1,
+            vae_warmup_steps=2,
+            pa_warmup_steps=2,
+            clip=1.0,
+        )
+        assert isinstance(opts["pa_enc"], ScaledStepOptimizer)
+        enc_params = list(enc.parameters())
+        bound_grouped = opts["pa_enc"].bind(enc_params)
+
+        mults = mup_mults(pa_encoder=enc_ref)
+        by_mult: dict[float, list[torch.Tensor]] = {}
+        for param in enc_ref.parameters():
+            by_mult.setdefault(mults[param], []).append(param)
+        assert len(by_mult) > 1
+        ref_groups: list[tuple[list[torch.Tensor], pc.optim.BoundOptimizer]] = []
+        for s, grp_params in by_mult.items():
+            base = StepAdamW(
+                lr=0.002 * s,
+                weight_decay=0.05,
+                warmup_steps=2,
+                decay="cosine",
+                decay_steps=8,
+                min_lr=0.1,
+                clip=0.0,
+            )
+            ref_groups.append((grp_params, base.bind(grp_params)))
+
+        gen = torch.Generator().manual_seed(71)
+        for _ in range(5):
+            grads = [
+                torch.randn(param.shape, generator=gen, dtype=torch.float64)
+                for param in enc_params
+            ]
+            norm = torch.linalg.vector_norm(
+                torch.stack([torch.linalg.vector_norm(g) for g in grads])
+            )
+            coef = (1.0 / (norm + 1e-6)).clamp(max=1.0)
+            clipped = [g * coef.to(g) for g in grads]
+            grad_by_idx = {
+                id(p_ref): g
+                for p_ref, g in zip(enc_ref.parameters(), clipped, strict=True)
+            }
+            bound_grouped.step_(grads, 0.1)
+            for grp_params, grp_bound in ref_groups:
+                grp_bound.step_([grad_by_idx[id(pr)] for pr in grp_params], 0.1)
+            for p_a, p_b in zip(enc.parameters(), enc_ref.parameters(), strict=True):
+                assert torch.equal(p_a, p_b)
+
+    def test_empty_param_bind_for_scaled_lr_warmup_and_scaled_step(self):
+        p_dummy = torch.zeros(2, 2)
+        scaled_lr = ScaledLR(
+            inner=pc.optim.AdamW(tau=100.0, tau_m=DEFAULT_TAU_M, tau_v=DEFAULT_TAU_V),
+            scale={p_dummy: 2.0},
+        )
+        warm_lr = Warmup(inner=scaled_lr, seconds=1.0)
+        step_opt = ScaledStepOptimizer(
+            inner=StepAdamW(lr=1e-3, decay="cosine", decay_steps=5),
+            scale={p_dummy: 0.5},
+        )
+        for opt in (scaled_lr, warm_lr, step_opt):
+            b1 = opt.bind([])
+            b1.step_([], 0.1)
+            saved = copy.deepcopy(b1.state_dict())
+            b2 = opt.bind([])
+            b2.load_state_dict(saved)
+            b1.step_([], 0.1)
+            b2.step_([], 0.1)
+            assert b1.state_dict() == b2.state_dict()
+
+    def test_step_adamw_cosine_warmup_steps_scales_by_time_scale(self):
+        vae = build_vae(seed=9)
+        enc, pred = build_pa(
+            seed=9, width=64, heads=2, depth=1, pred_width=32, pred_heads=2
+        )
+        opts = make_pretrain_optimizers(
+            vae=vae,
+            pa_encoder=enc,
+            pa_predictor=pred,
+            pretrain_optim="step_adamw_cosine",
+            time_scale=2.0,
+            step_dt=0.1,
+            vae_warmup_s=0.4,
+            decay_steps=10,
+        )
+        vae_opt = opts["vae"]
+        assert isinstance(vae_opt, ScaledStepOptimizer)
+        assert vae_opt.inner.warmup_steps == round(0.4 / (0.1 * 2.0)) == 2
+
+    def test_scaled_step_optimizer_global_clip_matches_unpartitioned_norm(self):
+        # Two parameters in distinct muP scale groups must share a single global
+        # L2 clip norm rather than clipping each group independently.
+        p1 = torch.zeros(2, 2, dtype=torch.float64)
+        p2 = torch.zeros(2, 2, dtype=torch.float64)
+        p1_ref = p1.clone()
+        p2_ref = p2.clone()
+        clip_val = 1.0
+        opt = ScaledStepOptimizer(
+            inner=StepAdamW(lr=1e-2, weight_decay=0.0, clip=clip_val),
+            scale={p1: 1.0, p2: 0.5},
+        )
+        bound = opt.bind([p1, p2])
+
+        g1 = torch.full((2, 2), 3.0, dtype=torch.float64)
+        g2 = torch.full((2, 2), 4.0, dtype=torch.float64)
+        total_norm = (g1.pow(2).sum() + g2.pow(2).sum()).sqrt()
+        coef = min(1.0, float(clip_val / (total_norm + 1e-6)))
+        bound.step_([g1, g2], 0.1)
+
+        ref1 = StepAdamW(lr=1e-2, weight_decay=0.0, clip=0.0).bind([p1_ref])
+        ref2 = StepAdamW(lr=5e-3, weight_decay=0.0, clip=0.0).bind([p2_ref])
+        ref1.step_([g1 * coef], 0.1)
+        ref2.step_([g2 * coef], 0.1)
+        torch.testing.assert_close(p1, p1_ref, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(p2, p2_ref, rtol=1e-6, atol=1e-6)

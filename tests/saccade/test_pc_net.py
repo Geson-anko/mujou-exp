@@ -37,6 +37,7 @@ from exp.saccade.pa import (
     PAPredictor,
     build_pa,
     draw_spatial_rect_masks,
+    draw_spatial_rect_masks_gpu,
 )
 from exp.saccade.pc_net import (
     STEPS_PER_BATCH,
@@ -1541,3 +1542,512 @@ class TestBatchedBPChunkStep:
             rtol=0,
             atol=0,
         )
+
+
+def _freeze_modules(*mods: torch.nn.Module | None) -> None:
+    for mod in mods:
+        if mod is not None:
+            mod.eval()
+            for p in mod.parameters():
+                p.requires_grad_(False)
+
+
+def _snapshot_params(*mods: torch.nn.Module | None) -> list[list[Tensor]]:
+    return [
+        [p.detach().clone() for p in mod.parameters()]
+        for mod in mods
+        if mod is not None
+    ]
+
+
+def _assert_params_unchanged(
+    mods: Sequence[torch.nn.Module | None], snaps: Sequence[Sequence[Tensor]]
+) -> None:
+    active = [m for m in mods if m is not None]
+    for mod, snap in zip(active, snaps, strict=True):
+        for p, p0 in zip(mod.parameters(), snap, strict=True):
+            assert torch.equal(p, p0)
+
+
+class TestMaskAndFrozenVaePa:
+    @pytest.mark.parametrize("mode", ["single", "multi_block"])
+    def test_draw_spatial_rect_masks_gpu_bounds_and_determinism(
+        self, mode: str
+    ) -> None:
+        grid = PA_GRID
+        n_tok = grid * grid
+        gen_a = torch.Generator(device="cpu").manual_seed(1234)
+        gen_b = torch.Generator(device="cpu").manual_seed(1234)
+
+        masks_a = draw_spatial_rect_masks_gpu(
+            64, grid=grid, mode=mode, generator=gen_a, device="cpu"
+        )
+        masks_b = draw_spatial_rect_masks_gpu(
+            64, grid=grid, mode=mode, generator=gen_b, device="cpu"
+        )
+        assert masks_a.shape == (64, n_tok)
+        assert masks_a.dtype == torch.bool
+        assert torch.equal(masks_a, masks_b)
+
+        counts = masks_a.sum(dim=1)
+        assert bool((counts >= 1).all())
+        assert bool((counts < n_tok).all())
+        if mode == "single":
+            lo = math.ceil(0.25 * n_tok)
+            hi = math.floor(0.75 * n_tok)
+            assert bool((counts >= lo).all())
+            assert bool((counts <= hi).all())
+            # Verify each mask is a single contiguous rectangle.
+            for m in masks_a.reshape(64, grid, grid):
+                coords = m.nonzero(as_tuple=False)
+                r_span = int(coords[:, 0].max() - coords[:, 0].min()) + 1
+                c_span = int(coords[:, 1].max() - coords[:, 1].min()) + 1
+                assert r_span * c_span == int(m.sum())
+
+        empty = draw_spatial_rect_masks_gpu(0, grid=grid, mode=mode, device="cpu")
+        assert empty.shape == (0, n_tok)
+        assert empty.dtype == torch.bool
+
+        with pytest.raises(ValueError, match="mode"):
+            draw_spatial_rect_masks_gpu(4, grid=grid, mode="invalid")
+        with pytest.raises(ValueError, match="b >= 0"):
+            draw_spatial_rect_masks_gpu(-1, grid=grid, mode=mode)
+
+        if torch.cuda.is_available():
+            c_gen_a = torch.Generator(device="cuda").manual_seed(7)
+            c_gen_b = torch.Generator(device="cuda").manual_seed(7)
+            c_a = draw_spatial_rect_masks_gpu(
+                16, grid=grid, mode=mode, generator=c_gen_a, device="cuda"
+            )
+            c_b = draw_spatial_rect_masks_gpu(
+                16, grid=grid, mode=mode, generator=c_gen_b, device="cuda"
+            )
+            assert c_a.device.type == "cuda"
+            assert torch.equal(c_a, c_b)
+            assert bool((c_a.sum(dim=1) >= 1).all())
+            assert bool((c_a.sum(dim=1) < n_tok).all())
+
+    @pytest.mark.parametrize("batched", [False, True], ids=["4d", "5d"])
+    def test_bp_chunk_step_freeze_vae_pa_skips_stage12_and_trains_stage3(
+        self, monkeypatch: pytest.MonkeyPatch, batched: bool
+    ) -> None:
+        vae, pa_enc, pa_pred, wm, act = _build_small_models(
+            backbone="mingru", no_pa=False, seed=31, dtype=torch.float64
+        )
+        assert pa_enc is not None and pa_pred is not None
+
+        # Clone an unfrozen reference with identical initial weights for step-1 parity.
+        vae_ref = copy.deepcopy(vae)
+        enc_ref = copy.deepcopy(pa_enc)
+        pred_ref = copy.deepcopy(pa_pred)
+        wm_ref = copy.deepcopy(wm)
+        act_ref = copy.deepcopy(act)
+
+        _freeze_modules(vae, pa_enc, pa_pred)
+        snaps = _snapshot_params(vae, pa_enc, pa_pred)
+        wm_snap0 = _snapshot_params(wm, act)
+
+        def _forbid_decode(*_args: Any, **_kwargs: Any) -> Tensor:
+            raise AssertionError(
+                "vae.decode must not be called when freeze_vae_pa=True"
+            )
+
+        def _forbid_pa_pred(*_args: Any, **_kwargs: Any) -> Tensor:
+            raise AssertionError(
+                "pa_predictor.forward must not be called when freeze_vae_pa=True"
+            )
+
+        monkeypatch.setattr(vae, "decode", _forbid_decode)
+        monkeypatch.setattr(pa_pred, "forward", _forbid_pa_pred)
+
+        batch_size = 2 if batched else 1
+        chunk_size = 4
+        time_scale = float(batch_size * chunk_size)
+
+        opts_cfg = make_optimizers(
+            vae=vae,
+            pa_encoder=pa_enc,
+            pa_predictor=pa_pred,
+            world_model=wm,
+            action_predictor=act,
+            kind="adamw",
+            tau=40.0,
+            time_scale=time_scale,
+        )
+        bound = {
+            name: opts_cfg[name].bind([p for p in mod.parameters() if p.requires_grad])
+            for name, mod in (
+                ("vae", vae),
+                ("pa_enc", pa_enc),
+                ("pa_pred", pa_pred),
+                ("wm", wm),
+                ("act_pred", act),
+            )
+        }
+        # Empty-bound optimizers must round-trip state_dict cleanly.
+        for frozen_key in ("vae", "pa_enc", "pa_pred"):
+            sd = copy.deepcopy(bound[frozen_key].state_dict())
+            bound[frozen_key].load_state_dict(sd)
+
+        opts_ref_cfg = make_optimizers(
+            vae=vae_ref,
+            pa_encoder=enc_ref,
+            pa_predictor=pred_ref,
+            world_model=wm_ref,
+            action_predictor=act_ref,
+            kind="adamw",
+            tau=40.0,
+            time_scale=time_scale,
+        )
+        bound_ref = {
+            name: opts_ref_cfg[name].bind(
+                [p for p in mod.parameters() if p.requires_grad]
+            )
+            for name, mod in (
+                ("vae", vae_ref),
+                ("pa_enc", enc_ref),
+                ("pa_pred", pred_ref),
+                ("wm", wm_ref),
+                ("act_pred", act_ref),
+            )
+        }
+
+        state = BPState.init(wm, s_max=8, batch_size=batch_size, dtype=torch.float64)
+        state_ref = BPState.init(
+            wm_ref, s_max=8, batch_size=batch_size, dtype=torch.float64
+        )
+        chunks = (
+            _make_batched_chunks(
+                batch_size, chunk_size, 3, seed=101, dtype=torch.float64, s_max=8
+            )
+            if batched
+            else _make_synthetic_chunks(
+                chunk_size, 3, seed=101, dtype=torch.float64, s_max=8
+            )
+        )
+
+        # Step 1: frozen Stage 3 must match unfrozen Stage 3 identically (pre-update e_seq).
+        out1 = bp_chunk_step(
+            vae=vae,
+            pa_encoder=pa_enc,
+            pa_predictor=pa_pred,
+            world_model=wm,
+            action_predictor=act,
+            state=state,
+            optimizers=bound,
+            sample=chunks[0],
+            dt_step=0.1,
+            glimpse_micro_batch=3,
+        )
+        out1_ref = bp_chunk_step(
+            vae=vae_ref,
+            pa_encoder=enc_ref,
+            pa_predictor=pred_ref,
+            world_model=wm_ref,
+            action_predictor=act_ref,
+            state=state_ref,
+            optimizers=bound_ref,
+            sample=chunks[0],
+            dt_step=0.1,
+            glimpse_micro_batch=3,
+        )
+        for zero_key in ("elbo", "nll", "kl", "sq", "pa_loss"):
+            assert float(out1[zero_key]) == 0.0
+        torch.testing.assert_close(
+            out1["e_seq"], out1_ref["e_seq"], rtol=1e-12, atol=1e-12
+        )
+        torch.testing.assert_close(
+            out1["b_seq"], out1_ref["b_seq"], rtol=1e-12, atol=1e-12
+        )
+        torch.testing.assert_close(
+            out1["wm_loss"], out1_ref["wm_loss"], rtol=1e-12, atol=1e-12
+        )
+        _assert_params_unchanged([vae, pa_enc, pa_pred], snaps)
+        _assert_all_params_close([wm, act], [wm_ref, act_ref], rtol=1e-12, atol=1e-12)
+
+        # Multi-step: verify frozen weights stay unchanged and Stage 3 matches a
+        # fresh downstream step given the exact same detached e_seq.
+        for chunk in chunks[1:]:
+            # Snapshot pre-step Stage 3 to verify downstream step equivalence.
+            wm_mirror = copy.deepcopy(wm)
+            act_mirror = copy.deepcopy(act)
+            state_mirror = BPState.init(
+                wm_mirror, s_max=8, batch_size=batch_size, dtype=torch.float64
+            )
+            state_mirror.load_state_dict(copy.deepcopy(state.state_dict()))
+            mirror_opts_cfg = make_optimizers(
+                vae=vae,
+                pa_encoder=pa_enc,
+                pa_predictor=pa_pred,
+                world_model=wm_mirror,
+                action_predictor=act_mirror,
+                kind="adamw",
+                tau=40.0,
+                time_scale=time_scale,
+            )
+            bound_mirror = {
+                "vae": mirror_opts_cfg["vae"].bind([]),
+                "pa_enc": mirror_opts_cfg["pa_enc"].bind([]),
+                "pa_pred": mirror_opts_cfg["pa_pred"].bind([]),
+                "wm": mirror_opts_cfg["wm"].bind(list(wm_mirror.parameters())),
+                "act_pred": mirror_opts_cfg["act_pred"].bind(
+                    list(act_mirror.parameters())
+                ),
+            }
+            bound_mirror["wm"].load_state_dict(copy.deepcopy(bound["wm"].state_dict()))
+            bound_mirror["act_pred"].load_state_dict(
+                copy.deepcopy(bound["act_pred"].state_dict())
+            )
+
+            out_k = bp_chunk_step(
+                vae=vae,
+                pa_encoder=pa_enc,
+                pa_predictor=pa_pred,
+                world_model=wm,
+                action_predictor=act,
+                state=state,
+                optimizers=bound,
+                sample=chunk,
+                dt_step=0.1,
+                glimpse_micro_batch=3,
+            )
+            out_m = bp_chunk_step(
+                vae=vae,
+                pa_encoder=pa_enc,
+                pa_predictor=pa_pred,
+                world_model=wm_mirror,
+                action_predictor=act_mirror,
+                state=state_mirror,
+                optimizers=bound_mirror,
+                sample=chunk,
+                dt_step=0.1,
+                glimpse_micro_batch=3,
+            )
+            assert torch.equal(out_k["e_seq"], out_m["e_seq"])
+            torch.testing.assert_close(
+                out_k["wm_loss"], out_m["wm_loss"], rtol=1e-12, atol=1e-12
+            )
+            _assert_all_params_close(
+                [wm, act], [wm_mirror, act_mirror], rtol=1e-12, atol=1e-12
+            )
+            _assert_params_unchanged([vae, pa_enc, pa_pred], snaps)
+
+        # Stage 3 actually learned (weights changed from initial).
+        for mod, snap0 in zip((wm, act), wm_snap0, strict=True):
+            assert any(
+                not torch.equal(p, p0)
+                for p, p0 in zip(mod.parameters(), snap0, strict=True)
+            )
+
+    def test_saccade_pc_freeze_vae_pa_matches_bp_and_resumes_and_compiles(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dt_step = 0.1
+        s_max = 8
+        chunk_size = 4
+        tau = default_tau()
+        learn_interval = STEPS_PER_BATCH * tau.period
+
+        vae_bp, enc_bp, pred_bp, wm_bp, act_bp = _build_small_models(
+            backbone="mingru", no_pa=False, seed=19, dtype=torch.float64
+        )
+        vae_pc = copy.deepcopy(vae_bp)
+        enc_pc = copy.deepcopy(enc_bp)
+        pred_pc = copy.deepcopy(pred_bp)
+        wm_pc = copy.deepcopy(wm_bp)
+        act_pc = copy.deepcopy(act_bp)
+        assert enc_bp is not None and pred_bp is not None
+        assert enc_pc is not None and pred_pc is not None
+
+        _freeze_modules(vae_bp, enc_bp, pred_bp)
+        _freeze_modules(vae_pc, enc_pc, pred_pc)
+        snaps_pc = _snapshot_params(vae_pc, enc_pc, pred_pc)
+
+        def _forbid_decode(*_args: Any, **_kwargs: Any) -> Tensor:
+            raise AssertionError("vae.decode must not be called when frozen")
+
+        def _forbid_pa_pred(*_args: Any, **_kwargs: Any) -> Tensor:
+            raise AssertionError("pa_predictor.forward must not be called when frozen")
+
+        monkeypatch.setattr(vae_pc, "decode", _forbid_decode)
+        monkeypatch.setattr(pred_pc, "forward", _forbid_pa_pred)
+
+        opts_bp_cfg = make_optimizers(
+            vae=vae_bp,
+            pa_encoder=enc_bp,
+            pa_predictor=pred_bp,
+            world_model=wm_bp,
+            action_predictor=act_bp,
+            kind="adamw",
+            tau=60.0,
+            time_scale=float(chunk_size),
+        )
+        bound_bp = {
+            name: opts_bp_cfg[name].bind(
+                [p for p in mod.parameters() if p.requires_grad]
+            )
+            for name, mod in (
+                ("vae", vae_bp),
+                ("pa_enc", enc_bp),
+                ("pa_pred", pred_bp),
+                ("wm", wm_bp),
+                ("act_pred", act_bp),
+            )
+        }
+        state_bp = BPState.init(wm_bp, s_max=s_max, dtype=torch.float64)
+
+        opts_pc = make_optimizers(
+            vae=vae_pc,
+            pa_encoder=enc_pc,
+            pa_predictor=pred_pc,
+            world_model=wm_pc,
+            action_predictor=act_pc,
+            kind="adamw",
+            tau=60.0,
+            time_scale=float(chunk_size) * (dt_step / learn_interval),
+        )
+        net = SaccadePC(
+            vae_pc,
+            enc_pc,
+            pred_pc,
+            wm_pc,
+            act_pc,
+            chunk_size=chunk_size,
+            tau=tau,
+            optimizers=opts_pc,
+            learn_interval=learn_interval,
+            s_max=s_max,
+            device="cpu",
+        )
+
+        # Prepare a second SaccadePC for state_dict resume parity.
+        vae_res = copy.deepcopy(vae_pc)
+        enc_res = copy.deepcopy(enc_pc)
+        pred_res = copy.deepcopy(pred_pc)
+        _, _, _, wm_res, act_res = _build_small_models(
+            backbone="mingru", no_pa=False, seed=999, dtype=torch.float64
+        )
+        _freeze_modules(vae_res, enc_res, pred_res)
+        opts_res = make_optimizers(
+            vae=vae_res,
+            pa_encoder=enc_res,
+            pa_predictor=pred_res,
+            world_model=wm_res,
+            action_predictor=act_res,
+            kind="adamw",
+            tau=60.0,
+            time_scale=float(chunk_size) * (dt_step / learn_interval),
+        )
+        net_res = SaccadePC(
+            vae_res,
+            enc_res,
+            pred_res,
+            wm_res,
+            act_res,
+            chunk_size=chunk_size,
+            tau=tau,
+            optimizers=opts_res,
+            learn_interval=learn_interval,
+            s_max=s_max,
+            device="cpu",
+        )
+
+        chunks = _make_synthetic_chunks(
+            chunk_size, 4, seed=205, dtype=torch.float64, s_max=s_max
+        )
+        saved_state: Any = None
+
+        with mujou.run_manually(net) as run:
+            net.warmup(run)
+            for idx, chunk in enumerate(chunks):
+                bp_out = bp_chunk_step(
+                    vae=vae_bp,
+                    pa_encoder=enc_bp,
+                    pa_predictor=pred_bp,
+                    world_model=wm_bp,
+                    action_predictor=act_bp,
+                    state=state_bp,
+                    optimizers=bound_bp,
+                    sample=chunk,
+                    dt_step=dt_step,
+                )
+                run.write({net.prev: chunk})
+                for _ in range(STEPS_PER_BATCH):
+                    run.step(tau.period)
+
+                vs = run.read(net.vae_stats)
+                assert net.pa_stats is not None
+                ps = run.read(net.pa_stats)
+                ws = run.read(net.wm_stats)
+                for k in ("elbo", "nll", "kl", "sq"):
+                    assert float(vs[k]) == 0.0
+                assert float(ps["loss"]) == 0.0
+                assert int(ws["n_valid"]) == int(bp_out["n_valid"])
+                torch.testing.assert_close(
+                    ws["loss"].double(), bp_out["wm_loss"], rtol=1e-6, atol=1e-6
+                )
+                _assert_params_unchanged([vae_pc, enc_pc, pred_pc], snaps_pc)
+                _assert_all_params_close(
+                    [wm_pc, act_pc], [wm_bp, act_bp], rtol=1e-10, atol=1e-10
+                )
+                if idx == 1:
+                    saved_state = copy.deepcopy(run.state_dict())
+
+        with mujou.run_manually(net_res, state=saved_state) as run_res:
+            for chunk in chunks[2:]:
+                run_res.write({net_res.prev: chunk})
+                for _ in range(STEPS_PER_BATCH):
+                    run_res.step(tau.period)
+
+        for ma, mb in (
+            (vae_pc, vae_res),
+            (enc_pc, enc_res),
+            (pred_pc, pred_res),
+            (wm_pc, wm_res),
+            (act_pc, act_res),
+        ):
+            for pa, pb in zip(ma.parameters(), mb.parameters(), strict=True):
+                assert torch.equal(pa, pb)
+        assert torch.equal(net.wm.ring.b, net_res.wm.ring.b)
+
+        # compile_model=True (_warmup_compile) must not crash when Stage 1/2 _params are empty.
+        vae_c, enc_c, pred_c, wm_c, act_c = _build_small_models(
+            backbone="mingru", no_pa=False, seed=23, dtype=torch.float32
+        )
+        assert enc_c is not None and pred_c is not None
+        _freeze_modules(vae_c, enc_c, pred_c)
+        snaps_c = _snapshot_params(vae_c, enc_c, pred_c)
+        opts_c = make_optimizers(
+            vae=vae_c,
+            pa_encoder=enc_c,
+            pa_predictor=pred_c,
+            world_model=wm_c,
+            action_predictor=act_c,
+            kind="adamw",
+            tau=60.0,
+            time_scale=2.0 * (dt_step / learn_interval),
+        )
+        net_c = SaccadePC(
+            vae_c,
+            enc_c,
+            pred_c,
+            wm_c,
+            act_c,
+            chunk_size=2,
+            tau=tau,
+            optimizers=opts_c,
+            learn_interval=learn_interval,
+            s_max=4,
+            compile_model=True,
+            device="cpu",
+        )
+        chunks_f32 = _make_synthetic_chunks(2, 2, seed=29, dtype=torch.float32, s_max=4)
+        with mujou.run_manually(net_c) as run_c:
+            net_c.warmup(run_c)
+            for chunk in chunks_f32:
+                run_c.write({net_c.prev: chunk})
+                for _ in range(STEPS_PER_BATCH):
+                    run_c.step(tau.period)
+            ws_c = run_c.read(net_c.wm_stats)
+        assert torch.isfinite(ws_c["loss"])
+        _assert_params_unchanged([vae_c, enc_c, pred_c], snaps_c)

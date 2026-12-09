@@ -38,12 +38,13 @@ from torch import Tensor
 
 import mujou
 from exp.lib.elbo import LEVELS, gauss_kl, gauss_nll
-from exp.lib.mingru import MinGRUTrace
+from exp.lib.mingru import MinGRUTrace, triton_scan
 from exp.saccade.pa import (
     PA_GRID,
     PRECISIONS,
     PAEncoder,
     PAPredictor,
+    encode_full,
 )
 from exp.saccade.stream import S_MAX, SaccadeChunk
 from exp.saccade.vae import PatchVAE, merge
@@ -854,7 +855,7 @@ class VAENode(Node):
         tick = self.clock.tick(dt, act["time"], self.timer.now())
         valid = act["mask"]
         learn = tick.learn and bool(valid.any())
-        if not learn:
+        if not learn or not self._params:
             with torch.no_grad():
                 with self._ctx():
                     mu = self._posterior_fn(self.vae, act["obs"])[0].to(
@@ -877,6 +878,18 @@ class VAENode(Node):
                     "time": act["time"],
                 }
             )
+            if learn:
+                zero = torch.zeros((), dtype=torch.float32, device=self.device)
+                self.stats.send(
+                    {
+                        "elbo": zero,
+                        "nll": zero,
+                        "kl": zero,
+                        "sq": zero,
+                        "log_sigma": self.vae.log_sigma.detach().float(),
+                        "time": act["time"],
+                    }
+                )
             return
 
         tokens, elbo, nll, kl, sq, g_theta = self._elbo_grad(
@@ -1001,13 +1014,45 @@ class PAEncoderNode(Node):
         if tick.new:
             self.r.zero_()
             self.lam.zero_()
+        valid = act["mask"]
+        tokens = act["tokens"].detach()
+        hidden = act["pa_hidden"]
+
+        if not self._params:
+            # Frozen PAEncoder assumes PAPredictorNode is also frozen
+            # (freeze_vae_pa=True), so sending zero self.r preserves ports.
+            _ = self.next.recv()
+            e_full = self._encode_full(tokens)
+            self.next.send(
+                {
+                    "h": self.r,
+                    "y": tokens,
+                    "hidden": hidden,
+                    "mask": valid,
+                    "time": act["time"],
+                }
+            )
+            self.full_out.send(
+                {
+                    "tokens": e_full,
+                    "a": act["a"],
+                    "reset": act["reset"],
+                    "seg_id": act["seg_id"],
+                    "query_valid": act["query_valid"],
+                    "src_offset": act["src_offset"],
+                    "tgt_offset": act["tgt_offset"],
+                    "delta_t": act["delta_t"],
+                    "target_action": act["target_action"],
+                    "mask": valid,
+                    "time": act["time"],
+                }
+            )
+            return
+
         g = sum(self.next.recv().values(), torch.zeros_like(self.r))
         pc.functional.relax_(self.r, self.lam, g, tick.dt, self._tau)
 
-        valid = act["mask"]
         learn = tick.learn and bool(valid.any())
-        tokens = act["tokens"].detach()
-        hidden = act["pa_hidden"]
 
         if not learn:
             with torch.no_grad():
@@ -1093,6 +1138,15 @@ class PAPredictorNode(Node):
         super().on_update(dt)
         act = self.prev.recv()
         tick = self.clock.tick(dt, act["time"], self.timer.now())
+        if not self._params:
+            self.prev.send(torch.zeros_like(act["h"]))
+            self.stats.send(
+                {
+                    "loss": torch.zeros((), dtype=torch.float32, device=self.device),
+                    "time": act["time"],
+                }
+            )
+            return
         valid = act["mask"]
         learn = tick.learn and bool(valid.any())
         n, weight = _count(valid, act["h"])
@@ -1145,6 +1199,7 @@ class WorldModelNode(Node):
         self.world_model = world_model
         self._tau = tau
         self._amp_bf16 = amp_bf16
+        self._compile_model = compile_model
         self._is_mingru = isinstance(
             world_model, (StatefulMinGRUStack, SpatialSlotMinGRU)
         )
@@ -1231,6 +1286,9 @@ class WorldModelNode(Node):
     def _ctx(self) -> Any:
         return _autocast_ctx(self.r.device, self._amp_bf16)
 
+    def _scan_ctx(self) -> Any:
+        return nullcontext() if self._compile_model else triton_scan(False)
+
     def _eval_backbone(
         self,
         e_chunk: Tensor,
@@ -1240,7 +1298,7 @@ class WorldModelNode(Node):
     ) -> tuple[Tensor, tuple[Tensor, ...] | None]:
         dt = self.r.dtype
         if self._is_mingru:
-            with self._ctx():
+            with self._scan_ctx(), self._ctx():
                 b_seq, next_state = self._wm_fn(
                     self.world_model,
                     e_chunk[None],
@@ -1604,13 +1662,14 @@ class SaccadePC(mujou.Network):
         # 1. VAENode inference & autograd paths.
         with torch.no_grad(), self.vae._ctx():
             _ = self.vae._posterior_fn(self.vae.vae, obs_dummy)
-        with torch.enable_grad():
-            with self.vae._ctx():
-                mu_r, lv_r = self.vae._posterior_fn(self.vae.vae, obs_dummy)
-            z = mu_r.to(dt) + lv_r.to(dt) * 0.0
-            with self.vae._ctx():
-                y_r = self.vae._decode_fn(self.vae.vae, z).to(dt)
-            torch.autograd.grad(y_r.sum(), self.vae._params, allow_unused=True)
+        if self.vae._params:
+            with torch.enable_grad():
+                with self.vae._ctx():
+                    mu_r, lv_r = self.vae._posterior_fn(self.vae.vae, obs_dummy)
+                z = mu_r.to(dt) + lv_r.to(dt) * 0.0
+                with self.vae._ctx():
+                    y_r = self.vae._decode_fn(self.vae.vae, z).to(dt)
+                torch.autograd.grad(y_r.sum(), self.vae._params, allow_unused=True)
 
         # 2. PAEncoderNode & PAPredictorNode paths.
         if self.pa_enc is not None and self.pa_pred is not None:
@@ -1618,27 +1677,32 @@ class SaccadePC(mujou.Network):
                 device=dev
             )
             with torch.no_grad():
-                _ = self.pa_enc._encode_visible(y_tok_dummy, hid_dummy)
+                if self.pa_enc._params:
+                    _ = self.pa_enc._encode_visible(y_tok_dummy, hid_dummy)
                 _ = self.pa_enc._encode_full(y_tok_dummy)
-            with torch.enable_grad():
-                h_enc = self.pa_enc._encode_visible(y_tok_dummy, hid_dummy)
-                torch.autograd.grad(h_enc.sum(), self.pa_enc._params, allow_unused=True)
+            if self.pa_enc._params:
+                with torch.enable_grad():
+                    h_enc = self.pa_enc._encode_visible(y_tok_dummy, hid_dummy)
+                    torch.autograd.grad(
+                        h_enc.sum(), self.pa_enc._params, allow_unused=True
+                    )
 
-            h_dummy = (
-                self.pa_enc.act_spec.field("h", TensorSpec)
-                .zeros(device=dev)
-                .requires_grad_()
-            )
-            with torch.enable_grad():
-                with self.pa_pred._ctx(dev):
-                    y_hat = self.pa_pred._pred_fn(
-                        self.pa_pred.predictor, h_dummy, hid_dummy
-                    ).to(dt)
-                torch.autograd.grad(
-                    y_hat.sum(),
-                    [h_dummy, *self.pa_pred._params],
-                    allow_unused=True,
+            if self.pa_pred._params:
+                h_dummy = (
+                    self.pa_enc.act_spec.field("h", TensorSpec)
+                    .zeros(device=dev)
+                    .requires_grad_()
                 )
+                with torch.enable_grad():
+                    with self.pa_pred._ctx(dev):
+                        y_hat = self.pa_pred._pred_fn(
+                            self.pa_pred.predictor, h_dummy, hid_dummy
+                        ).to(dt)
+                    torch.autograd.grad(
+                        y_hat.sum(),
+                        [h_dummy, *self.pa_pred._params],
+                        allow_unused=True,
+                    )
 
         # 3. WorldModelNode & ActionPredictorNode paths.
         wm_in_spec = (
@@ -1782,17 +1846,15 @@ def _bp_chunk_step_batched(
     valid = sample["mask"]
     valid_flat = valid.reshape(n_total)
     obs_flat = sample["obs"].reshape(n_total, *sample["obs"].shape[2:])
-    u_flat = sample["u"].reshape(n_total, *sample["u"].shape[2:])
-    eps_flat = sample["eps"].reshape(n_total, *sample["eps"].shape[2:])
-    pa_hidden_flat = sample["pa_hidden"].reshape(
-        n_total, *sample["pa_hidden"].shape[2:]
-    )
     has_valid_steps = bool(valid_flat.any())
 
     # 1. Stage 1 VAE (micro-batched across N = B_img * L).
     vae_params = [p for p in vae.parameters() if p.requires_grad]
+    vae_frozen = len(vae_params) == 0
     y_tok_chunks: list[Tensor] = []
-    if has_valid_steps:
+    if not vae_frozen and has_valid_steps:
+        u_flat = sample["u"].reshape(n_total, *sample["u"].shape[2:])
+        eps_flat = sample["eps"].reshape(n_total, *sample["eps"].shape[2:])
         n_valid_steps = valid_flat.to(dt).sum().clamp(min=1)
         weight_vae = n_total / n_valid_steps
         g_vae_sum: list[Tensor] | None = None
@@ -1870,10 +1932,21 @@ def _bp_chunk_step_batched(
     # 2. Stage 2 PA (micro-batched across N = B_img * L).
     g_pa_enc: list[Tensor] = []
     g_pa_pred: list[Tensor] = []
+    pa_frozen = (
+        pa_encoder is not None
+        and not any(p.requires_grad for p in pa_encoder.parameters())
+        and (
+            pa_predictor is None
+            or not any(p.requires_grad for p in pa_predictor.parameters())
+        )
+    )
     if pa_encoder is not None and pa_predictor is not None:
         pa_enc_params = [p for p in pa_encoder.parameters() if p.requires_grad]
         pa_pred_params = [p for p in pa_predictor.parameters() if p.requires_grad]
-        if has_valid_steps:
+        if not pa_frozen and has_valid_steps:
+            pa_hidden_flat = sample["pa_hidden"].reshape(
+                n_total, *sample["pa_hidden"].shape[2:]
+            )
             n_pa = valid_flat.to(dt).sum().clamp(min=1)
             weight_pa = n_total / n_pa
             pa_grads_sum: list[Tensor] | None = None
@@ -1918,10 +1991,9 @@ def _bp_chunk_step_batched(
             pa_loss_stat = torch.zeros((), dtype=dt, device=dev)
 
         e_chunks: list[Tensor] = []
-        with torch.no_grad(), _autocast_ctx(dev, amp_bf16):
-            for start in range(0, n_total, glimpse_micro_batch):
-                y_mb = y_tok[start : start + glimpse_micro_batch]
-                e_chunks.append(pa_encoder(y_mb, None).to(dt).detach())
+        for start in range(0, n_total, glimpse_micro_batch):
+            y_mb = y_tok[start : start + glimpse_micro_batch]
+            e_chunks.append(encode_full(pa_encoder, y_mb, precision=precision))
         e_flat = torch.cat(e_chunks, dim=0)
         e_seq = e_flat.reshape(b_img, length, *e_flat.shape[1:])
     else:
@@ -2006,8 +2078,9 @@ def _bp_chunk_step_batched(
             state.b_state.set_(tuple(s.detach() for s in next_b_state))
         state.ring.append_(b_seq.detach(), sample["a"], e_seq, sample["seg_id"])
 
-        optimizers["vae"].step_(g_vae, dt_step)
-        if pa_encoder is not None and pa_predictor is not None:
+        if not vae_frozen:
+            optimizers["vae"].step_(g_vae, dt_step)
+        if pa_encoder is not None and pa_predictor is not None and not pa_frozen:
             optimizers["pa_enc"].step_(g_pa_enc, dt_step)
             optimizers["pa_pred"].step_(g_pa_pred, dt_step)
     if has_valid_queries:
@@ -2094,7 +2167,8 @@ def bp_chunk_step(
 
     # 1. Stage 1 VAE (local beta-ELBO only).
     vae_params = [p for p in vae.parameters() if p.requires_grad]
-    if has_valid_steps:
+    vae_frozen = len(vae_params) == 0
+    if not vae_frozen and has_valid_steps:
         u_clean = torch.where(rows(valid, sample["u"]), sample["u"].to(dt), 0.0)
         eps_clean = torch.where(rows(valid, sample["eps"]), sample["eps"].to(dt), 0.0)
         n, weight = _count(valid, u_clean)
@@ -2141,10 +2215,18 @@ def bp_chunk_step(
     # 2. Stage 2 PA (local masked prediction + full-visible detached E_t).
     g_pa_enc: list[Tensor] = []
     g_pa_pred: list[Tensor] = []
+    pa_frozen = (
+        pa_encoder is not None
+        and not any(p.requires_grad for p in pa_encoder.parameters())
+        and (
+            pa_predictor is None
+            or not any(p.requires_grad for p in pa_predictor.parameters())
+        )
+    )
     if pa_encoder is not None and pa_predictor is not None:
         pa_enc_params = [p for p in pa_encoder.parameters() if p.requires_grad]
         pa_pred_params = [p for p in pa_predictor.parameters() if p.requires_grad]
-        if has_valid_steps:
+        if not pa_frozen and has_valid_steps:
             hidden = sample["pa_hidden"]
             n_pa, weight_pa = _count(valid, y_tok)
             with _autocast_ctx(dev, amp_bf16):
@@ -2166,8 +2248,7 @@ def bp_chunk_step(
             pa_loss_stat = per_pa_valid.detach().sum() / n_pa.clamp(min=1)
         else:
             pa_loss_stat = torch.zeros((), dtype=dt, device=dev)
-        with torch.no_grad(), _autocast_ctx(dev, amp_bf16):
-            e_seq = pa_encoder(y_tok, None).to(dt).detach()
+        e_seq = encode_full(pa_encoder, y_tok, precision=precision)
     else:
         pa_loss_stat = torch.zeros((), dtype=dt, device=dev)
         e_seq = y_tok
@@ -2262,8 +2343,9 @@ def bp_chunk_step(
             state.b_state.set_(tuple(s.detach() for s in next_b_state))
         state.ring.append_(b_seq[0].detach(), sample["a"], e_seq, sample["seg_id"])
 
-        optimizers["vae"].step_(g_vae, dt_step)
-        if pa_encoder is not None and pa_predictor is not None:
+        if not vae_frozen:
+            optimizers["vae"].step_(g_vae, dt_step)
+        if pa_encoder is not None and pa_predictor is not None and not pa_frozen:
             optimizers["pa_enc"].step_(g_pa_enc, dt_step)
             optimizers["pa_pred"].step_(g_pa_pred, dt_step)
     if has_valid_queries:

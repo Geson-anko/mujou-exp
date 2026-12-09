@@ -17,11 +17,13 @@ Key invariants:
 import bisect
 import copy
 import math
+import threading
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import torch
 from torch import Tensor
@@ -48,6 +50,7 @@ __all__ = [
     "BatchedStaticRawChunk",
     "BatchedStaticSaccadeStream",
     "CausalSaccadeStream",
+    "PretrainBatchPrefetcher",
     "SaccadeChunk",
     "SaccadeStep",
 ]
@@ -939,3 +942,418 @@ class BatchedStaticSaccadeStream:
             self._cur_frames_u8, _ = self._read_global_frames(self._cur_global_idx)
         else:
             self._cur_frames_u8 = None
+
+
+def _infer_source_hw(source: VideoFrameSource) -> tuple[int, int]:
+    shape = getattr(source, "shape", None)
+    if shape is not None and len(shape) == 3:
+        c, h, w = int(shape[0]), int(shape[1]), int(shape[2])
+        if c != 3 or h < 1 or w < 1:
+            raise ValueError(
+                f"expected source shape (3, H>=1, W>=1), got {tuple(shape)}"
+            )
+        return h, w
+    read_slice = getattr(source, "read_slice", None)
+    if callable(read_slice):
+        probe = read_slice([0])
+        if not isinstance(probe, Tensor) or probe.ndim != 4 or probe.shape[1] != 3:
+            raise ValueError(
+                "expected read_slice([0]) to return (1, 3, H, W) tensor, "
+                f"got {type(probe).__name__} {getattr(probe, 'shape', None)}"
+            )
+        return int(probe.shape[2]), int(probe.shape[3])
+    read_frame = getattr(source, "read_frame", None)
+    if callable(read_frame):
+        probe = read_frame(0)
+        if not isinstance(probe, Tensor) or probe.ndim != 3 or probe.shape[0] != 3:
+            raise ValueError(
+                "expected read_frame(0) to return (3, H, W) tensor, "
+                f"got {type(probe).__name__} {getattr(probe, 'shape', None)}"
+            )
+        return int(probe.shape[1]), int(probe.shape[2])
+    raise TypeError(
+        "source must expose 'shape', 'read_slice', or 'read_frame' to infer frame dimensions"
+    )
+
+
+def _allocate_double_buffer(
+    batch_size: int, height: int, width: int, *, want_pin: bool
+) -> tuple[Tensor, bool]:
+    shape = (2, batch_size, height, width, 3)
+    if want_pin:
+        try:
+            return torch.empty(shape, dtype=torch.uint8, pin_memory=True), True
+        except RuntimeError, NotImplementedError:
+            pass
+    return torch.empty(shape, dtype=torch.uint8), False
+
+
+class PretrainBatchPrefetcher:
+    """Double-buffered HWC uint8 background prefetcher for image pretraining.
+
+    Decodes the next batch into an alternate CPU ``(B, H, W, 3)`` ``uint8``
+    buffer (pinned on CUDA) on a dedicated ``GIL=off`` background thread, then
+    transfers HWC ``uint8`` non-blocking to ``device`` and converts to
+    ``(B, 3, H, W)`` ``float32`` in ``[0, 1]`` on the target device.
+
+    ``state_dict()`` reflects only the logical cursor consumed by completed
+    ``next_batch()`` calls (never lookahead batches), and ``load_state_dict()``
+    drains the worker, discards prefetched buffers, and restarts prefetching
+    from the exact restored cursor.
+    """
+
+    def __init__(
+        self,
+        source: VideoFrameSource,
+        *,
+        batch_size: int,
+        device: torch.device | str,
+        seed: int = 0,
+        shuffle: bool = True,
+        pin_memory: bool | None = None,
+    ) -> None:
+        total_frames = len(source)
+        if total_frames < 1:
+            raise ValueError(
+                f"source must contain at least 1 frame, got {total_frames}"
+            )
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+        self._source = source
+        self._total_frames = int(total_frames)
+        self._batch_size = int(batch_size)
+        self._device = torch.device(device)
+        self._seed = int(seed)
+        self._shuffle = bool(shuffle)
+        self._height, self._width = _infer_source_hw(source)
+
+        read_hwc_into = getattr(source, "read_hwc_into", None)
+        read_frame = getattr(source, "read_frame", None)
+        self._read_hwc_into: Callable[..., object] | None = (
+            read_hwc_into if callable(read_hwc_into) else None
+        )
+        self._read_frame: Callable[..., object] | None = (
+            read_frame if callable(read_frame) else None
+        )
+
+        want_pin = (
+            self._device.type == "cuda" if pin_memory is None else bool(pin_memory)
+        )
+        self._bufs, self._pinned = _allocate_double_buffer(
+            self._batch_size, self._height, self._width, want_pin=want_pin
+        )
+        self._h2d_events: tuple[Any, Any] | None = (
+            (torch.cuda.Event(), torch.cuda.Event())
+            if self._device.type == "cuda"
+            else None
+        )
+        self._slot_events_recorded: list[bool] = [False, False]
+
+        # Logical cursor owned exclusively by the main thread (consumed state).
+        self._consumed_gen = torch.Generator().manual_seed(self._seed)
+        self._consumed_epoch = 0
+        self._consumed_order = self._make_epoch_order(self._consumed_gen)
+        self._consumed_cursor = 0
+        self._batches_consumed = 0
+
+        # Background worker synchronization state.
+        self._cv = threading.Condition()
+        self._free_slots: deque[int] = deque()
+        self._ready_slots: deque[tuple[int, BaseException | None]] = deque()
+        self._stop_requested = False
+        self._stop_event = threading.Event()
+        self._closed = False
+        self._worker_error: BaseException | None = None
+        self._thread: threading.Thread | None = None
+
+        # Prefetch cursor initialized from consumed cursor before starting worker.
+        self._pf_gen = torch.Generator()
+        self._pf_epoch = 0
+        self._pf_order = self._consumed_order.clone()
+        self._pf_cursor = 0
+        self._start_worker()
+
+    @property
+    def batch_size(self) -> int:
+        return self._batch_size
+
+    @property
+    def total_frames(self) -> int:
+        return self._total_frames
+
+    @property
+    def epoch(self) -> int:
+        return self._consumed_epoch
+
+    @property
+    def cursor(self) -> int:
+        return self._consumed_cursor
+
+    @property
+    def shuffle(self) -> bool:
+        return self._shuffle
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    @property
+    def pin_memory(self) -> bool:
+        return self._pinned
+
+    @property
+    def batches_consumed(self) -> int:
+        return self._batches_consumed
+
+    @property
+    def frames_seen(self) -> int:
+        return self._batches_consumed * self._batch_size
+
+    def _make_epoch_order(self, gen: torch.Generator) -> Tensor:
+        if self._shuffle:
+            return torch.randperm(self._total_frames, generator=gen)
+        return torch.arange(self._total_frames, dtype=torch.long)
+
+    def _deal_prefetch_index(self) -> int:
+        if self._pf_cursor >= self._total_frames:
+            self._pf_epoch += 1
+            self._pf_order = self._make_epoch_order(self._pf_gen)
+            self._pf_cursor = 0
+        idx = int(self._pf_order[self._pf_cursor].item())
+        self._pf_cursor += 1
+        return idx
+
+    def _advance_consumed(self, count: int) -> None:
+        for _ in range(count):
+            if self._consumed_cursor >= self._total_frames:
+                self._consumed_epoch += 1
+                self._consumed_order = self._make_epoch_order(self._consumed_gen)
+                self._consumed_cursor = 0
+            self._consumed_cursor += 1
+
+    def _fill_slot(self, slot: int, indices: list[int]) -> None:
+        buf_slot = self._bufs[slot]
+        if self._read_hwc_into is not None:
+            for i, idx in enumerate(indices):
+                if self._stop_event.is_set():
+                    return
+                self._read_hwc_into(idx, buf_slot[i])
+            return
+        if self._read_frame is not None:
+            expected = (3, self._height, self._width)
+            for i, idx in enumerate(indices):
+                if self._stop_event.is_set():
+                    return
+                frame = self._read_frame(idx)
+                if not isinstance(frame, Tensor) or tuple(frame.shape) != expected:
+                    raise ValueError(
+                        f"frame {idx} shape {getattr(frame, 'shape', None)} does not match expected {expected}"
+                    )
+                buf_slot[i].copy_(frame.permute(1, 2, 0))
+            return
+        frames = self._source.read_slice(indices)
+        expected_batch = (self._batch_size, 3, self._height, self._width)
+        if tuple(frames.shape) != expected_batch:
+            raise ValueError(
+                f"read_slice shape {tuple(frames.shape)} does not match expected {expected_batch}"
+            )
+        buf_slot.copy_(frames.permute(0, 2, 3, 1))
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cv:
+                while not self._stop_requested and not self._free_slots:
+                    self._cv.wait()
+                if self._stop_requested:
+                    return
+                slot = self._free_slots.popleft()
+                need_sync = self._slot_events_recorded[slot]
+                self._slot_events_recorded[slot] = False
+                ev = self._h2d_events[slot] if self._h2d_events is not None else None
+
+            if need_sync and ev is not None:
+                ev.synchronize()
+
+            exc: BaseException | None = None
+            try:
+                indices = [self._deal_prefetch_index() for _ in range(self._batch_size)]
+                self._fill_slot(slot, indices)
+            except BaseException as err:
+                exc = err
+
+            with self._cv:
+                if self._stop_requested:
+                    return
+                self._ready_slots.append((slot, exc))
+                self._cv.notify_all()
+                if exc is not None:
+                    return
+
+    def _start_worker(self) -> None:
+        self._pf_epoch = self._consumed_epoch
+        self._pf_cursor = self._consumed_cursor
+        self._pf_order = self._consumed_order.clone()
+        self._pf_gen.set_state(self._consumed_gen.get_state())
+
+        with self._cv:
+            self._free_slots = deque([0, 1])
+            self._ready_slots = deque()
+            self._stop_requested = False
+            self._stop_event.clear()
+            self._worker_error = None
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                daemon=True,
+                name="PretrainBatchPrefetcher",
+            )
+            self._thread.start()
+
+    def _stop_worker(self) -> None:
+        with self._cv:
+            self._stop_requested = True
+            self._stop_event.set()
+            self._cv.notify_all()
+            thread = self._thread
+            self._thread = None
+        if thread is not None:
+            thread.join()
+        with self._cv:
+            self._free_slots.clear()
+            self._ready_slots.clear()
+            self._worker_error = None
+
+    def next_batch(self) -> Tensor:
+        """Return a ``(B, 3, H, W)`` float32 tensor in ``[0, 1]`` on ``device``."""
+        with self._cv:
+            if self._closed:
+                raise RuntimeError("PretrainBatchPrefetcher is closed")
+            while not self._ready_slots:
+                if self._worker_error is not None:
+                    raise self._worker_error
+                if self._closed:
+                    raise RuntimeError("PretrainBatchPrefetcher is closed")
+                self._cv.wait()
+            slot, exc = self._ready_slots.popleft()
+            if exc is not None:
+                self._worker_error = exc
+                self._free_slots.append(slot)
+                self._cv.notify_all()
+                raise exc
+
+        recorded_event = False
+        try:
+            hwc_dev = self._bufs[slot].to(self._device, non_blocking=True)
+            if self._h2d_events is not None:
+                self._h2d_events[slot].record(torch.cuda.current_stream(self._device))
+                recorded_event = True
+            out = hwc_dev.permute(0, 3, 1, 2).to(torch.float32).div_(255.0)
+        finally:
+            with self._cv:
+                if recorded_event:
+                    self._slot_events_recorded[slot] = True
+                self._free_slots.append(slot)
+                self._cv.notify_all()
+
+        self._advance_consumed(self._batch_size)
+        self._batches_consumed += 1
+        return out
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return deterministic consumed logical cursor/shuffle state."""
+        return {
+            "batch_size": self._batch_size,
+            "seed": self._seed,
+            "shuffle": self._shuffle,
+            "total_frames": self._total_frames,
+            "height": self._height,
+            "width": self._width,
+            "epoch": self._consumed_epoch,
+            "cursor": self._consumed_cursor,
+            "order": self._consumed_order.clone(),
+            "epoch_gen": self._consumed_gen.get_state().clone(),
+            "batches_consumed": self._batches_consumed,
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Stop prefetch worker, discard lookahead, and resume from ``state``."""
+        if self._closed:
+            raise RuntimeError("PretrainBatchPrefetcher is closed")
+        if int(state["batch_size"]) != self._batch_size:
+            raise ValueError(
+                f"batch_size mismatch: state has {state['batch_size']}, "
+                f"prefetcher has {self._batch_size}"
+            )
+        if bool(state["shuffle"]) != self._shuffle:
+            raise ValueError(
+                f"shuffle mismatch: state has {state['shuffle']}, "
+                f"prefetcher has {self._shuffle}"
+            )
+        if int(state["total_frames"]) != self._total_frames:
+            raise ValueError(
+                f"total_frames mismatch: state has {state['total_frames']}, "
+                f"prefetcher has {self._total_frames}"
+            )
+        if "height" in state and int(state["height"]) != self._height:
+            raise ValueError(
+                f"height mismatch: state has {state['height']}, "
+                f"prefetcher has {self._height}"
+            )
+        if "width" in state and int(state["width"]) != self._width:
+            raise ValueError(
+                f"width mismatch: state has {state['width']}, "
+                f"prefetcher has {self._width}"
+            )
+        order = state["order"]
+        if not isinstance(order, Tensor) or tuple(order.shape) != (self._total_frames,):
+            raise ValueError(
+                f"order must be a 1D tensor of length {self._total_frames}"
+            )
+        cursor = int(state["cursor"])
+        if cursor < 0 or cursor > self._total_frames:
+            raise ValueError(
+                f"cursor must lie in [0, {self._total_frames}], got {cursor}"
+            )
+
+        self._stop_worker()
+        self._seed = int(state.get("seed", self._seed))
+        self._consumed_epoch = int(state["epoch"])
+        self._consumed_cursor = cursor
+        self._consumed_order = order.clone()
+        self._consumed_gen.set_state(state["epoch_gen"].clone())
+        self._batches_consumed = int(state.get("batches_consumed", 0))
+        self._start_worker()
+
+    def close(self) -> None:
+        """Signal the background prefetch thread to stop and join cleanly."""
+        with self._cv:
+            if self._closed:
+                return
+            self._closed = True
+            self._stop_requested = True
+            self._stop_event.set()
+            self._cv.notify_all()
+            thread = self._thread
+            self._thread = None
+        if thread is not None:
+            thread.join()
+        with self._cv:
+            self._free_slots.clear()
+            self._ready_slots.clear()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

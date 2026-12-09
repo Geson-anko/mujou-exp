@@ -11,6 +11,7 @@ For Stage 3, ``encode_full`` produces full-visible detached features
 
 import math
 from contextlib import nullcontext
+from functools import lru_cache
 from typing import override
 
 import torch
@@ -42,6 +43,7 @@ __all__ = [
     "PreLNBlock",
     "build_pa",
     "draw_spatial_rect_masks",
+    "draw_spatial_rect_masks_gpu",
     "encode_full",
     "pa_terms",
     "sincos_1d",
@@ -136,6 +138,118 @@ def draw_spatial_rect_masks(
     in_r = (r_idx >= r0[:, None]) & (r_idx < (r0 + hs)[:, None])
     in_c = (r_idx >= c0[:, None]) & (r_idx < (c0 + ws)[:, None])
     return (in_r[:, :, None] & in_c[:, None, :]).reshape(b, grid * grid)
+
+
+def _build_valid_hw(grid: int, dev: torch.device) -> Tensor:
+    lo = max(1, math.ceil(0.25 * grid * grid))
+    hi = min(grid * grid - 1, math.floor(0.75 * grid * grid))
+    pairs = [
+        (h, w)
+        for h in range(1, grid + 1)
+        for w in range(1, grid + 1)
+        if lo <= h * w <= hi
+    ]
+    return torch.tensor(pairs, dtype=torch.long, device=dev)
+
+
+@lru_cache(maxsize=64)
+def _cached_valid_hw(grid: int, device_key: str) -> Tensor:
+    return _build_valid_hw(grid, torch.device(device_key))
+
+
+def draw_spatial_rect_masks_gpu(
+    b: int,
+    grid: int = PA_GRID,
+    *,
+    mode: str = "single",
+    generator: torch.Generator | None = None,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Draw ``b`` spatial masks ``(b, grid * grid)`` bool (``True`` = hidden)
+    directly on ``device`` with zero host-device synchronization.
+
+    Modes:
+        - ``"single"``: one contiguous rectangle with area in
+          ``[ceil(0.25 * grid^2), floor(0.75 * grid^2)]``.
+        - ``"multi_block"``: union of 2-4 smaller rectangles with total masked
+          token count clamped to ``[1, min(grid^2 - 1, floor(0.75 * grid^2))]``.
+    """
+    if b < 0 or grid < 2:
+        raise ValueError(
+            f"draw_spatial_rect_masks_gpu requires b >= 0 and grid >= 2, got b={b}, grid={grid}"
+        )
+    if mode not in ("single", "multi_block"):
+        raise ValueError(f"mode must be 'single' or 'multi_block', got {mode!r}")
+    dev = torch.device(device)
+    if b == 0:
+        return torch.zeros(0, grid * grid, dtype=torch.bool, device=dev)
+
+    if mode == "single":
+        if torch.compiler.is_compiling():
+            valid_hw = _build_valid_hw(grid, dev)
+        else:
+            dev_key = (
+                f"cuda:{torch.cuda.current_device()}"
+                if dev.type == "cuda" and dev.index is None
+                else str(dev)
+            )
+            valid_hw = _cached_valid_hw(grid, dev_key)
+        idx = torch.randint(valid_hw.shape[0], (b,), generator=generator, device=dev)
+        hw = valid_hw[idx]
+        hs, ws = hw[:, 0], hw[:, 1]
+        r0 = (
+            (torch.rand((b,), generator=generator, device=dev) * (grid - hs + 1))
+            .floor()
+            .long()
+            .clamp(max=grid - hs)
+        )
+        c0 = (
+            (torch.rand((b,), generator=generator, device=dev) * (grid - ws + 1))
+            .floor()
+            .long()
+            .clamp(max=grid - ws)
+        )
+        r_idx = torch.arange(grid, device=dev)[None, :]
+        in_r = (r_idx >= r0[:, None]) & (r_idx < (r0 + hs)[:, None])
+        in_c = (r_idx >= c0[:, None]) & (r_idx < (c0 + ws)[:, None])
+        return (in_r[:, :, None] & in_c[:, None, :]).reshape(b, grid * grid)
+
+    max_blocks = 4
+    max_side = max(1, grid // 2)
+    min_side = 1 if grid < 4 else 2
+    max_masked = min(grid * grid - 1, max(1, math.floor(0.75 * grid * grid)))
+
+    n_blocks = torch.randint(2, max_blocks + 1, (b, 1), generator=generator, device=dev)
+    active = torch.arange(max_blocks, device=dev)[None, :] < n_blocks
+    hs = torch.randint(
+        min_side, max_side + 1, (b, max_blocks), generator=generator, device=dev
+    )
+    ws = torch.randint(
+        min_side, max_side + 1, (b, max_blocks), generator=generator, device=dev
+    )
+    r0 = (
+        (torch.rand((b, max_blocks), generator=generator, device=dev) * (grid - hs + 1))
+        .floor()
+        .long()
+        .clamp(max=grid - hs)
+    )
+    c0 = (
+        (torch.rand((b, max_blocks), generator=generator, device=dev) * (grid - ws + 1))
+        .floor()
+        .long()
+        .clamp(max=grid - ws)
+    )
+    g_idx = torch.arange(grid, device=dev)[None, None, :]
+    in_r = (g_idx >= r0[:, :, None]) & (g_idx < (r0 + hs)[:, :, None])
+    in_c = (g_idx >= c0[:, :, None]) & (g_idx < (c0 + ws)[:, :, None])
+    blocks = (in_r[:, :, :, None] & in_c[:, :, None, :]).reshape(
+        b, max_blocks, grid * grid
+    )
+    blocks = blocks & active[:, :, None]
+    cum_union = blocks.cumsum(dim=1) > 0
+    within_cap = cum_union.sum(dim=-1) <= max_masked
+    valid_prefix = within_cap.cumprod(dim=1).bool()
+    return (blocks & valid_prefix[:, :, None]).any(dim=1)
 
 
 def _apply_rms_norm(norm: nn.RMSNorm, x: Tensor) -> Tensor:

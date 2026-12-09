@@ -25,7 +25,10 @@ from typing import Any
 
 __all__ = ["ENTRY", "PROGRAMS", "load_program", "local_job", "main"]
 
-PROGRAMS = {"saccade": "exp.saccade.program"}
+PROGRAMS = {
+    "saccade": "exp.saccade.program",
+    "pretrain_vae_pa": "exp.saccade.pretrain",
+}
 ENTRY = "exp.saccade.main"
 REPO = Path(__file__).resolve().parents[2]
 LOCAL_RES = {"cpu": {"class": "cpu", "ram_gb": 2.0, "gpu_mem_gb": 0.0}}

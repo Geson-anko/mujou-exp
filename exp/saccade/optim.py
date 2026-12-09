@@ -1,18 +1,23 @@
-r"""Time-constant optimizers (RMSProp / AdamW + TimeScaled) and muP learning-rate
-multipliers (``ScaledLR``) for ``exp/saccade``.
+r"""Time-constant optimizers (RMSProp / AdamW + ScaledLR + TimeScaled + Warmup),
+step-based cosine AdamW (``StepAdamW`` + ``ScaledStepOptimizer``), and muP
+learning-rate multipliers for ``exp/saccade``.
 
-Uses ``mujou.pc.optim`` exclusively — never imports ``torch.optim`` (which would
-import ``torch._dynamo`` and re-enable the GIL under Python 3.14t).
+Uses ``mujou.pc.optim`` and ``exp.lib.optim`` exclusively — never imports
+``torch.optim`` (which would import ``torch._dynamo`` and re-enable the GIL
+under Python 3.14t).
 """
 
+import dataclasses
 import math
-from collections.abc import Mapping
-from typing import Literal, overload
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, overload, override
 
-from mujou.pc.optim import AdamW, Optimizer, RMSProp, TimeScaled
+import torch
+from mujou.pc.optim import AdamW, BoundOptimizer, Optimizer, RMSProp, TimeScaled
 from torch import Tensor, nn
 
-from exp.lib.optim import ScaledLR
+from exp.lib.optim import ScaledLR, StepAdamW, Warmup
 from exp.saccade.pa import (
     BASE_WIDTH as PA_BASE_WIDTH,
     HybridNormBlock,
@@ -36,7 +41,10 @@ __all__ = [
     "DEFAULT_TAU_V",
     "OPTIMIZER_KINDS",
     "PARAM_MODES",
+    "PRETRAIN_OPTIMIZER_KINDS",
+    "ScaledStepOptimizer",
     "make_optimizers",
+    "make_pretrain_optimizers",
     "mup_mults",
 ]
 
@@ -45,6 +53,7 @@ DEFAULT_TAU_M = 80.0
 DEFAULT_TAU_V = 300.0
 DEFAULT_EPS = 1e-8
 OPTIMIZER_KINDS = ("rmsprop", "adamw")
+PRETRAIN_OPTIMIZER_KINDS = ("adamw", "rmsprop", "step_adamw_cosine")
 PARAM_MODES = ("mup", "sp")
 
 
@@ -396,6 +405,107 @@ def mup_mults(
     return out
 
 
+class _BoundGroups(BoundOptimizer):
+    """Step each parameter group with its own bound optimizer.
+
+    When ``clip > 0``, clips the global L2 norm across all parameters before
+    delegating to per-group optimizers (which should be constructed with
+    ``clip=0.0``) so clipping stays invariant to the muP multiplier partition.
+    """
+
+    def __init__(
+        self,
+        count: int,
+        groups: list[tuple[list[int], BoundOptimizer]],
+        *,
+        clip: float = 0.0,
+    ) -> None:
+        self._count = count
+        self._groups = groups
+        self._clip = clip
+
+    @override
+    def step_(self, grads: Sequence[Tensor], elapsed: float) -> None:
+        if len(grads) != self._count:
+            raise ValueError(f"{len(grads)} gradients for {self._count} params")
+        step_grads: Sequence[Tensor] = grads
+        if self._clip > 0.0 and grads:
+            with torch.no_grad():
+                norm = torch.linalg.vector_norm(
+                    torch.stack([torch.linalg.vector_norm(g) for g in grads])
+                )
+                coef = (self._clip / (norm + 1e-6)).clamp(max=1.0)
+                step_grads = [g * coef.to(g) for g in grads]
+        for idx, bound in self._groups:
+            bound.step_([step_grads[i] for i in idx], elapsed)
+
+    @override
+    def state_dict(self) -> dict[str, Any]:
+        return {"groups": [bound.state_dict() for _, bound in self._groups]}
+
+    @override
+    def load_state_dict(self, state: Mapping[str, Any], /) -> None:
+        for (_, bound), saved in zip(self._groups, state["groups"], strict=True):
+            bound.load_state_dict(saved)
+
+
+@dataclass(frozen=True)
+class ScaledStepOptimizer(Optimizer):
+    """``StepAdamW`` with each parameter's ``lr`` scaled by its ``scale`` multiplier.
+
+    Mirrors ``exp.lib.optim.ScaledLR`` for step-based ``StepAdamW`` (which carries
+    ``lr`` rather than ``tau``): parameters sharing a multiplier ``s`` are grouped
+    in appearance order and bound to ``dataclasses.replace(inner, lr=inner.lr * s)``.
+    Because ``StepAdamW`` applies decoupled weight decay as ``1 - lr * weight_decay``,
+    scaling ``lr`` by ``s`` scales both the Adam update and weight decay by ``s``.
+    Binding an empty parameter list yields ``_BoundGroups(0, [])``, whose
+    ``step_``, ``state_dict``, and ``load_state_dict`` are valid no-ops.
+
+    Raises:
+        ValueError: ``inner`` is not a ``StepAdamW``, any multiplier in ``scale``
+            is not finite and ``> 0``, or ``bind`` receives a parameter missing
+            from ``scale``.
+    """
+
+    inner: StepAdamW
+    scale: Mapping[Tensor, float] = field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.inner, StepAdamW):
+            raise ValueError(
+                f"ScaledStepOptimizer.inner must be StepAdamW, got {type(self.inner).__name__}"
+            )
+        if not all(0.0 < s < math.inf for s in self.scale.values()):
+            raise ValueError("ScaledStepOptimizer: every scale must be finite and > 0")
+
+    @override
+    def bind(self, params: Iterable[Tensor]) -> BoundOptimizer:
+        params_list = list(params)
+        missing = [tuple(p.shape) for p in params_list if p not in self.scale]
+        if missing:
+            raise ValueError(f"no scale for the parameters of shapes {missing}")
+        groups: dict[float, list[int]] = {}
+        for i, p in enumerate(params_list):
+            groups.setdefault(self.scale[p], []).append(i)
+        if list(groups) == [1.0]:
+            return self.inner.bind(params_list)
+        global_clip = self.inner.clip
+        base_inner = (
+            dataclasses.replace(self.inner, clip=0.0)
+            if global_clip > 0.0
+            else self.inner
+        )
+        bound: list[tuple[list[int], BoundOptimizer]] = []
+        for s, idx in groups.items():
+            inner = (
+                dataclasses.replace(base_inner, lr=base_inner.lr * s)
+                if s != 1.0
+                else base_inner
+            )
+            bound.append((idx, inner.bind([params_list[i] for i in idx])))
+        return _BoundGroups(len(params_list), bound, clip=global_clip)
+
+
 def _make_base_optimizer(
     kind: str,
     *,
@@ -444,13 +554,20 @@ def _wrap_stage_optimizer(
     eps: float,
     weight_decay: float,
     time_scale: float,
+    warmup_s: float = 0.0,
     all_mults: Mapping[Tensor, float] | None,
 ) -> Optimizer:
     base = _make_base_optimizer(
         kind, tau=tau, tau_m=tau_m, tau_v=tau_v, eps=eps, weight_decay=weight_decay
     )
     scale = _stage_mults(mod, all_mults)
-    return TimeScaled(ScaledLR(inner=base, scale=scale), scale=time_scale)
+    # Nesting invariant: ScaledLR innermost (requires inner.tau), optional Warmup
+    # inside TimeScaled so TimeScaled multiplies dt_step by time_scale and Warmup
+    # counts logical stream seconds.
+    opt: Optimizer = ScaledLR(inner=base, scale=scale)
+    if warmup_s > 0.0:
+        opt = Warmup(inner=opt, seconds=warmup_s)
+    return TimeScaled(opt, scale=time_scale)
 
 
 def make_optimizers(
@@ -471,11 +588,17 @@ def make_optimizers(
     weight_decay: float = 0.0,
     time_scale: float = 1.0,
     param: str = "mup",
+    vae_warmup_s: float = 0.0,
+    pa_warmup_s: float = 0.0,
 ) -> dict[str, Optimizer]:
-    """Build per-node time-constant optimizers wrapped in ``ScaledLR`` and ``TimeScaled``.
+    """Build per-node time-constant optimizers wrapped in ``ScaledLR``, optional
+    ``Warmup``, and outer ``TimeScaled``.
 
     Returns a mapping keyed by ``"vae"``, ``"wm"``, ``"act_pred"`` (and
-    ``"pa_enc"``, ``"pa_pred"`` when PA is enabled).
+    ``"pa_enc"``, ``"pa_pred"`` when PA is enabled). When ``vae_warmup_s > 0`` or
+    ``pa_warmup_s > 0``, ``TimeScaled`` wraps ``Warmup(ScaledLR(...))`` so
+    ``TimeScaled`` scales ``elapsed`` by ``time_scale`` and ``Warmup.seconds`` is
+    measured in logical stream seconds.
     """
     if kind not in OPTIMIZER_KINDS:
         raise ValueError(f"kind must be one of {OPTIMIZER_KINDS}, got {kind!r}")
@@ -487,6 +610,9 @@ def make_optimizers(
         )
     if not (0.0 < time_scale < math.inf):
         raise ValueError(f"time_scale must be finite and > 0, got {time_scale!r}")
+    for name, val in (("vae_warmup_s", vae_warmup_s), ("pa_warmup_s", pa_warmup_s)):
+        if not (0.0 <= val < math.inf):
+            raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
 
     all_mults = (
         mup_mults(
@@ -514,6 +640,7 @@ def make_optimizers(
             eps=eps,
             weight_decay=weight_decay,
             time_scale=time_scale,
+            warmup_s=vae_warmup_s,
             all_mults=all_mults,
         ),
         "wm": _wrap_stage_optimizer(
@@ -549,6 +676,7 @@ def make_optimizers(
             eps=eps,
             weight_decay=weight_decay,
             time_scale=time_scale,
+            warmup_s=pa_warmup_s,
             all_mults=all_mults,
         )
         opts["pa_pred"] = _wrap_stage_optimizer(
@@ -560,6 +688,181 @@ def make_optimizers(
             eps=eps,
             weight_decay=weight_decay,
             time_scale=time_scale,
+            warmup_s=pa_warmup_s,
             all_mults=all_mults,
         )
     return opts
+
+
+def make_pretrain_optimizers(
+    *,
+    vae: PatchVAE,
+    pa_encoder: PAEncoder,
+    pa_predictor: PAPredictor,
+    pretrain_optim: Literal["adamw", "rmsprop", "step_adamw_cosine"] | str = "adamw",
+    tau: float = DEFAULT_TAU,
+    vae_tau: float | None = None,
+    pa_tau: float | None = None,
+    tau_m: float = DEFAULT_TAU_M,
+    tau_v: float = DEFAULT_TAU_V,
+    eps: float = DEFAULT_EPS,
+    weight_decay: float = 0.0,
+    time_scale: float = 1.0,
+    vae_warmup_s: float = 0.0,
+    pa_warmup_s: float = 0.0,
+    param: str = "mup",
+    step_dt: float = 0.1,
+    lr: float | None = None,
+    vae_lr: float | None = None,
+    pa_lr: float | None = None,
+    betas: tuple[float, float] = (0.9, 0.999),
+    decay_steps: int = 0,
+    min_lr: float = 0.0,
+    clip: float = 0.0,
+    vae_warmup_steps: int | None = None,
+    pa_warmup_steps: int | None = None,
+) -> dict[str, Optimizer]:
+    """Build ``VAE + PA`` pretraining optimizers keyed by ``"vae"``, ``"pa_enc"``, ``"pa_pred"``.
+
+    Supports three ``pretrain_optim`` regimes:
+
+    - ``"adamw"``: ``mujou.pc.optim.AdamW`` wrapped in ``ScaledLR``
+      (-> ``Warmup`` when ``vae_warmup_s > 0`` or ``pa_warmup_s > 0``) -> ``TimeScaled``.
+    - ``"rmsprop"``: ``mujou.pc.optim.RMSProp`` wrapped in ``ScaledLR``
+      (-> ``Warmup`` when ``vae_warmup_s > 0`` or ``pa_warmup_s > 0``) -> ``TimeScaled``.
+    - ``"step_adamw_cosine"``: ``exp.lib.optim.StepAdamW(decay="cosine", ...)`` wrapped
+      in ``ScaledStepOptimizer`` when ``param="mup"`` (or ``"sp"``, which binds directly).
+      For ``step_adamw_cosine``:
+      - Stage LR defaults to ``(step_dt * time_scale) / stage_tau`` unless ``lr``
+        (or stage-specific ``vae_lr`` / ``pa_lr``) is provided.
+      - Warmup steps use explicit ``vae_warmup_steps`` / ``pa_warmup_steps`` if passed,
+        otherwise ``round(warmup_s / (step_dt * time_scale))`` when ``warmup_s > 0``
+        (else ``0``), matching ``TimeScaled(Warmup(..., seconds=warmup_s), scale=time_scale)``.
+      - ``decay_steps`` must be strictly greater than ``warmup_steps`` (``StepAdamW``
+        cosine schedule requirement).
+
+    All wrappers bind cleanly to empty parameter lists (``bind([])``) for frozen
+    modules and support ``state_dict`` / ``load_state_dict`` round-trips.
+    """
+    if pretrain_optim not in PRETRAIN_OPTIMIZER_KINDS:
+        raise ValueError(
+            f"pretrain_optim must be one of {PRETRAIN_OPTIMIZER_KINDS}, got {pretrain_optim!r}"
+        )
+    if param not in PARAM_MODES:
+        raise ValueError(f"param must be one of {PARAM_MODES}, got {param!r}")
+    if not (0.0 < time_scale < math.inf):
+        raise ValueError(f"time_scale must be finite and > 0, got {time_scale!r}")
+    for name, val in (("vae_warmup_s", vae_warmup_s), ("pa_warmup_s", pa_warmup_s)):
+        if not (0.0 <= val < math.inf):
+            raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
+    if not (0.0 < step_dt < math.inf):
+        raise ValueError(f"step_dt must be finite and > 0, got {step_dt!r}")
+    if decay_steps < 0:
+        raise ValueError(f"decay_steps must be >= 0, got {decay_steps!r}")
+    if not (0.0 <= min_lr < math.inf):
+        raise ValueError(f"min_lr must be finite and >= 0, got {min_lr!r}")
+    if not (0.0 <= clip < math.inf):
+        raise ValueError(f"clip must be finite and >= 0, got {clip!r}")
+    for name, w_steps in (
+        ("vae_warmup_steps", vae_warmup_steps),
+        ("pa_warmup_steps", pa_warmup_steps),
+    ):
+        if w_steps is not None and w_steps < 0:
+            raise ValueError(f"{name} must be >= 0, got {w_steps!r}")
+    for name, lr_val in (("lr", lr), ("vae_lr", vae_lr), ("pa_lr", pa_lr)):
+        if lr_val is not None and not (0.0 < lr_val < math.inf):
+            raise ValueError(f"{name} must be finite and > 0, got {lr_val!r}")
+
+    all_mults = (
+        mup_mults(vae=vae, pa_encoder=pa_encoder, pa_predictor=pa_predictor)
+        if param == "mup"
+        else None
+    )
+    t_vae = tau if vae_tau is None else vae_tau
+    t_pa = tau if pa_tau is None else pa_tau
+
+    if pretrain_optim in OPTIMIZER_KINDS:
+        return {
+            "vae": _wrap_stage_optimizer(
+                vae,
+                kind=pretrain_optim,
+                tau=t_vae,
+                tau_m=tau_m,
+                tau_v=tau_v,
+                eps=eps,
+                weight_decay=weight_decay,
+                time_scale=time_scale,
+                warmup_s=vae_warmup_s,
+                all_mults=all_mults,
+            ),
+            "pa_enc": _wrap_stage_optimizer(
+                pa_encoder,
+                kind=pretrain_optim,
+                tau=t_pa,
+                tau_m=tau_m,
+                tau_v=tau_v,
+                eps=eps,
+                weight_decay=weight_decay,
+                time_scale=time_scale,
+                warmup_s=pa_warmup_s,
+                all_mults=all_mults,
+            ),
+            "pa_pred": _wrap_stage_optimizer(
+                pa_predictor,
+                kind=pretrain_optim,
+                tau=t_pa,
+                tau_m=tau_m,
+                tau_v=tau_v,
+                eps=eps,
+                weight_decay=weight_decay,
+                time_scale=time_scale,
+                warmup_s=pa_warmup_s,
+                all_mults=all_mults,
+            ),
+        }
+
+    def _resolve_lr(stage_lr: float | None, stage_tau: float, stage_name: str) -> float:
+        if stage_lr is not None:
+            return stage_lr
+        if lr is not None:
+            return lr
+        if not (0.0 < stage_tau < math.inf):
+            raise ValueError(
+                f"{stage_name}_tau must be finite and > 0, got {stage_tau!r}"
+            )
+        return (step_dt * time_scale) / stage_tau
+
+    def _resolve_warmup_steps(warmup_steps: int | None, warmup_s: float) -> int:
+        if warmup_steps is not None:
+            return warmup_steps
+        return round(warmup_s / (step_dt * time_scale)) if warmup_s > 0.0 else 0
+
+    lr_vae = _resolve_lr(vae_lr, t_vae, "vae")
+    lr_pa = _resolve_lr(pa_lr, t_pa, "pa")
+    w_vae = _resolve_warmup_steps(vae_warmup_steps, vae_warmup_s)
+    w_pa = _resolve_warmup_steps(pa_warmup_steps, pa_warmup_s)
+
+    def _wrap_step(mod: nn.Module, stage_lr: float, warmup_steps: int) -> Optimizer:
+        if decay_steps <= warmup_steps:
+            raise ValueError(
+                f"step_adamw_cosine requires decay_steps ({decay_steps}) > "
+                f"warmup_steps ({warmup_steps})"
+            )
+        base = StepAdamW(
+            lr=stage_lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            warmup_steps=warmup_steps,
+            decay="cosine",
+            decay_steps=decay_steps,
+            min_lr=min_lr,
+            clip=clip,
+        )
+        return ScaledStepOptimizer(inner=base, scale=_stage_mults(mod, all_mults))
+
+    return {
+        "vae": _wrap_step(vae, lr_vae, w_vae),
+        "pa_enc": _wrap_step(pa_encoder, lr_pa, w_pa),
+        "pa_pred": _wrap_step(pa_predictor, lr_pa, w_pa),
+    }

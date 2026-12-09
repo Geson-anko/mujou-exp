@@ -1,0 +1,63 @@
+# @package _global_
+# Dedicated VAE+PA pretraining on LSDIR 720p with internal val on div2k_train (valid/ isolated).
+name: saccade/pretrain_vae_pa
+program: pretrain_vae_pa
+tags: [saccade, lsdir, pretrain, vae, pa]
+seed: 0
+device: cpu
+time:
+  frame: 0.1
+data:
+  source: lsdir
+  lsdir:
+    data_version: lsdir-720p-af037b6a813b
+    train_split: train
+    valid_split: div2k_train
+    held_out: div2k_train
+  batch_size: 64
+  pretrain_k_gaze: 8
+  static_steps: 1
+  chunk_size: 1
+  shuffle: true
+  gpu_fovea: true
+  src_width: 1280
+  src_height: 720
+  out_size: 128
+  retention_radius: 32.0
+  cutoff_radius: 720.0
+  pretrain_variable_fovea: true
+  pretrain_r_min: 8.0
+  pretrain_r_max: 64.0
+  pretrain_big_r_min: 160.0
+  pretrain_big_r_max: 1440.0
+  pa_mask_mode: single
+model:
+  learner: bp
+  use_trace: false
+  use_pa: true
+  param: mup
+  precision: bf16
+  compile_model: true
+  beta: 1.0
+  pa_width: 512
+  pa_heads: 8
+  pa_depth: 8
+optim:
+  kind: adamw
+  pretrain_optim: adamw
+  vae_tau: 50000.0
+  pa_tau: 100000.0
+  vae_warmup_s: 51200.0
+  pa_warmup_s: 102400.0
+  tau_m: 460.8
+  tau_v: 5120.0
+  weight_decay: 0.05
+measure:
+  stage: s1
+  duration: 2560000.0
+  every: 256000.0
+  ckpt_every: 256000.0
+ctl:
+  log_every: 5120.0
+  resume_every: 256000.0
+  viz_every: 256000.0

@@ -7,11 +7,16 @@ import torch
 from torch import Tensor
 
 from exp.saccade.fovea import (
+    _RADIAL_CACHE_SIZE,
     ExponentialFoveation,
+    _cached_radial_offsets,
+    _radial_offsets,
     action_to_focus,
     build_sampling_grid,
     focus_resize,
     focus_resize_multi,
+    focus_resize_variable,
+    solve_decay_rate_batch,
 )
 
 
@@ -432,3 +437,251 @@ class TestFocusResizeMulti:
                 out_size=out_size,
             )
         assert msg in str(exc.value)
+
+
+class TestSolveDecayRateBatch:
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+    def test_matches_scalar_filling_across_edge_cases(self, dtype: torch.dtype):
+        rho_out = math.hypot(63.5, 63.5)
+        cases = [
+            (0.0, rho_out + 1e-3),
+            (1e-4, 200.0),
+            (32.0, 720.0),
+            (64.0, 1440.0),
+            (rho_out - 0.1, 160.0),
+            (rho_out - 1e-3, 160.0),
+            (8.0, 1440.0),
+            (12.0, 1200.0),
+        ]
+        r_t = torch.tensor([c[0] for c in cases], dtype=dtype)
+        big_r_t = torch.tensor([c[1] for c in cases], dtype=dtype)
+
+        got = solve_decay_rate_batch(r_t, big_r_t, rho_out)
+        assert got.dtype == dtype
+        assert got.shape == (len(cases),)
+
+        want = torch.tensor(
+            [
+                ExponentialFoveation.filling(
+                    float(r_t[idx].item()),
+                    float(big_r_t[idx].item()),
+                    rho_out,
+                ).decay_rate
+                for idx in range(len(cases))
+            ],
+            dtype=dtype,
+        )
+        tol = 1e-12 if dtype == torch.float64 else 1e-5
+        torch.testing.assert_close(got, want, rtol=tol, atol=tol)
+
+    def test_broadcasting_and_dtype_promotion(self):
+        rho_out = math.hypot(15.5, 11.5)
+        r = torch.tensor([[2.0], [5.0]], dtype=torch.float32)  # (2, 1)
+        big_r = torch.tensor([[30.0, 80.0, 200.0]], dtype=torch.float64)  # (1, 3)
+
+        got = solve_decay_rate_batch(r, big_r, rho_out)
+        assert got.shape == (2, 3)
+        assert got.dtype == torch.float64
+        for i in range(2):
+            for j in range(3):
+                want = ExponentialFoveation.filling(
+                    float(r[i, 0].item()), float(big_r[0, j].item()), rho_out
+                ).decay_rate
+                assert abs(float(got[i, j].item()) - want) < 1e-12
+
+    @pytest.mark.parametrize(
+        ("r_vals", "big_r_vals", "rho_out"),
+        [
+            ([-0.1], [200.0], 90.0),
+            ([90.0], [200.0], 90.0),
+            ([95.0], [200.0], 90.0),
+            ([10.0], [90.0], 90.0),
+            ([10.0], [85.0], 90.0),
+            ([float("nan")], [200.0], 90.0),
+            ([10.0], [float("inf")], 90.0),
+            ([10.0], [200.0], 0.0),
+            ([10.0], [200.0], float("nan")),
+        ],
+    )
+    def test_invalid_domain_raises_value_error(
+        self, r_vals: list[float], big_r_vals: list[float], rho_out: float
+    ):
+        r = torch.tensor(r_vals, dtype=torch.float64)
+        big_r = torch.tensor(big_r_vals, dtype=torch.float64)
+        with pytest.raises(ValueError):
+            solve_decay_rate_batch(r, big_r, rho_out)
+
+
+class TestFocusResizeVariable:
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+    @pytest.mark.parametrize(
+        "shape_mode", ["scalar", "batch_1d", "batch_col", "full_bk"]
+    )
+    def test_matches_per_glimpse_focus_resize_and_broadcasting(
+        self, dtype: torch.dtype, shape_mode: str
+    ):
+        gen = torch.Generator().manual_seed(303)
+        batch, channels, height, width = 3, 3, 28, 36
+        num_glimpses = 4
+        out_size = (14, 10)  # non-square out_size
+        images = torch.rand(
+            (batch, channels, height, width), generator=gen, dtype=dtype
+        )
+        focus = torch.stack(
+            [
+                torch.rand((batch, num_glimpses), generator=gen, dtype=dtype)
+                * (width + 2.0)
+                - 1.0,
+                torch.rand((batch, num_glimpses), generator=gen, dtype=dtype)
+                * (height + 2.0)
+                - 1.0,
+            ],
+            dim=-1,
+        )
+
+        if shape_mode == "scalar":
+            r = torch.tensor(2.5, dtype=dtype)
+            big_r = torch.tensor(24.0, dtype=dtype)
+        elif shape_mode == "batch_1d":
+            r = torch.tensor([1.0, 3.0, 5.0], dtype=dtype)
+            big_r = torch.tensor([18.0, 26.0, 40.0], dtype=dtype)
+        elif shape_mode == "batch_col":
+            r = torch.tensor([[1.5], [2.5], [4.5]], dtype=dtype)
+            big_r = torch.tensor([[16.0], [22.0], [35.0]], dtype=dtype)
+        else:
+            r = (
+                1.0
+                + torch.rand((batch, num_glimpses), generator=gen, dtype=dtype) * 4.0
+            )
+            big_r = (
+                15.0
+                + torch.rand((batch, num_glimpses), generator=gen, dtype=dtype) * 30.0
+            )
+
+        actual = focus_resize_variable(images, focus, r, big_r, out_size)
+        assert actual.shape == (batch, num_glimpses, channels, out_size[1], out_size[0])
+        assert actual.dtype == dtype
+
+        r_bk = torch.broadcast_to(
+            r.unsqueeze(1) if r.ndim == 1 else r, (batch, num_glimpses)
+        )
+        big_r_bk = torch.broadcast_to(
+            big_r.unsqueeze(1) if big_r.ndim == 1 else big_r, (batch, num_glimpses)
+        )
+        stacked_ref = torch.stack(
+            [
+                torch.stack(
+                    [
+                        focus_resize(
+                            images[b : b + 1],
+                            focus[b : b + 1, k],
+                            retention_radius=float(r_bk[b, k].item()),
+                            cutoff_radius=float(big_r_bk[b, k].item()),
+                            out_size=out_size,
+                        )[0]
+                        for k in range(num_glimpses)
+                    ],
+                    dim=0,
+                )
+                for b in range(batch)
+            ],
+            dim=0,
+        )
+
+        tol = 1e-12 if dtype == torch.float64 else 1e-5
+        torch.testing.assert_close(actual, stacked_ref, rtol=tol, atol=tol)
+
+    def test_gradients_match_per_glimpse_focus_resize(self):
+        gen = torch.Generator().manual_seed(404)
+        batch, num_glimpses = 2, 3
+        out_size = (12, 10)
+        base_images = torch.rand((batch, 3, 24, 30), generator=gen, dtype=torch.float64)
+        base_focus = torch.stack(
+            [
+                torch.rand((batch, num_glimpses), generator=gen, dtype=torch.float64)
+                * 24.0
+                + 3.0,
+                torch.rand((batch, num_glimpses), generator=gen, dtype=torch.float64)
+                * 18.0
+                + 3.0,
+            ],
+            dim=-1,
+        )
+        r = torch.tensor([[1.0, 2.5, 4.0], [0.5, 3.0, 5.0]], dtype=torch.float64)
+        big_r = torch.tensor(
+            [[16.0, 22.0, 30.0], [18.0, 28.0, 45.0]], dtype=torch.float64
+        )
+        weights = torch.randn(
+            (batch, num_glimpses, 3, out_size[1], out_size[0]),
+            generator=gen,
+            dtype=torch.float64,
+        )
+
+        img_var = base_images.clone().requires_grad_(True)
+        foc_var = base_focus.clone().requires_grad_(True)
+        out_var = focus_resize_variable(img_var, foc_var, r, big_r, out_size)
+        (out_var * weights).sum().backward()
+
+        img_ref = base_images.clone().requires_grad_(True)
+        foc_ref = base_focus.clone().requires_grad_(True)
+        out_ref = torch.stack(
+            [
+                torch.stack(
+                    [
+                        focus_resize(
+                            img_ref[b : b + 1],
+                            foc_ref[b : b + 1, k],
+                            retention_radius=float(r[b, k].item()),
+                            cutoff_radius=float(big_r[b, k].item()),
+                            out_size=out_size,
+                        )[0]
+                        for k in range(num_glimpses)
+                    ],
+                    dim=0,
+                )
+                for b in range(batch)
+            ],
+            dim=0,
+        )
+        (out_ref * weights).sum().backward()
+
+        assert img_var.grad is not None and img_ref.grad is not None
+        assert foc_var.grad is not None and foc_ref.grad is not None
+        assert torch.isfinite(img_var.grad).all()
+        assert torch.isfinite(foc_var.grad).all()
+        assert img_var.grad.abs().sum().item() > 0.0
+        assert foc_var.grad.abs().sum().item() > 0.0
+        torch.testing.assert_close(img_var.grad, img_ref.grad, rtol=0, atol=1e-12)
+        torch.testing.assert_close(foc_var.grad, foc_ref.grad, rtol=0, atol=1e-12)
+
+
+class TestRadialOffsetsCache:
+    def test_cache_equivalence_and_bounded_size(self):
+        _cached_radial_offsets.cache_clear()
+        out_size = (16, 14)
+        out_half_diag = math.hypot((out_size[0] - 1) * 0.5, (out_size[1] - 1) * 0.5)
+
+        fov0 = ExponentialFoveation.filling(2.0, 20.0, out_half_diag)
+        dx1, dy1, kept1 = _radial_offsets(
+            fov0, out_size, dtype=torch.float64, device=torch.device("cpu")
+        )
+        dx2, dy2, kept2 = _radial_offsets(
+            fov0, out_size, dtype=torch.float64, device=torch.device("cpu")
+        )
+        assert dx1 is dx2 and dy1 is dy2 and kept1 is kept2
+        assert (
+            not dx1.requires_grad and not dy1.requires_grad and not kept1.requires_grad
+        )
+        assert _cached_radial_offsets.cache_info().hits >= 1
+
+        # Evict past _RADIAL_CACHE_SIZE (64) and verify cache size remains bounded.
+        for i in range(_RADIAL_CACHE_SIZE + 12):
+            fov_i = ExponentialFoveation.filling(
+                1.0 + 0.05 * i, 20.0 + 0.5 * i, out_half_diag
+            )
+            _radial_offsets(
+                fov_i, out_size, dtype=torch.float64, device=torch.device("cpu")
+            )
+        info = _cached_radial_offsets.cache_info()
+        assert info.maxsize == _RADIAL_CACHE_SIZE <= 64
+        assert info.currsize <= _RADIAL_CACHE_SIZE
