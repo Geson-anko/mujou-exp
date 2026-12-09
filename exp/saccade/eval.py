@@ -12,6 +12,7 @@ import dataclasses
 import json
 import math
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, override
@@ -46,13 +47,14 @@ from exp.saccade.pa import (
     PAPredictor,
     build_pa,
     draw_spatial_rect_masks,
+    draw_spatial_rect_masks_gpu,
     encode_full,
     pa_terms,
 )
 from exp.saccade.policies import make_policy
 from exp.saccade.schema import DataConf, LsdirDataConf, MeasureConf, SaccadeConf
 from exp.saccade.stream import CUTOFF_RADIUS, OUT_SIZE, RETENTION_RADIUS
-from exp.saccade.vae import PatchVAE, build_vae, merge
+from exp.saccade.vae import PatchVAE, build_vae, merge, unmerge
 from exp.saccade.world_model import (
     MEM_GRID,
     ActionPredictor,
@@ -67,6 +69,7 @@ from exp.saccade.world_model import (
 __all__ = [
     "EVAL_CTX_SEED",
     "EVAL_SEED",
+    "ORACLE_MODES",
     "GlimpseDecoder",
     "S1EvalSet",
     "S2EvalSet",
@@ -80,6 +83,7 @@ __all__ = [
     "build_s1_eval_set",
     "build_s2_eval_set",
     "evaluate_checkpoint",
+    "evaluate_pretrain_pa",
     "evaluate_scene_decoder_oracle",
     "fit_glimpse_decoder",
     "fit_scene_decoder",
@@ -91,6 +95,10 @@ __all__ = [
 
 EVAL_SEED = 4242
 EVAL_CTX_SEED = 101
+ORACLE_MODES = ("vae", "pa", "pa_raw")
+_INTERCEPT_EPS = 1e-12
+_PRETRAIN_STD_R = 32.0
+_PRETRAIN_STD_BIG_R = 720.0
 _DECODER_LR = 3e-4
 _NEAR_THRESHOLD = 0.3
 _FAR_THRESHOLD = 0.5
@@ -1853,6 +1861,220 @@ def _accumulate_scene_ridge(
     return xtx, xty
 
 
+def _squash_clips_double_cpu(
+    frames_u8: Tensor,
+    *,
+    out_size: int,
+    chunk_size: int,
+    device: torch.device,
+) -> Tensor:
+    """Squash-resize ``frames_u8`` ``(N_clips, 3, H, W)`` to CPU float64 ``(N_clips, P)``."""
+    n_clips = int(frames_u8.shape[0])
+    p_dim = 3 * out_size * out_size
+    out = torch.empty((n_clips, p_dim), dtype=torch.float64, device="cpu")
+    for i in range(0, n_clips, chunk_size):
+        y_raw = frames_u8[i : i + chunk_size].to(
+            device=device, non_blocking=(device.type == "cuda")
+        )
+        out[i : i + chunk_size] = (
+            _squash_frames_double(y_raw, size=out_size).reshape(-1, p_dim).cpu()
+        )
+    return out
+
+
+def _dual_gram_and_stats(
+    b_train: Tensor,
+    row_indices: Tensor | None,
+    mean: Tensor,
+    std: Tensor,
+    *,
+    chunk_size: int,
+    device: torch.device,
+    va_indices: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, float, Tensor | None]:
+    """Compute float64 Dual Ridge Gram matrix ``G = Z_tilde Z_tilde^T`` and
+    auxiliary cross-terms in bounded feature chunks without forming ``(D+1, D+1)``.
+
+    Uses centered square-root projection ``P_0^{1/2} = (I - Q) + sqrt(p_0) Q``
+    with ``p_0 = eps_0 / (N + eps_0)`` matching the Primal unpenalized intercept
+    ``reg[-1, -1] = eps_0``.
+    """
+    d = int(b_train.shape[1])
+    count = int(b_train.shape[0]) if row_indices is None else int(row_indices.numel())
+    p0 = _INTERCEPT_EPS / (max(count, 1) + _INTERCEPT_EPS)
+    c_center = 1.0 - math.sqrt(p0)
+
+    idx_src = None if row_indices is None else row_indices.to(b_train.device)
+    sum_z = torch.zeros((1, d), dtype=torch.float64, device=device)
+    for i in range(0, count, chunk_size):
+        idx = (
+            slice(i, min(i + chunk_size, count))
+            if idx_src is None
+            else idx_src[i : i + chunk_size]
+        )
+        bd = b_train[idx].detach().to(device=device, dtype=torch.float64)
+        sum_z += ((bd - mean) / std).sum(dim=0, keepdim=True)
+    z_mean = sum_z / max(count, 1)
+
+    d_chunk = min(d, max(1024, (64 * 1024 * 1024) // max(count * 8, 1)))
+    g = torch.zeros((count, count), dtype=torch.float64, device=device)
+    k_sum_z = torch.zeros((1, count), dtype=torch.float64, device=device)
+    k_va_tr: Tensor | None = None
+    idx_va_src: Tensor | None = None
+    if va_indices is not None:
+        n_va = int(va_indices.numel())
+        k_va_tr = torch.zeros((n_va, count), dtype=torch.float64, device=device)
+        idx_va_src = va_indices.to(b_train.device)
+
+    for d0 in range(0, d, d_chunk):
+        d1 = min(d0 + d_chunk, d)
+        b_col = (
+            (b_train[:, d0:d1] if idx_src is None else b_train[idx_src, d0:d1])
+            .detach()
+            .to(device=device, dtype=torch.float64)
+        )
+        z_col = (b_col - mean[:, d0:d1]) / std[:, d0:d1]
+        z_tilde_col = z_col - c_center * z_mean[:, d0:d1]
+        g.addmm_(z_tilde_col, z_tilde_col.T)
+        k_sum_z.addmm_(sum_z[:, d0:d1], z_tilde_col.T)
+        if k_va_tr is not None and idx_va_src is not None:
+            b_va_col = (
+                b_train[idx_va_src, d0:d1]
+                .detach()
+                .to(device=device, dtype=torch.float64)
+            )
+            z_va_col = (b_va_col - mean[:, d0:d1]) / std[:, d0:d1]
+            k_va_tr.addmm_(z_va_col, z_tilde_col.T)
+
+    return g, z_mean, k_sum_z, c_center, k_va_tr
+
+
+def _fit_scene_ridge_dual(
+    b_train: Tensor,
+    frames_train_u8: Tensor,
+    c_ids: Tensor,
+    tr_mask: Tensor,
+    va_mask: Tensor,
+    va_clips: Tensor | None,
+    *,
+    alphas: Sequence[float],
+    out_size: int,
+    chunk_size: int,
+    device: torch.device,
+) -> SceneRidge:
+    """Exact Dual solver for ``fit_scene_ridge`` when ``feat_dim > n_tr_rows``."""
+    n_samples, d = b_train.shape
+    p_dim = 3 * out_size * out_size
+    y_clips_f64 = _squash_clips_double_cpu(
+        frames_train_u8, out_size=out_size, chunk_size=chunk_size, device=device
+    )
+
+    best_alpha = alphas[0]
+    val_rel_internal: float | None = None
+    if va_clips is not None and bool(va_mask.any()) and len(alphas) > 1:
+        tr_idx = torch.nonzero(tr_mask, as_tuple=False).squeeze(1)
+        va_idx = torch.nonzero(va_mask, as_tuple=False).squeeze(1)
+        c_tr = c_ids[tr_idx]
+        c_va = c_ids[va_idx]
+        n_tr_rows = int(tr_idx.numel())
+        n_va_rows = int(va_idx.numel())
+
+        mean_tr, std_tr = _scene_mean_std(
+            b_train, tr_idx, chunk_size=chunk_size, device=device
+        )
+        g_tr, _, k_sum_z_tr, c_center_tr, k_va_tr = _dual_gram_and_stats(
+            b_train,
+            tr_idx,
+            mean_tr,
+            std_tr,
+            chunk_size=chunk_size,
+            device=device,
+            va_indices=va_idx,
+        )
+        assert k_va_tr is not None
+        va_var, _, n_va_elems = _chunked_frame_var(
+            frames_train_u8,
+            c_va,
+            out_size=out_size,
+            chunk_size=chunk_size,
+            device=device,
+            per_pixel_mean=len(va_clips) >= 2,
+        )
+
+        p_chunk = min(
+            p_dim,
+            max(1024, (64 * 1024 * 1024) // max(max(n_tr_rows, n_va_rows) * 8, 1)),
+        )
+        best_err = math.inf
+        for alpha in alphas:
+            m = g_tr.clone()
+            m.diagonal().add_(alpha * max(n_tr_rows, 1))
+            lu, piv = torch.linalg.lu_factor(m)
+            del m
+            sq_sum = 0.0
+            for p0 in range(0, p_dim, p_chunk):
+                p1 = min(p0 + p_chunk, p_dim)
+                y_tr_p = y_clips_f64[c_tr, p0:p1].to(device=device)
+                y_tr_sum_p = y_tr_p.sum(dim=0, keepdim=True)
+                y_tilde_p = y_tr_p - c_center_tr * (y_tr_sum_p / max(n_tr_rows, 1))
+                a_p = torch.linalg.lu_solve(lu, piv, y_tilde_p)
+                b_p = (y_tr_sum_p - k_sum_z_tr @ a_p) / (n_tr_rows + _INTERCEPT_EPS)
+                pred_va_p = k_va_tr @ a_p + b_p
+                y_va_p = y_clips_f64[c_va, p0:p1].to(device=device)
+                sq_sum += float((pred_va_p - y_va_p).square().sum())
+            del lu, piv
+            err = max(sq_sum, 0.0) / max(n_va_elems, 1)
+            if err < best_err:
+                best_err = err
+                best_alpha = alpha
+        val_rel_internal = best_err / va_var
+        del g_tr, k_sum_z_tr, k_va_tr
+
+    mean_all, std_all = _scene_mean_std(
+        b_train, None, chunk_size=chunk_size, device=device
+    )
+    g_all, z_mean_all, k_sum_z_all, c_center_all, _ = _dual_gram_and_stats(
+        b_train, None, mean_all, std_all, chunk_size=chunk_size, device=device
+    )
+    g_all.diagonal().add_(best_alpha * max(n_samples, 1))
+    lu_all, piv_all = torch.linalg.lu_factor(g_all)
+    del g_all
+
+    p_chunk = min(p_dim, max(1024, (64 * 1024 * 1024) // max(n_samples * 8, 1)))
+    weight_cpu = torch.empty((d + 1, p_dim), dtype=torch.float64, device="cpu")
+    a_all_cpu = torch.empty((n_samples, p_dim), dtype=torch.float64, device="cpu")
+    for p0 in range(0, p_dim, p_chunk):
+        p1 = min(p0 + p_chunk, p_dim)
+        y_all_p = y_clips_f64[c_ids, p0:p1].to(device=device)
+        y_sum_p = y_all_p.sum(dim=0, keepdim=True)
+        y_tilde_p = y_all_p - c_center_all * (y_sum_p / max(n_samples, 1))
+        a_p = torch.linalg.lu_solve(lu_all, piv_all, y_tilde_p)
+        b_p = (y_sum_p - k_sum_z_all @ a_p) / (n_samples + _INTERCEPT_EPS)
+        weight_cpu[d : d + 1, p0:p1] = b_p.cpu()
+        a_all_cpu[:, p0:p1] = a_p.cpu()
+    del lu_all, piv_all, k_sum_z_all, y_clips_f64
+
+    d_chunk = min(d, max(1024, (64 * 1024 * 1024) // max(n_samples * 8, 1)))
+    for d0 in range(0, d, d_chunk):
+        d1 = min(d0 + d_chunk, d)
+        b_col = b_train[:, d0:d1].detach().to(device=device, dtype=torch.float64)
+        z_col = (b_col - mean_all[:, d0:d1]) / std_all[:, d0:d1]
+        z_tilde_col = z_col - c_center_all * z_mean_all[:, d0:d1]
+        for p0 in range(0, p_dim, p_chunk):
+            p1 = min(p0 + p_chunk, p_dim)
+            a_p = a_all_cpu[:, p0:p1].to(device=device)
+            weight_cpu[d0:d1, p0:p1] = (z_tilde_col.T @ a_p).cpu()
+
+    return SceneRidge(
+        mean=mean_all.cpu(),
+        std=std_all.cpu(),
+        weight=weight_cpu,
+        alpha=best_alpha,
+        out_shape=(3, out_size, out_size),
+        val_rel_internal=val_rel_internal,
+    )
+
+
 def fit_scene_ridge(
     b_train: Tensor,
     frames_train_u8: Tensor,
@@ -1870,8 +2092,10 @@ def fit_scene_ridge(
 
     Accumulates sufficient statistics and solves linear systems in ``float64`` on
     ``device`` (defaulting to ``b_train.device``) and returns CPU tensors inside
-    ``SceneRidge``. Selects ``alpha`` via sufficient-statistics validation on the
-    leak-free internal clip validation split, then refits on all training clips.
+    ``SceneRidge``. Automatically switches to the algebraically equivalent Dual
+    solver when ``D > n_tr_rows`` to avoid allocating ``(D+1, D+1)`` matrices.
+    Selects ``alpha`` via sufficient-statistics validation on the leak-free
+    internal clip validation split, then refits on all training clips.
     """
     if b_train.ndim != 2:
         raise ValueError(f"b_train must be 2-D (N, D), got {tuple(b_train.shape)}")
@@ -1898,13 +2122,29 @@ def fit_scene_ridge(
         va_mask = ~tr_mask
         va_clips = None
 
+    has_cv = va_clips is not None and bool(va_mask.any()) and len(alpha_list) > 1
+    n_tr_rows = int(tr_mask.sum()) if has_cv else n_samples
+    if d > n_tr_rows:
+        return _fit_scene_ridge_dual(
+            b_train,
+            frames_train_u8,
+            c_ids,
+            tr_mask,
+            va_mask,
+            va_clips,
+            alphas=alpha_list,
+            out_size=out_size,
+            chunk_size=chunk_size,
+            device=target_device,
+        )
+
     d1 = d + 1
     eye = torch.eye(d1, dtype=torch.float64, device=target_device)
     eye[-1, -1] = 0.0  # unpenalized intercept
     best_alpha = alpha_list[0]
     val_rel_internal: float | None = None
 
-    if va_clips is not None and bool(va_mask.any()) and len(alpha_list) > 1:
+    if has_cv and va_clips is not None:
         tr_idx = torch.nonzero(tr_mask, as_tuple=False).squeeze(1)
         va_idx = torch.nonzero(va_mask, as_tuple=False).squeeze(1)
         mean_tr, std_tr = _scene_mean_std(
@@ -1941,11 +2181,10 @@ def fit_scene_ridge(
             device=target_device,
             per_pixel_mean=len(va_clips) >= 2,
         )
-        n_tr_rows = int(tr_idx.numel())
         best_err = math.inf
         for alpha in alpha_list:
             reg = (alpha * max(n_tr_rows, 1)) * eye
-            reg[-1, -1] = 1e-12
+            reg[-1, -1] = _INTERCEPT_EPS
             w = torch.linalg.solve(xtx_tr + reg, xty_tr)
             # ||X_va W - Y_va||_F^2 = tr(W^T (X_va^T X_va W - 2 X_va^T Y_va)) + ||Y_va||_F^2
             res = xtx_va @ w
@@ -1996,7 +2235,7 @@ def fit_scene_ridge(
         )
 
     reg_all = (best_alpha * max(n_samples, 1)) * eye
-    reg_all[-1, -1] = 1e-12
+    reg_all[-1, -1] = _INTERCEPT_EPS
     weight = torch.linalg.solve(xtx_all + reg_all, xty_all)
     return SceneRidge(
         mean=mean_all.cpu(),
@@ -2338,6 +2577,7 @@ def evaluate_checkpoint(
     posthoc_batch: int | None = None,
     posthoc_lr: float | None = None,
     run_posthoc: bool = True,
+    eval_scales: Sequence[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Run Layer 1/2a/3-axis eval + optional Layer 2b posthoc probes on one checkpoint."""
     z_eval = ZurichEvalSet.from_conf(conf, eval_source)
@@ -2347,6 +2587,33 @@ def evaluate_checkpoint(
         precision=conf.model.precision,
     )
     if not run_posthoc:
+        if eval_scales is not None:
+            for r_val, R_val in eval_scales:
+                tag = f"r{int(r_val)}_R{int(R_val)}"
+                if (
+                    float(r_val) == conf.data.retention_radius
+                    and float(R_val) == conf.data.cutoff_radius
+                ):
+                    row[f"val_rel_{tag}"] = row["val_rel"]
+                    if "pa_val_rel" in row:
+                        row[f"pa_val_rel_{tag}"] = row["pa_val_rel"]
+                    continue
+                conf_s = dataclasses.replace(
+                    conf,
+                    data=dataclasses.replace(
+                        conf.data,
+                        retention_radius=float(r_val),
+                        cutoff_radius=float(R_val),
+                    ),
+                )
+                row_s = ZurichEvalSet.from_conf(conf_s, eval_source).evaluate(
+                    models,
+                    policy=conf.data.policy,
+                    precision=conf.model.precision,
+                )
+                row[f"val_rel_{tag}"] = row_s["val_rel"]
+                if "pa_val_rel" in row_s:
+                    row[f"pa_val_rel_{tag}"] = row_s["pa_val_rel"]
         return row
 
     steps = conf.measure.posthoc_steps if posthoc_steps is None else posthoc_steps
@@ -2567,6 +2834,79 @@ def evaluate_checkpoint(
         row["scene_lin_alpha"] = float(s_ridge.alpha)
         _save_scene_png(out_dir / "scene_recon.png", s_tgt, s_pred)
         _save_scene_png(out_dir / "scene_lin_recon.png", sl_tgt, sl_pred)
+
+    if eval_scales is not None:
+        for r_val, R_val in eval_scales:
+            tag = f"r{int(r_val)}_R{int(R_val)}"
+            if (
+                float(r_val) == conf.data.retention_radius
+                and float(R_val) == conf.data.cutoff_radius
+            ):
+                row[f"val_rel_{tag}"] = row["val_rel"]
+                row[f"fixed_val_rel_{tag}"] = row["fixed_val_rel"]
+                row[f"scene_val_rel_{tag}"] = row["scene_val_rel"]
+                row[f"scene_lin_val_rel_{tag}"] = row["scene_lin_val_rel"]
+                if "pa_val_rel" in row:
+                    row[f"pa_val_rel_{tag}"] = row["pa_val_rel"]
+                continue
+
+            conf_s = dataclasses.replace(
+                conf,
+                data=dataclasses.replace(
+                    conf.data,
+                    retention_radius=float(r_val),
+                    cutoff_radius=float(R_val),
+                ),
+            )
+            row_s = ZurichEvalSet.from_conf(conf_s, eval_source).evaluate(
+                models,
+                policy=conf.data.policy,
+                precision=conf.model.precision,
+            )
+            row[f"val_rel_{tag}"] = row_s["val_rel"]
+            if "pa_val_rel" in row_s:
+                row[f"pa_val_rel_{tag}"] = row_s["pa_val_rel"]
+
+            ev_data_s = _collect_posthoc_samples(
+                models,
+                [eval_source],
+                policy=conf.data.policy,
+                precision=conf.model.precision,
+                n_clips=n_ev,
+                clip_len=clip_len,
+                static_frame=is_s1,
+                out_size=conf.data.out_size,
+                retention_radius=float(r_val),
+                cutoff_radius=float(R_val),
+                seed=EVAL_SEED + 20,
+                ref_vae=None,
+                depths=depths,
+            )
+            pred_own_s = apply_tokenwise_ridge(ridge_own, ev_data_s["e_pred_q"])
+            tgt_own_s = ev_data_s["y_own_q"]
+            var_own_s = float(
+                (tgt_own_s - tgt_own_s.mean(dim=0, keepdim=True))
+                .square()
+                .mean()
+                .clamp(min=1e-12)
+            )
+            row[f"fixed_val_rel_{tag}"] = (
+                float((pred_own_s - tgt_own_s).square().mean()) / var_own_s
+            )
+            if is_s1 and "b_depths" in ev_data_s:
+                b_ev_s = ev_data_s["b_depths"][:, -1]
+                frames_ev_s = ev_data_s["frames_unique"]
+            else:
+                b_ev_s = ev_data_s["b_final"]
+                frames_ev_s = ev_data_s["frames_final"]
+            _, s_rel_s, _, _ = _eval_scene_decoder(
+                s_dec, b_ev_s.to(dev), frames_ev_s, out_size=conf.data.out_size
+            )
+            _, sl_rel_s, _, _ = _eval_scene_ridge(
+                s_ridge, b_ev_s, frames_ev_s, out_size=conf.data.out_size
+            )
+            row[f"scene_val_rel_{tag}"] = s_rel_s
+            row[f"scene_lin_val_rel_{tag}"] = sl_rel_s
     return row
 
 
@@ -2600,6 +2940,60 @@ def _resolve_ckpt_path(run_dir: Path, ckpt_arg: Path) -> Path:
     raise FileNotFoundError(f"checkpoint not found: {ckpt_arg}")
 
 
+def _override_splits(
+    conf: SaccadeConf,
+    *,
+    train_split: str | None = None,
+    valid_split: str | None = None,
+) -> SaccadeConf:
+    """Override dataset train/valid splits on ``conf`` before opening sources."""
+    if train_split is None and valid_split is None:
+        return conf
+    if conf.data.source == "lsdir":
+        lsdir = conf.data.lsdir
+        if train_split is not None:
+            lsdir = dataclasses.replace(lsdir, train_split=train_split)
+        if valid_split is not None:
+            lsdir = dataclasses.replace(lsdir, valid_split=valid_split)
+        return dataclasses.replace(
+            conf, data=dataclasses.replace(conf.data, lsdir=lsdir)
+        )
+    if conf.data.source == "div2k":
+        div2k = conf.data.div2k
+        if train_split is not None:
+            div2k = dataclasses.replace(div2k, train_split=train_split)
+        if valid_split is not None:
+            div2k = dataclasses.replace(div2k, valid_split=valid_split)
+        return dataclasses.replace(
+            conf, data=dataclasses.replace(conf.data, div2k=div2k)
+        )
+    return conf
+
+
+def _parse_eval_scales(spec: str) -> tuple[tuple[float, float], ...]:
+    """Parse ``r:R,r:R,...`` multiscale specification into ``((r, R), ...)``."""
+    pairs: list[tuple[float, float]] = []
+    for item in spec.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"eval scale must have format 'r:R', got {part!r}")
+        r_str, big_r_str = part.split(":", 1)
+        r_val = float(r_str)
+        big_r_val = float(big_r_str)
+        if not (0.0 <= r_val < big_r_val < math.inf):
+            raise ValueError(
+                f"eval scale must satisfy 0 <= r < R < inf, got {(r_val, big_r_val)}"
+            )
+        pairs.append((r_val, big_r_val))
+    if not pairs:
+        raise ValueError(
+            f"eval_scales must contain at least one 'r:R' pair, got {spec!r}"
+        )
+    return tuple(pairs)
+
+
 def posthoc_run(
     run_dir: Path,
     *,
@@ -2611,12 +3005,21 @@ def posthoc_run(
     posthoc_steps: int | None = None,
     posthoc_batch: int | None = None,
     posthoc_lr: float | None = None,
+    train_split: str | None = None,
+    valid_split: str | None = None,
+    eval_scales: Sequence[tuple[float, float]] | None = None,
 ) -> Path:
     """Evaluate checkpoints of ``run_dir`` into ``out`` (default ``run_dir / 'posthoc'``)."""
     cfg_raw = yaml.safe_load((run_dir / "config.yaml").read_text())
     conf = from_dict(cfg_raw)
+    if conf.program == "pretrain_vae_pa":
+        raise ValueError(
+            "posthoc_run only supports program='saccade'; "
+            "use evaluate_pretrain_pa for pretrain_vae_pa runs"
+        )
     if device is not None:
         conf = dataclasses.replace(conf, device=device)
+    conf = _override_splits(conf, train_split=train_split, valid_split=valid_split)
     configure_determinism(conf.device)
 
     out_dir = run_dir / "posthoc" if out is None else out
@@ -2652,6 +3055,7 @@ def posthoc_run(
             posthoc_batch=posthoc_batch,
             posthoc_lr=posthoc_lr,
             run_posthoc=True,
+            eval_scales=eval_scales,
         )
         rows.append(
             {"t": header["t"], "frame": header["frame"], "ckpt": path.name, **row}
@@ -2664,6 +3068,584 @@ def posthoc_run(
         {"ckpts": [p.name for p in ckpts], "rows": rows},
     )
     return out_dir
+
+
+def _draw_eval_pa_masks(
+    n: int,
+    *,
+    mode: str,
+    grid: int,
+    gen: torch.Generator,
+) -> Tensor:
+    """Draw deterministic CPU boolean masks ``(n, grid * grid)`` for PA eval."""
+    if mode == "single":
+        return draw_spatial_rect_masks(n, grid=grid, gen=gen)
+    if mode != "multi_block":
+        raise ValueError(
+            f"pa_mask_mode must be 'single' or 'multi_block', got {mode!r}"
+        )
+    return draw_spatial_rect_masks_gpu(
+        n,
+        grid=grid,
+        mode="multi_block",
+        device=torch.device("cpu"),
+        generator=gen,
+    )
+
+
+def _hemifield_masks(grid: int = PA_GRID) -> dict[str, tuple[Tensor, Tensor, Tensor]]:
+    """Return 4 directional spatial hemifield masks ``(hidden_1d, vis_idx, hid_idx)``."""
+    rows, cols = torch.meshgrid(
+        torch.arange(grid, dtype=torch.long),
+        torch.arange(grid, dtype=torch.long),
+        indexing="ij",
+    )
+    half = grid // 2
+    specs = {
+        "lr_l2r": (cols >= half).reshape(-1),
+        "lr_r2l": (cols < half).reshape(-1),
+        "tb_t2b": (rows >= half).reshape(-1),
+        "tb_b2t": (rows < half).reshape(-1),
+    }
+    out: dict[str, tuple[Tensor, Tensor, Tensor]] = {}
+    for name, hidden in specs.items():
+        vis_idx = (~hidden).nonzero(as_tuple=False).squeeze(1)
+        hid_idx = hidden.nonzero(as_tuple=False).squeeze(1)
+        out[name] = (hidden, vis_idx, hid_idx)
+    return out
+
+
+def _fit_eval_matrix_ridge(
+    x_train: Tensor,
+    y_train: Tensor,
+    x_eval: Tensor,
+    y_eval: Tensor,
+    *,
+    alphas: Sequence[float] = _SCENE_RIDGES,
+    val_frac: float = 0.2,
+    split_seed: int = EVAL_SEED + 73,
+    device: torch.device,
+) -> float:
+    """Closed-form float64 Ridge CV from ``x`` ``(N, D)`` to ``y`` ``(N, P)``,
+    automatically using the Dual solver when ``D > n_tr`` and returning
+    evaluation relative MSE ``mse / var(y_eval)``."""
+    n_fit, d = x_train.shape
+    x_tr_all = x_train.detach().to(device=device, dtype=torch.float64)
+    y_tr_all = y_train.detach().to(device=device, dtype=torch.float64)
+    x_ev = x_eval.detach().to(device=device, dtype=torch.float64)
+    y_ev = y_eval.detach().to(device=device, dtype=torch.float64)
+
+    if n_fit >= 10 and len(alphas) > 1:
+        tr_idx, va_idx = _split_clip_ids(n_fit, val_frac=val_frac, seed=split_seed)
+    elif n_fit >= 5 and len(alphas) > 1:
+        cut = max(1, (n_fit * 4) // 5)
+        perm = torch.randperm(
+            n_fit, generator=torch.Generator().manual_seed(split_seed)
+        )
+        tr_idx, va_idx = perm[:cut], perm[cut:]
+    else:
+        tr_idx, va_idx = torch.arange(n_fit, dtype=torch.long), None
+
+    def _fit_solve(
+        xf: Tensor,
+        yf: Tensor,
+        alpha_list: Sequence[float],
+        x_val: Tensor | None,
+        y_val: Tensor | None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, float]:
+        n_rows = int(xf.shape[0])
+        mean = xf.mean(dim=0, keepdim=True)
+        std = xf.std(dim=0, unbiased=False, keepdim=True).clamp(min=1e-8)
+        zf = (xf - mean) / std
+
+        if d > n_rows:
+            p0 = _INTERCEPT_EPS / (max(n_rows, 1) + _INTERCEPT_EPS)
+            c_center = 1.0 - math.sqrt(p0)
+            z_sum = zf.sum(dim=0, keepdim=True)
+            y_sum = yf.sum(dim=0, keepdim=True)
+            z_tilde = zf - c_center * (z_sum / max(n_rows, 1))
+            y_tilde = yf - c_center * (y_sum / max(n_rows, 1))
+            g = z_tilde @ z_tilde.T
+            if x_val is not None and y_val is not None and len(alpha_list) > 1:
+                z_val = (x_val - mean) / std
+                k_val = z_val @ z_tilde.T
+                k_sum_z = z_sum @ z_tilde.T
+                best_alpha = alpha_list[0]
+                best_err = math.inf
+                for alpha in alpha_list:
+                    m = g.clone()
+                    m.diagonal().add_(alpha * max(n_rows, 1))
+                    a_d = torch.linalg.solve(m, y_tilde)
+                    b_d = (y_sum - k_sum_z @ a_d) / (n_rows + _INTERCEPT_EPS)
+                    err = float((k_val @ a_d + b_d - y_val).square().mean())
+                    if err < best_err:
+                        best_err = err
+                        best_alpha = alpha
+                return mean, std, torch.empty(0), torch.empty(0), best_alpha
+            alpha0 = alpha_list[0]
+            g_reg = g.clone()
+            g_reg.diagonal().add_(alpha0 * max(n_rows, 1))
+            a_d = torch.linalg.solve(g_reg, y_tilde)
+            wz = z_tilde.T @ a_d
+            b = (y_sum - z_sum @ wz) / (n_rows + _INTERCEPT_EPS)
+            return mean, std, wz, b, alpha0
+
+        ones = torch.ones((n_rows, 1), dtype=torch.float64, device=device)
+        aug = torch.cat([zf, ones], dim=-1)
+        xtx = aug.T @ aug
+        xty = aug.T @ yf
+        eye = torch.eye(d + 1, dtype=torch.float64, device=device)
+        eye[-1, -1] = 0.0
+        if x_val is not None and y_val is not None and len(alpha_list) > 1:
+            z_val = (x_val - mean) / std
+            aug_val = torch.cat(
+                [
+                    z_val,
+                    torch.ones((z_val.shape[0], 1), dtype=torch.float64, device=device),
+                ],
+                dim=-1,
+            )
+            best_alpha = alpha_list[0]
+            best_err = math.inf
+            for alpha in alpha_list:
+                reg = (alpha * max(n_rows, 1)) * eye
+                reg[-1, -1] = _INTERCEPT_EPS
+                w = torch.linalg.solve(xtx + reg, xty)
+                err = float((aug_val @ w - y_val).square().mean())
+                if err < best_err:
+                    best_err = err
+                    best_alpha = alpha
+            return mean, std, torch.empty(0), torch.empty(0), best_alpha
+        alpha0 = alpha_list[0]
+        reg = (alpha0 * max(n_rows, 1)) * eye
+        reg[-1, -1] = _INTERCEPT_EPS
+        w = torch.linalg.solve(xtx + reg, xty)
+        return mean, std, w[:-1], w[-1:], alpha0
+
+    best_alpha = alphas[0]
+    if va_idx is not None and len(alphas) > 1:
+        tr_dev = tr_idx.to(device)
+        va_dev = va_idx.to(device)
+        _, _, _, _, best_alpha = _fit_solve(
+            x_tr_all[tr_dev],
+            y_tr_all[tr_dev],
+            alphas,
+            x_tr_all[va_dev],
+            y_tr_all[va_dev],
+        )
+
+    mean, std, wz, b, _ = _fit_solve(x_tr_all, y_tr_all, (best_alpha,), None, None)
+    pred = ((x_ev - mean) / std) @ wz + b
+    mse = float((pred - y_ev).square().mean())
+    tgt_mean = y_ev.mean(dim=0, keepdim=True) if y_ev.shape[0] >= 2 else y_ev.mean()
+    var_tgt = float((y_ev - tgt_mean).square().mean().clamp(min=1e-12))
+    return mse / var_tgt
+
+
+def _warp_source_indices(
+    source: VideoFrameSource,
+    indices: Sequence[int],
+    actions: Tensor,
+    *,
+    out_size: int,
+    retention_radius: float,
+    cutoff_radius: float,
+    device: torch.device,
+    batch_size: int = _WARP_BATCH,
+) -> Tensor:
+    """Read ``source`` at ``indices`` and warp glimpses into CPU uint8 ``(N, 3, S, S)``."""
+    chunks: list[Tensor] = []
+    n = len(indices)
+    for i in range(0, n, batch_size):
+        idx_chunk = indices[i : i + batch_size]
+        raw = source.read_slice(idx_chunk)
+        warped = _warp_glimpses(
+            raw,
+            actions[i : i + len(idx_chunk)],
+            out_size=out_size,
+            retention_radius=retention_radius,
+            cutoff_radius=cutoff_radius,
+            batch_size=batch_size,
+            device=device,
+        )
+        chunks.append(warped.cpu())
+    return torch.cat(chunks, dim=0)
+
+
+def _encode_vae_tokens_chunked(
+    vae: PatchVAE,
+    obs_u8: Tensor,
+    *,
+    batch_size: int = 128,
+) -> Tensor:
+    """Encode ``obs_u8`` ``(N, 3, S, S)`` into CPU ``(N, 64, 4*C)`` VAE tokens."""
+    dev = vae.log_sigma.device
+    chunks: list[Tensor] = []
+    for chunk in obs_u8.split(batch_size):
+        mu, _ = vae.posterior(chunk.to(dev))
+        chunks.append(merge(mu).detach().float().cpu())
+    return torch.cat(chunks, dim=0)
+
+
+def _encode_visible_hemifield(
+    encoder: PAEncoder,
+    y_tokens: Tensor,
+    hidden_1d: Tensor,
+    vis_idx: Tensor,
+    *,
+    precision: str,
+    batch_size: int = 128,
+) -> Tensor:
+    """Encode ``y_tokens`` with ``hidden_1d`` masked and return flattened visible
+    half representations ``(N, 32 * width)`` on CPU."""
+    dev = next(encoder.parameters()).device
+    h_mask_dev = hidden_1d.to(dev)
+    vis_dev = vis_idx.to(dev)
+    ctx = (
+        torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
+        if precision == "bf16"
+        else nullcontext()
+    )
+    chunks: list[Tensor] = []
+    for chunk in y_tokens.split(batch_size):
+        x = chunk.to(dev)
+        hb = h_mask_dev.unsqueeze(0).expand(x.shape[0], -1)
+        x_vis = torch.where(hb[..., None], 0.0, x)
+        with ctx:
+            h = encoder(x_vis, hb)
+        chunks.append(h[:, vis_dev].flatten(1).detach().float().cpu())
+    return torch.cat(chunks, dim=0)
+
+
+def _save_pretrain_multiscale_png(
+    path: Path,
+    vae: PatchVAE,
+    scale_obs: Sequence[Tensor],
+) -> None:
+    """Save multiscale glimpse reconstruction grid ``(2 * n_scales rows, <=8 cols)``."""
+    if not scale_obs:
+        return
+    dev = vae.log_sigma.device
+    shown = min(_MAX_PNG_SHOWN, int(scale_obs[0].shape[0]))
+    rows: list[Tensor] = []
+    for obs_u8 in scale_obs:
+        o_s = obs_u8[:shown].to(dev)
+        true_f = (o_s.float() / 255.0).cpu()
+        vae_rec = vae.decode(vae.posterior(o_s)[0]).clamp(0.0, 1.0).cpu()
+        rows.extend([true_f, vae_rec])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_png(path, tile(torch.stack(rows, dim=0)))
+
+
+def _save_pretrain_hemifield_png(
+    path: Path,
+    vae: PatchVAE,
+    pa_encoder: PAEncoder,
+    pa_predictor: PAPredictor,
+    obs_u8: Tensor,
+    y_tokens: Tensor,
+    hidden_1d: Tensor,
+    *,
+    precision: str,
+) -> None:
+    """Save 4-row hemifield completion grid: true, vae, masked input, PA completion."""
+    dev = vae.log_sigma.device
+    shown = min(_MAX_PNG_SHOWN, int(obs_u8.shape[0]))
+    o_s = obs_u8[:shown].to(dev)
+    y_s = y_tokens[:shown].to(dev)
+    hb = hidden_1d.to(dev).unsqueeze(0).expand(shown, -1)
+    y_vis = torch.where(hb[..., None], 0.0, y_s)
+    terms = pa_terms(pa_encoder, pa_predictor, y_s, hb, precision=precision)
+    y_comp = torch.where(hb[..., None], terms["predictions"], y_s)
+
+    latent_grid = o_s.shape[-1] // vae.patch
+    true_f = (o_s.float() / 255.0).cpu()
+    vae_rec = vae.decode(unmerge(y_s, grid=latent_grid)).clamp(0.0, 1.0).cpu()
+    vis_rec = vae.decode(unmerge(y_vis, grid=latent_grid)).clamp(0.0, 1.0).cpu()
+    comp_rec = vae.decode(unmerge(y_comp, grid=latent_grid)).clamp(0.0, 1.0).cpu()
+    grid = torch.stack([true_f, vae_rec, vis_rec, comp_rec], dim=0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_png(path, tile(grid))
+
+
+@torch.no_grad()
+def evaluate_pretrain_pa(
+    conf: SaccadeConf,
+    *,
+    vae: PatchVAE,
+    pa_encoder: PAEncoder,
+    pa_predictor: PAPredictor,
+    eval_source: VideoFrameSource,
+    n_eval_images: int = 128,
+    n_fit_images: int = 512,
+    pa_mask_mode: str = "single",
+    scales: Sequence[tuple[float, float]] = (
+        (64.0, 200.0),
+        (32.0, 720.0),
+        (12.0, 1200.0),
+    ),
+    out_dir: Path | None = None,
+) -> dict[str, float]:
+    """Evaluate pretrained ``PatchVAE + PA`` on ``eval_source`` (e.g. ``div2k_train``).
+
+    Samples strictly disjoint internal fit and eval images deterministically with
+    seed ``EVAL_SEED + 70`` and computes:
+    - Standard ``(32.0, 720.0)`` metrics (``pa_val_rel``, ``vae_val_rel``, ``pa_rank``)
+    - Multiscale ``(r, R)`` grid metrics (``vae_val_rel_r...``, ``pa_val_rel_r...``, ``pa_rank_r...``)
+    - 4-direction spatial hemifield completion (``left<->right``, ``top<->bottom``)
+      comparing trained ``PA`` against ``VAE@t`` and step-0 ``init-h@vae`` controls.
+    """
+    if n_eval_images < 1 or n_fit_images < 1:
+        raise ValueError(
+            f"n_eval_images and n_fit_images must be >= 1, got {n_eval_images}, {n_fit_images}"
+        )
+    if pa_mask_mode not in ("single", "multi_block"):
+        raise ValueError(
+            f"pa_mask_mode must be 'single' or 'multi_block', got {pa_mask_mode!r}"
+        )
+    total = len(eval_source)
+    if total < 2:
+        raise ValueError(f"eval_source must have >= 2 images, got {total}")
+
+    if total >= n_fit_images + n_eval_images:
+        n_fit = n_fit_images
+        n_eval = n_eval_images
+    else:
+        n_eval = max(1, min(n_eval_images, total // 5 or 1))
+        n_fit = max(1, min(n_fit_images, total - n_eval))
+
+    split_gen = torch.Generator().manual_seed(EVAL_SEED + 70)
+    perm = torch.randperm(total, generator=split_gen)
+    fit_indices = perm[:n_fit].tolist()
+    eval_indices = perm[n_fit : n_fit + n_eval].tolist()
+
+    act_gen = torch.Generator().manual_seed(EVAL_SEED + 71)
+    a_fit = torch.rand((n_fit, 2), generator=act_gen, dtype=torch.float32) * 2.0 - 1.0
+    a_eval = torch.rand((n_eval, 2), generator=act_gen, dtype=torch.float32) * 2.0 - 1.0
+    mask_gen = torch.Generator().manual_seed(EVAL_SEED + 72)
+    pa_masks = _draw_eval_pa_masks(
+        n_eval, mode=pa_mask_mode, grid=PA_GRID, gen=mask_gen
+    )
+
+    dev = vae.log_sigma.device
+    out_size = conf.data.out_size
+    precision = conf.model.precision
+
+    def _eval_at_scale(
+        r_val: float, R_val: float
+    ) -> tuple[Tensor, Tensor, dict[str, float]]:
+        obs_u8 = _warp_source_indices(
+            eval_source,
+            eval_indices,
+            a_eval,
+            out_size=out_size,
+            retention_radius=r_val,
+            cutoff_radius=R_val,
+            device=dev,
+        )
+        vae_stats = _vae_sanity(vae, obs_u8)
+        # Compute pixel variance on eval glimpses for relative VAE MSE.
+        sq_mean = 0.0
+        n_pix = 0
+        sum_pix = torch.zeros((1, 3, out_size, out_size), dtype=torch.float64)
+        for chunk in obs_u8.split(128):
+            xf = chunk.double() / 255.0
+            sum_pix += xf.sum(dim=0, keepdim=True)
+        ref_mean = (
+            sum_pix / max(n_eval, 1) if n_eval >= 2 else sum_pix.mean() / max(n_eval, 1)
+        )
+        for chunk in obs_u8.split(128):
+            xf = chunk.double() / 255.0
+            sq_mean += float((xf - ref_mean).square().sum())
+            n_pix += xf.numel()
+        var_img = max(sq_mean / max(n_pix, 1), 1e-12)
+        vae_val_rel = vae_stats["vae_mse"] / var_img
+
+        y_tokens = _encode_vae_tokens_chunked(vae, obs_u8)
+        y_dev = y_tokens.to(dev)
+        e_chunks: list[Tensor] = []
+        for chunk in y_dev.split(128):
+            e_chunks.append(encode_full(pa_encoder, chunk, precision=precision))
+        e_full = torch.cat(e_chunks, dim=0)
+
+        m_dev = pa_masks.to(dev)
+        loss_sum = 0.0
+        for y_c, m_c in zip(y_dev.split(128), m_dev.split(128), strict=True):
+            terms = pa_terms(pa_encoder, pa_predictor, y_c, m_c, precision=precision)
+            loss_sum += float(terms["loss"].detach()) * y_c.shape[0]
+        pa_mse = loss_sum / max(n_eval, 1)
+        y_mean = y_dev.mean(dim=(0, 1), keepdim=True) if n_eval >= 2 else y_dev.mean()
+        var_y = float((y_dev - y_mean).square().mean().clamp(min=1e-12))
+        pa_val_rel = pa_mse / var_y
+        pa_rank = _safe_effective_rank(e_full.mean(dim=1))
+
+        return (
+            obs_u8,
+            y_tokens,
+            {
+                **vae_stats,
+                "vae_val_rel": vae_val_rel,
+                "pa_val_rel": pa_val_rel,
+                "pa_rank": pa_rank,
+            },
+        )
+
+    results: dict[str, float] = {}
+    scale_cache: dict[tuple[float, float], tuple[Tensor, Tensor, dict[str, float]]] = {}
+    scale_obs_list: list[Tensor] = []
+
+    for r_val, R_val in scales:
+        key = (float(r_val), float(R_val))
+        obs_s, y_s, stats_s = _eval_at_scale(*key)
+        scale_cache[key] = (obs_s, y_s, stats_s)
+        scale_obs_list.append(obs_s)
+        tag = f"r{int(r_val)}_R{int(R_val)}"
+        results[f"vae_val_rel_{tag}"] = stats_s["vae_val_rel"]
+        results[f"pa_val_rel_{tag}"] = stats_s["pa_val_rel"]
+        results[f"pa_rank_{tag}"] = stats_s["pa_rank"]
+
+    std_key = (_PRETRAIN_STD_R, _PRETRAIN_STD_BIG_R)
+    if std_key in scale_cache:
+        obs_ev_std, y_ev_std, stats_std = scale_cache[std_key]
+    else:
+        obs_ev_std, y_ev_std, stats_std = _eval_at_scale(*std_key)
+
+    results["pa_val_rel"] = stats_std["pa_val_rel"]
+    results["vae_val_rel"] = stats_std["vae_val_rel"]
+    results["pa_rank"] = stats_std["pa_rank"]
+    results["vae_mse"] = stats_std["vae_mse"]
+    results["used"] = stats_std["used"]
+    results["log_sigma"] = stats_std["log_sigma"]
+
+    # Spatial hemifield completion (4 directions: left<->right, top<->bottom) at standard (32, 720)
+    obs_fit_std = _warp_source_indices(
+        eval_source,
+        fit_indices,
+        a_fit,
+        out_size=out_size,
+        retention_radius=_PRETRAIN_STD_R,
+        cutoff_radius=_PRETRAIN_STD_BIG_R,
+        device=dev,
+    )
+    y_fit_std = _encode_vae_tokens_chunked(vae, obs_fit_std)
+
+    raw_enc = getattr(pa_encoder, "_orig_mod", pa_encoder)
+    enc_width = int(getattr(raw_enc, "width", conf.model.pa_width))
+    enc_heads = int(getattr(raw_enc, "heads", conf.model.pa_heads))
+    enc_depth = int(getattr(raw_enc, "depth", conf.model.pa_depth))
+    embed_mod = getattr(raw_enc, "embed", None)
+    enc_mask_token = (
+        getattr(embed_mod, "mask_token", None) is not None
+        if embed_mod is not None
+        else conf.model.pa_mask_token
+    )
+    init_pa_enc, _ = build_pa(
+        seed=conf.seed,
+        device=str(dev),
+        dim_in=int(y_ev_std.shape[-1]),
+        grid=PA_GRID,
+        width=enc_width,
+        heads=enc_heads,
+        depth=enc_depth,
+        pred_width=conf.model.pa_pred_width,
+        pred_heads=conf.model.pa_pred_heads,
+        pred_depth=conf.model.pa_pred_depth,
+        mask_token=enc_mask_token,
+        checkpoint_blocks=False,
+        param=conf.model.param,
+    )
+    init_pa_enc.eval()
+
+    hemi_masks = _hemifield_masks(PA_GRID)
+    vae_rels: dict[str, float] = {}
+    inith_rels: dict[str, float] = {}
+    pa_rels: dict[str, float] = {}
+    pred_rels: dict[str, float] = {}
+
+    for dir_name, (hidden_1d, vis_idx, hid_idx) in hemi_masks.items():
+        y_tgt_fit = y_fit_std[:, hid_idx].flatten(1)
+        y_tgt_ev = y_ev_std[:, hid_idx].flatten(1)
+
+        # 1. VAE@t visible tokens -> opposite-half VAE@t tokens
+        x_vae_fit = y_fit_std[:, vis_idx].flatten(1)
+        x_vae_ev = y_ev_std[:, vis_idx].flatten(1)
+        vae_rels[dir_name] = _fit_eval_matrix_ridge(
+            x_vae_fit, y_tgt_fit, x_vae_ev, y_tgt_ev, device=dev
+        )
+
+        # 2. init-h@vae (untrained step-0 PAEncoder on VAE@t visible tokens)
+        x_init_fit = _encode_visible_hemifield(
+            init_pa_enc, y_fit_std, hidden_1d, vis_idx, precision=precision
+        )
+        x_init_ev = _encode_visible_hemifield(
+            init_pa_enc, y_ev_std, hidden_1d, vis_idx, precision=precision
+        )
+        inith_rels[dir_name] = _fit_eval_matrix_ridge(
+            x_init_fit, y_tgt_fit, x_init_ev, y_tgt_ev, device=dev
+        )
+
+        # 3. Trained PAEncoder visible tokens -> opposite-half VAE@t tokens
+        x_pa_fit = _encode_visible_hemifield(
+            pa_encoder, y_fit_std, hidden_1d, vis_idx, precision=precision
+        )
+        x_pa_ev = _encode_visible_hemifield(
+            pa_encoder, y_ev_std, hidden_1d, vis_idx, precision=precision
+        )
+        pa_rels[dir_name] = _fit_eval_matrix_ridge(
+            x_pa_fit, y_tgt_fit, x_pa_ev, y_tgt_ev, device=dev
+        )
+
+        # 4. Direct PAPredictor completion on hidden half
+        sq_sum = 0.0
+        n_elems = 0
+        for chunk in y_ev_std.split(128):
+            y_c = chunk.to(dev)
+            hb = hidden_1d.to(dev).unsqueeze(0).expand(y_c.shape[0], -1)
+            terms = pa_terms(pa_encoder, pa_predictor, y_c, hb, precision=precision)
+            pred_h = terms["predictions"][:, hid_idx.to(dev)]
+            tgt_h = y_c[:, hid_idx.to(dev)]
+            sq_sum += float((pred_h - tgt_h).square().double().sum())
+            n_elems += tgt_h.numel()
+        tgt_ev_mean = (
+            y_tgt_ev.mean(dim=0, keepdim=True)
+            if y_tgt_ev.shape[0] >= 2
+            else y_tgt_ev.mean()
+        )
+        var_tgt = float(
+            (y_tgt_ev - tgt_ev_mean).square().double().mean().clamp(min=1e-12)
+        )
+        pred_rels[dir_name] = (sq_sum / max(n_elems, 1)) / var_tgt
+
+    results["hemi_vae_lr_rel"] = 0.5 * (vae_rels["lr_l2r"] + vae_rels["lr_r2l"])
+    results["hemi_vae_tb_rel"] = 0.5 * (vae_rels["tb_t2b"] + vae_rels["tb_b2t"])
+    results["hemi_vae_rel"] = sum(vae_rels.values()) / 4.0
+
+    results["hemi_inith_lr_rel"] = 0.5 * (inith_rels["lr_l2r"] + inith_rels["lr_r2l"])
+    results["hemi_inith_tb_rel"] = 0.5 * (inith_rels["tb_t2b"] + inith_rels["tb_b2t"])
+    results["hemi_inith_vae_rel"] = sum(inith_rels.values()) / 4.0
+
+    results["hemi_lr_rel"] = 0.5 * (pa_rels["lr_l2r"] + pa_rels["lr_r2l"])
+    results["hemi_tb_rel"] = 0.5 * (pa_rels["tb_t2b"] + pa_rels["tb_b2t"])
+    results["hemi_pa_rel"] = sum(pa_rels.values()) / 4.0
+    results["pa_hemi_pred_rel"] = sum(pred_rels.values()) / 4.0
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _save_pretrain_multiscale_png(
+            out_dir / "pretrain_multiscale.png", vae, scale_obs_list
+        )
+        _save_pretrain_hemifield_png(
+            out_dir / "pretrain_hemifield.png",
+            vae,
+            pa_encoder,
+            pa_predictor,
+            obs_ev_std,
+            y_ev_std,
+            hemi_masks["lr_l2r"][0],
+            precision=precision,
+        )
+
+    return results
 
 
 def _sample_static_squashed_frames(
@@ -2718,12 +3700,20 @@ def _extract_oracle_features(
     batch_size: int = 128,
 ) -> Tensor:
     """Extract deterministic full-image oracle features ``(N, D_feat)`` on CPU."""
+    if oracle_mode not in ORACLE_MODES:
+        raise ValueError(
+            f"oracle_mode must be one of {ORACLE_MODES}, got {oracle_mode!r}"
+        )
     dev = vae.log_sigma.device
     feats: list[Tensor] = []
     for chunk in frames_sq_u8.split(batch_size):
         mu, _ = vae.posterior(chunk.to(dev))
         if oracle_mode == "vae":
             feat = mu.flatten(1)
+        elif oracle_mode == "pa_raw":
+            assert pa_encoder is not None
+            e_full = encode_full(pa_encoder, merge(mu), precision=precision)
+            feat = e_full.flatten(1)
         else:
             assert pa_encoder is not None
             e_full = encode_full(pa_encoder, merge(mu), precision=precision)
@@ -2756,13 +3746,17 @@ def evaluate_scene_decoder_oracle(
 ) -> dict[str, Any]:
     """Run Stage 0 full-image ``SceneDecoder`` & ``SceneRidge`` oracle check.
 
-    Extracts deterministic full-image VAE (``mu.flatten(1)``) or PA-Full
-    features from squash-resized ``128x128`` frames, fits ``SceneDecoder`` and
-    ``SceneRidge`` strictly on the internal train/val split of ``train_sources``,
-    and evaluates on held-out ``eval_source``.
+    Extracts deterministic full-image VAE (``mu.flatten(1)``), PA compressed
+    (``oracle_mode='pa'``), or raw PA-Full (``oracle_mode='pa_raw'``,
+    bypassing ``world_model.entry_conv``) features from squash-resized
+    ``128x128`` frames, fits ``SceneDecoder`` and ``SceneRidge`` strictly on the
+    internal train/val split of ``train_sources``, and evaluates on held-out
+    ``eval_source``.
     """
-    if oracle_mode not in ("vae", "pa"):
-        raise ValueError(f"oracle_mode must be 'vae' or 'pa', got {oracle_mode!r}")
+    if oracle_mode not in ORACLE_MODES:
+        raise ValueError(
+            f"oracle_mode must be one of {ORACLE_MODES}, got {oracle_mode!r}"
+        )
     dev_str = conf.device if device is None else str(device)
     dev = torch.device(dev_str)
 
@@ -2779,17 +3773,19 @@ def evaluate_scene_decoder_oracle(
             wm: WorldModel | None = None
         else:
             if not conf.model.use_pa:
-                raise ValueError("oracle_mode='pa' requires model.use_pa=True")
+                raise ValueError(
+                    f"oracle_mode={oracle_mode!r} requires model.use_pa=True"
+                )
             built = build_models(conf, device=dev_str)
             vae = built.vae
             pa_enc = built.pa_encoder
-            wm = built.world_model
+            wm = built.world_model if oracle_mode == "pa" else None
     else:
         vae = models.vae.to(dev)
         pa_enc = models.pa_encoder.to(dev) if models.pa_encoder is not None else None
         wm = models.world_model.to(dev)
-        if oracle_mode == "pa" and pa_enc is None:
-            raise ValueError("oracle_mode='pa' requires models.pa_encoder")
+        if oracle_mode in ("pa", "pa_raw") and pa_enc is None:
+            raise ValueError(f"oracle_mode={oracle_mode!r} requires models.pa_encoder")
 
     n_tr_req = (
         conf.measure.posthoc_train_clips
@@ -2855,8 +3851,14 @@ def evaluate_scene_decoder_oracle(
         s_ridge, feat_ev, ev_sq_u8, out_size=out_size
     )
 
+    valid_split = (
+        conf.data.lsdir.valid_split
+        if conf.data.source == "lsdir"
+        else (conf.data.div2k.valid_split if conf.data.source == "div2k" else "valid")
+    )
     summary: dict[str, Any] = {
         "oracle_mode": oracle_mode,
+        "valid_split": valid_split,
         "oracle_feat_dim": int(feat_tr.shape[1]),
         "oracle_n_train": int(feat_tr.shape[0]),
         "oracle_n_eval": int(ev_sq_u8.shape[0]),
@@ -2909,7 +3911,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
     )
     parser.add_argument(
         "--oracle-mode",
-        choices=("vae", "pa"),
+        choices=ORACLE_MODES,
         default="vae",
         help="Oracle feature extractor mode (default: vae)",
     )
@@ -2924,6 +3926,16 @@ def main(argv: Sequence[str] | None = None) -> Path:
         help="Training split override (e.g. train or div2k_train)",
     )
     parser.add_argument(
+        "--valid-split",
+        type=str,
+        help="Validation/eval split override (e.g. div2k_train or valid)",
+    )
+    parser.add_argument(
+        "--eval-scales",
+        type=str,
+        help="Comma-separated r:R pairs for multiscale downstream eval (e.g. 64:200,32:720,12:1200)",
+    )
+    parser.add_argument(
         "--train-clips",
         type=int,
         help="Posthoc training clips override for --oracle",
@@ -2935,6 +3947,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
     )
     args = parser.parse_args(argv)
     steps = args.fit_steps if args.fit_steps is not None else args.steps
+    eval_scales = (
+        _parse_eval_scales(args.eval_scales) if args.eval_scales is not None else None
+    )
 
     if args.oracle:
         if args.run_dir is not None and (args.run_dir / "config.yaml").is_file():
@@ -2943,7 +3958,10 @@ def main(argv: Sequence[str] | None = None) -> Path:
         else:
             source = "lsdir" if args.source is None else args.source
             lsdir_conf = LsdirDataConf(
-                train_split=args.split if args.split is not None else "train"
+                train_split=args.split if args.split is not None else "train",
+                valid_split=args.valid_split
+                if args.valid_split is not None
+                else "valid",
             )
             data_conf = DataConf(
                 source=source,
@@ -2975,27 +3993,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
 
         if args.device is not None:
             conf = dataclasses.replace(conf, device=args.device)
-        if args.split is not None:
-            if conf.data.source == "lsdir":
-                conf = dataclasses.replace(
-                    conf,
-                    data=dataclasses.replace(
-                        conf.data,
-                        lsdir=dataclasses.replace(
-                            conf.data.lsdir, train_split=args.split
-                        ),
-                    ),
-                )
-            elif conf.data.source == "div2k":
-                conf = dataclasses.replace(
-                    conf,
-                    data=dataclasses.replace(
-                        conf.data,
-                        div2k=dataclasses.replace(
-                            conf.data.div2k, train_split=args.split
-                        ),
-                    ),
-                )
+        conf = _override_splits(
+            conf, train_split=args.split, valid_split=args.valid_split
+        )
 
         configure_determinism(conf.device)
         tr_sources, ev_source = _open_sources_for_eval(conf, root=args.root)
@@ -3046,6 +4046,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
         posthoc_steps=steps,
         posthoc_batch=args.fit_batch,
         posthoc_lr=args.fit_lr,
+        train_split=args.split,
+        valid_split=args.valid_split,
+        eval_scales=eval_scales,
     )
 
 

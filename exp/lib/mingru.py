@@ -6,7 +6,13 @@ replays a window of frames. ``MinGRUStack`` is the stack of
 ``exp/video/dyn``'s dynamics (a minGRU, then residual minGRUs) run over
 sequences from a zero state, read at its top."""
 
-from collections.abc import Mapping
+import contextvars
+import importlib
+import importlib.util
+import math
+import threading
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any, override
 
 import torch
@@ -14,7 +20,290 @@ from torch import nn
 
 from mujou import Stateful
 
-__all__ = ["MinGRU", "MinGRUStack", "MinGRUTrace", "ResidualMinGRU", "linear_scan"]
+__all__ = [
+    "MinGRU",
+    "MinGRUStack",
+    "MinGRUTrace",
+    "ResidualMinGRU",
+    "linear_scan",
+    "triton_scan",
+]
+
+_ALLOW_TRITON: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_ALLOW_TRITON", default=True
+)
+_TRITON_LOCK = threading.Lock()
+_TRITON_AVAILABLE: bool | None = None
+_TRITON_KERNELS: tuple[Any, Any] | None = None
+_tl: Any = None  # lazily imported triton.language for CUDA kernels
+
+
+def _triton_available() -> bool:
+    global _TRITON_AVAILABLE
+    if _TRITON_AVAILABLE is None:
+        try:
+            _TRITON_AVAILABLE = importlib.util.find_spec("triton") is not None
+        except ImportError, ValueError:
+            _TRITON_AVAILABLE = False
+    return _TRITON_AVAILABLE
+
+
+def _ensure_triton_op() -> tuple[Any, Any]:
+    """Lazily import ``triton`` and compile the strided scan kernels once."""
+    global _TRITON_KERNELS, _tl
+    if _TRITON_KERNELS is not None:
+        return _TRITON_KERNELS
+    with _TRITON_LOCK:
+        if _TRITON_KERNELS is not None:
+            return _TRITON_KERNELS
+        triton: Any = importlib.import_module("triton")
+        _tl = importlib.import_module("triton.language")
+
+        @triton.jit
+        def _strided_scan_fwd_kernel(
+            a_ptr,
+            b_ptr,
+            s0_ptr,
+            out_ptr,
+            T: _tl.constexpr,  # pyright: ignore[reportInvalidTypeForm]  # lazy triton.language
+            D: _tl.constexpr,  # pyright: ignore[reportInvalidTypeForm]  # lazy triton.language
+            sa_b,
+            sa_t,
+            sa_d,
+            sb_b,
+            sb_t,
+            sb_d,
+            ss_b,
+            ss_d,
+            so_b,
+            so_t,
+            so_d,
+            BLOCK_D: _tl.constexpr,  # pyright: ignore[reportInvalidTypeForm]  # lazy triton.language
+        ):
+            pid_b = _tl.program_id(0)
+            pid_d = _tl.program_id(1)
+            d_offs = pid_d * BLOCK_D + _tl.arange(0, BLOCK_D)
+            mask = d_offs < D
+            s = _tl.load(
+                s0_ptr + pid_b * ss_b + d_offs * ss_d, mask=mask, other=0.0
+            ).to(_tl.float32)
+            a_base = a_ptr + pid_b * sa_b + d_offs * sa_d
+            b_base = b_ptr + pid_b * sb_b + d_offs * sb_d
+            o_base = out_ptr + pid_b * so_b + d_offs * so_d
+            for t in range(T):
+                a_t = _tl.load(a_base + t * sa_t, mask=mask, other=0.0).to(_tl.float32)
+                b_t = _tl.load(b_base + t * sb_t, mask=mask, other=0.0).to(_tl.float32)
+                s = a_t * s + b_t
+                _tl.store(o_base + t * so_t, s, mask=mask)
+
+        @triton.jit
+        def _strided_scan_bwd_kernel(
+            a_ptr,
+            out_ptr,
+            s0_ptr,
+            grad_ptr,
+            ga_ptr,
+            gb_ptr,
+            gs0_ptr,
+            T: _tl.constexpr,  # pyright: ignore[reportInvalidTypeForm]  # lazy triton.language
+            D: _tl.constexpr,  # pyright: ignore[reportInvalidTypeForm]  # lazy triton.language
+            sa_b,
+            sa_t,
+            sa_d,
+            so_b,
+            so_t,
+            so_d,
+            ss_b,
+            ss_d,
+            sg_b,
+            sg_t,
+            sg_d,
+            BLOCK_D: _tl.constexpr,  # pyright: ignore[reportInvalidTypeForm]  # lazy triton.language
+        ):
+            pid_b = _tl.program_id(0)
+            pid_d = _tl.program_id(1)
+            d_offs = pid_d * BLOCK_D + _tl.arange(0, BLOCK_D)
+            mask = d_offs < D
+            adj = _tl.zeros((BLOCK_D,), dtype=_tl.float32)
+            a_next = _tl.zeros((BLOCK_D,), dtype=_tl.float32)
+
+            a_base = a_ptr + pid_b * sa_b + d_offs * sa_d
+            o_base = out_ptr + pid_b * so_b + d_offs * so_d
+            g_base = grad_ptr + pid_b * sg_b + d_offs * sg_d
+            # ga, gb are contiguous (B, T, D).
+            ga_base = ga_ptr + pid_b * (T * D) + d_offs
+            gb_base = gb_ptr + pid_b * (T * D) + d_offs
+
+            for rev in range(T):
+                t = T - 1 - rev
+                g_t = _tl.load(g_base + t * sg_t, mask=mask, other=0.0).to(_tl.float32)
+                adj = g_t + a_next * adj
+                _tl.store(gb_base + t * D, adj, mask=mask)
+                if t > 0:
+                    s_prev = _tl.load(o_base + (t - 1) * so_t, mask=mask, other=0.0).to(
+                        _tl.float32
+                    )
+                else:
+                    s_prev = _tl.load(
+                        s0_ptr + pid_b * ss_b + d_offs * ss_d, mask=mask, other=0.0
+                    ).to(_tl.float32)
+                _tl.store(ga_base + t * D, adj * s_prev, mask=mask)
+                a_next = _tl.load(a_base + t * sa_t, mask=mask, other=0.0).to(
+                    _tl.float32
+                )
+            _tl.store(gs0_ptr + pid_b * D + d_offs, a_next * adj, mask=mask)
+
+        _TRITON_KERNELS = (_strided_scan_fwd_kernel, _strided_scan_bwd_kernel)
+        return _TRITON_KERNELS
+
+
+def _flatten_seq(x: torch.Tensor) -> torch.Tensor:
+    lead = x.shape[:-2]
+    if not lead:
+        return x.unsqueeze(0)
+    if len(lead) == 1:
+        return x
+    t_len, d_dim = x.shape[-2], x.shape[-1]
+    batch = math.prod(lead)
+    try:
+        return x.view(batch, t_len, d_dim)
+    except RuntimeError:
+        return x.reshape(batch, t_len, d_dim)
+
+
+def _flatten_state(s: torch.Tensor) -> torch.Tensor:
+    lead = s.shape[:-1]
+    if not lead:
+        return s.unsqueeze(0)
+    if len(lead) == 1:
+        return s
+    d_dim = s.shape[-1]
+    batch = math.prod(lead)
+    try:
+        return s.view(batch, d_dim)
+    except RuntimeError:
+        return s.reshape(batch, d_dim)
+
+
+@torch.library.custom_op("mujou_lib::linear_scan_fwd", mutates_args=())
+def _op_scan_fwd(a: torch.Tensor, b: torch.Tensor, s0: torch.Tensor) -> torch.Tensor:
+    lead = a.shape[:-2]
+    t_len, d_dim = a.shape[-2], a.shape[-1]
+    batch = math.prod(lead) if lead else 1
+    out = torch.empty((batch, t_len, d_dim), dtype=b.dtype, device=b.device)
+    if batch > 0 and t_len > 0 and d_dim > 0:
+        a3 = _flatten_seq(a)
+        b3 = _flatten_seq(b)
+        s2 = _flatten_state(s0)
+        fwd_kernel, _ = _ensure_triton_op()
+        block_d = 256
+        grid = (batch, (d_dim + block_d - 1) // block_d)
+        fwd_kernel[grid](
+            a3,
+            b3,
+            s2,
+            out,
+            T=t_len,
+            D=d_dim,
+            sa_b=a3.stride(0),
+            sa_t=a3.stride(1),
+            sa_d=a3.stride(2),
+            sb_b=b3.stride(0),
+            sb_t=b3.stride(1),
+            sb_d=b3.stride(2),
+            ss_b=s2.stride(0),
+            ss_d=s2.stride(1),
+            so_b=out.stride(0),
+            so_t=out.stride(1),
+            so_d=out.stride(2),
+            BLOCK_D=block_d,
+        )
+    return out.reshape(*lead, t_len, d_dim)
+
+
+@_op_scan_fwd.register_fake
+def _op_scan_fwd_fake(
+    a: torch.Tensor, b: torch.Tensor, s0: torch.Tensor
+) -> torch.Tensor:
+    return torch.empty(b.shape, dtype=b.dtype, device=b.device)
+
+
+@torch.library.custom_op("mujou_lib::linear_scan_bwd", mutates_args=())
+def _op_scan_bwd(
+    a: torch.Tensor, out: torch.Tensor, s0: torch.Tensor, grad: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    lead = a.shape[:-2]
+    t_len, d_dim = a.shape[-2], a.shape[-1]
+    batch = math.prod(lead) if lead else 1
+    ga = torch.empty((batch, t_len, d_dim), dtype=a.dtype, device=a.device)
+    gb = torch.empty((batch, t_len, d_dim), dtype=out.dtype, device=out.device)
+    gs0 = (
+        torch.empty((batch, d_dim), dtype=s0.dtype, device=s0.device)
+        if t_len > 0
+        else torch.zeros((batch, d_dim), dtype=s0.dtype, device=s0.device)
+    )
+    if batch > 0 and t_len > 0 and d_dim > 0:
+        a3 = _flatten_seq(a)
+        o3 = _flatten_seq(out)
+        s2 = _flatten_state(s0)
+        g3 = _flatten_seq(grad)
+        _, bwd_kernel = _ensure_triton_op()
+        block_d = 256
+        grid = (batch, (d_dim + block_d - 1) // block_d)
+        bwd_kernel[grid](
+            a3,
+            o3,
+            s2,
+            g3,
+            ga,
+            gb,
+            gs0,
+            T=t_len,
+            D=d_dim,
+            sa_b=a3.stride(0),
+            sa_t=a3.stride(1),
+            sa_d=a3.stride(2),
+            so_b=o3.stride(0),
+            so_t=o3.stride(1),
+            so_d=o3.stride(2),
+            ss_b=s2.stride(0),
+            ss_d=s2.stride(1),
+            sg_b=g3.stride(0),
+            sg_t=g3.stride(1),
+            sg_d=g3.stride(2),
+            BLOCK_D=block_d,
+        )
+    return (
+        ga.reshape(*lead, t_len, d_dim),
+        gb.reshape(*lead, t_len, d_dim),
+        gs0.reshape(*lead, d_dim),
+    )
+
+
+@_op_scan_bwd.register_fake
+def _op_scan_bwd_fake(
+    a: torch.Tensor, out: torch.Tensor, s0: torch.Tensor, grad: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty(a.shape, dtype=a.dtype, device=a.device),
+        torch.empty(out.shape, dtype=out.dtype, device=out.device),
+        torch.empty(s0.shape, dtype=s0.dtype, device=s0.device),
+    )
+
+
+def _setup_scan_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    a, _b, s0 = inputs
+    ctx.save_for_backward(a, output, s0)
+
+
+def _scan_bwd(
+    ctx: Any, grad: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    a, out, s0 = ctx.saved_tensors
+    return _op_scan_bwd(a, out, s0, grad)
+
+
+_op_scan_fwd.register_autograd(_scan_bwd, setup_context=_setup_scan_ctx)
 
 
 class _LinearScan(torch.autograd.Function):
@@ -48,11 +337,34 @@ class _LinearScan(torch.autograd.Function):
         return adj * prev, adj, a[0] * adj[0]
 
 
+@contextmanager
+def triton_scan(enabled: bool = True) -> Iterator[None]:
+    """Enable or disable Triton ``linear_scan`` dispatch within this context."""
+    token = _ALLOW_TRITON.set(enabled)
+    try:
+        yield
+    finally:
+        _ALLOW_TRITON.reset(token)
+
+
 def linear_scan(a: torch.Tensor, b: torch.Tensor, s0: torch.Tensor) -> torch.Tensor:
     r"""$s_t = a_t \odot s_{t-1} + b_t$ for $t = 1..T$ from $s_0$ = ``s0``
     ``(*batch, d)``, with ``a`` and ``b`` ``(*batch, T, d)``: the states
     $s_1..s_T$ ``(*batch, T, d)``, differentiable in ``a``, ``b`` and
     ``s0``."""
+    if a.shape[-2] == 0:
+        return ((a[..., :0, :] + b[..., :0, :]) * s0.unsqueeze(-2)).to(dtype=b.dtype)
+    if (
+        _ALLOW_TRITON.get()
+        and a.is_cuda
+        and b.is_cuda
+        and s0.is_cuda
+        and a.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and b.dtype == a.dtype
+        and s0.dtype == a.dtype
+        and _triton_available()
+    ):
+        return _op_scan_fwd(a, b, s0)
     out = _LinearScan.apply(
         a.movedim(-2, 0).contiguous(), b.movedim(-2, 0).contiguous(), s0
     )

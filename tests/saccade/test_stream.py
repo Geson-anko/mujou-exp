@@ -1,15 +1,23 @@
 """Oracle tests for exp.saccade.stream (strict monocular causal FIFO stream)."""
 
+import threading
+import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from torch import Tensor
 
 from exp.lib.video_io import INDEX, U8Writer
-from exp.saccade.data import SyntheticVideoSource, VideoFrameSource
+from exp.saccade.data import (
+    JpegPackReader,
+    JpegPackWriter,
+    SyntheticVideoSource,
+    VideoFrameSource,
+)
 from exp.saccade.fovea import action_to_focus, focus_resize, focus_resize_multi
 from exp.saccade.policies import POLICY_NAMES
 from exp.saccade.stream import (
@@ -19,6 +27,7 @@ from exp.saccade.stream import (
     SRC_SIZE,
     BatchedStaticSaccadeStream,
     CausalSaccadeStream,
+    PretrainBatchPrefetcher,
     SaccadeChunk,
     SaccadeStep,
 )
@@ -650,3 +659,186 @@ class TestLagSamplingAndBatchedStaticStream:
         assert ref.steps_seen == resumed.steps_seen
         assert ref.frames_seen == resumed.frames_seen
         assert ref.epoch == resumed.epoch
+
+
+class _FailingSource:
+    """VideoFrameSource wrapper that raises on read after ``fail_after`` calls."""
+
+    def __init__(self, inner: VideoFrameSource, *, fail_after: int) -> None:
+        self._inner = inner
+        self._fail_after = fail_after
+        self._calls = 0
+        self.shape = getattr(inner, "shape", (3, 16, 24))
+
+    def __len__(self) -> int:
+        return len(self._inner)
+
+    def iter_from(self, start_frame: int = 0) -> Iterator[Tensor]:
+        return self._inner.iter_from(start_frame)
+
+    def read_slice(self, indices: Sequence[int]) -> Tensor:
+        self._calls += 1
+        if self._calls > self._fail_after:
+            raise RuntimeError("boom from prefetch worker")
+        return self._inner.read_slice(indices)
+
+
+class TestJpegPackReadHwcInto:
+    def test_read_hwc_into_matches_read_frame_bit_exact_and_validates(
+        self, tmp_path: Path
+    ):
+        src = SyntheticVideoSource(4, height=24, width=32, seed=9)
+        pack_dir = tmp_path / "pack"
+        with JpegPackWriter(pack_dir, (3, 24, 32), quality=95) as w:
+            for f in src.iter_from(0):
+                w.append(f)
+
+        reader = JpegPackReader(pack_dir)
+        buf_t = torch.empty((24, 32, 3), dtype=torch.uint8)
+        buf_np = np.empty((24, 32, 3), dtype=np.uint8)
+
+        for idx in range(len(reader)):
+            ref_hwc = reader.read_frame(idx).permute(1, 2, 0).contiguous()
+            reader.read_hwc_into(idx, buf_t)
+            assert torch.equal(buf_t, ref_hwc)
+
+            reader.read_hwc_into(idx, buf_np)
+            assert torch.equal(torch.from_numpy(buf_np), ref_hwc)
+
+        with pytest.raises(ValueError, match="out_hwc"):
+            reader.read_hwc_into(0, torch.empty((3, 24, 32), dtype=torch.uint8))
+        with pytest.raises(ValueError, match="out_hwc"):
+            reader.read_hwc_into(0, torch.empty((24, 32, 3), dtype=torch.float32))
+        with pytest.raises(ValueError, match="out_hwc"):
+            reader.read_hwc_into(0, np.empty((24, 32, 4), dtype=np.uint8))
+        with pytest.raises(ValueError, match="out_hwc"):
+            reader.read_hwc_into(0, np.empty((24, 32, 3), dtype=np.float32))
+        with pytest.raises(TypeError, match="numpy.ndarray or torch.Tensor"):
+            reader.read_hwc_into(0, [0])  # type: ignore[arg-type]
+        with pytest.raises(IndexError):
+            reader.read_hwc_into(len(reader), buf_t)
+
+
+class TestPretrainBatchPrefetcher:
+    def _make_jpack(self, tmp_path: Path, n: int = 5) -> JpegPackReader:
+        src = SyntheticVideoSource(n, height=20, width=28, seed=19)
+        pack_dir = tmp_path / f"jpack_{n}"
+        with JpegPackWriter(pack_dir, (3, 20, 28), quality=95) as w:
+            for f in src.iter_from(0):
+                w.append(f)
+        return JpegPackReader(pack_dir)
+
+    def test_unshuffled_and_shuffled_determinism(self, tmp_path: Path):
+        reader = self._make_jpack(tmp_path, n=5)
+
+        # Unshuffled sequence across epoch wrap (batch_size=3 over 5 frames).
+        expected_order = [0, 1, 2, 3, 4, 0, 1, 2, 3]
+        with PretrainBatchPrefetcher(
+            reader, batch_size=3, device="cpu", seed=0, shuffle=False, pin_memory=False
+        ) as pf:
+            batches = [pf.next_batch() for _ in range(3)]
+            assert pf.batches_consumed == 3
+            assert pf.frames_seen == 9
+            assert pf.epoch == 1
+            assert pf.cursor == 4
+
+        got_all = torch.cat(batches, dim=0)
+        assert got_all.dtype == torch.float32
+        assert got_all.shape == (9, 3, 20, 28)
+        for pos, frame_idx in enumerate(expected_order):
+            ref = reader.read_frame(frame_idx).to(torch.float32).div_(255.0)
+            assert torch.equal(got_all[pos], ref)
+
+        # Shuffled determinism: same seed -> bit-exact, different seed -> different.
+        with (
+            PretrainBatchPrefetcher(
+                reader,
+                batch_size=2,
+                device="cpu",
+                seed=42,
+                shuffle=True,
+                pin_memory=False,
+            ) as p1,
+            PretrainBatchPrefetcher(
+                reader,
+                batch_size=2,
+                device="cpu",
+                seed=42,
+                shuffle=True,
+                pin_memory=False,
+            ) as p2,
+            PretrainBatchPrefetcher(
+                reader,
+                batch_size=2,
+                device="cpu",
+                seed=99,
+                shuffle=True,
+                pin_memory=False,
+            ) as p3,
+        ):
+            seq1 = [p1.next_batch() for _ in range(4)]
+            seq2 = [p2.next_batch() for _ in range(4)]
+            seq3 = [p3.next_batch() for _ in range(4)]
+
+        for b1, b2 in zip(seq1, seq2, strict=True):
+            assert torch.equal(b1, b2)
+        assert not all(torch.equal(b1, b3) for b1, b3 in zip(seq1, seq3, strict=True))
+
+    @pytest.mark.parametrize("pause_batches", [0, 1, 2, 4])
+    def test_state_dict_resume_bit_exact_independent_of_lookahead(
+        self, tmp_path: Path, pause_batches: int
+    ):
+        reader = self._make_jpack(tmp_path, n=5)
+        with PretrainBatchPrefetcher(
+            reader, batch_size=2, device="cpu", seed=17, shuffle=True, pin_memory=False
+        ) as ref:
+            for _ in range(pause_batches):
+                ref.next_batch()
+            # Allow background worker to fill both lookahead buffers before saving state.
+            time.sleep(0.05)
+            ckpt = tmp_path / "prefetcher.pt"
+            torch.save(ref.state_dict(), ckpt)
+
+            with PretrainBatchPrefetcher(
+                reader,
+                batch_size=2,
+                device="cpu",
+                seed=999,
+                shuffle=True,
+                pin_memory=False,
+            ) as resumed:
+                resumed.load_state_dict(torch.load(ckpt, weights_only=False))
+                for _ in range(5):
+                    assert torch.equal(ref.next_batch(), resumed.next_batch())
+                assert ref.epoch == resumed.epoch
+                assert ref.cursor == resumed.cursor
+                assert ref.batches_consumed == resumed.batches_consumed
+
+    def test_worker_exception_propagates_and_close_leaves_no_live_threads(self):
+        before = {
+            t.ident
+            for t in threading.enumerate()
+            if t.name == "PretrainBatchPrefetcher" and t.is_alive()
+        }
+        src = _FailingSource(
+            SyntheticVideoSource(4, height=16, width=24, seed=5), fail_after=1
+        )
+        pf = PretrainBatchPrefetcher(
+            src, batch_size=2, device="cpu", seed=0, shuffle=False, pin_memory=False
+        )
+        try:
+            first = pf.next_batch()
+            assert first.shape == (2, 3, 16, 24)
+            with pytest.raises(RuntimeError, match="boom from prefetch worker"):
+                pf.next_batch()
+        finally:
+            pf.close()
+
+        after = {
+            t.ident
+            for t in threading.enumerate()
+            if t.name == "PretrainBatchPrefetcher" and t.is_alive()
+        }
+        assert after == before
+        with pytest.raises(RuntimeError, match="closed"):
+            pf.next_batch()

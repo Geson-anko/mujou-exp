@@ -18,10 +18,12 @@ __all__ = [
     "LAG_SAMPLINGS",
     "LEARNERS",
     "OPTIMIZER_KINDS",
+    "PA_MASK_MODES",
     "PARAM_MODES",
     "PHASES",
     "POLICIES",
     "PRECISIONS",
+    "PRETRAIN_OPTIMIZER_KINDS",
     "PROGRAMS",
     "SOURCES",
     "STAGES",
@@ -38,7 +40,7 @@ __all__ = [
     "register_schema",
 ]
 
-PROGRAMS = ("saccade",)
+PROGRAMS = ("saccade", "pretrain_vae_pa")
 PHASES = ("explore", "confirm")
 SOURCES = ("tours", "div2k", "lsdir", "synthetic")
 LAG_SAMPLINGS = ("log_uniform", "uniform")
@@ -57,6 +59,8 @@ BACKBONES = ("mingru", "spatial_slot", "window_vit")
 PARAM_MODES = ("mup", "sp")
 PRECISIONS = ("fp32", "tf32", "bf16")
 OPTIMIZER_KINDS = ("rmsprop", "adamw")
+PRETRAIN_OPTIMIZER_KINDS = ("adamw", "step_adamw_cosine", "rmsprop")
+PA_MASK_MODES = ("single", "multi_block")
 STAGES = ("auto", "s1", "s2")
 _DEVICE = re.compile(r"cpu|cuda(:\d+)?")
 
@@ -70,6 +74,11 @@ def _check_choice(name: str, value: str, allowed: Sequence[str]) -> None:
 def _check_pos_finite(name: str, value: float) -> None:
     if not (0.0 < value < math.inf):
         raise ValueError(f"{name} must be finite and > 0, not {value!r}")
+
+
+def _check_nonneg_finite(name: str, value: float) -> None:
+    if not (0.0 <= value < math.inf):
+        raise ValueError(f"{name} must be finite and >= 0, not {value!r}")
 
 
 @dataclass(kw_only=True)
@@ -146,6 +155,14 @@ class DataConf:
     out_size: int = 128
     retention_radius: float = 28.0
     cutoff_radius: float = 480.0
+    # Dedicated VAE+PA pretraining gaze/foveation/mask settings
+    pretrain_k_gaze: int = 8
+    pretrain_variable_fovea: bool = False
+    pretrain_r_min: float = 8.0
+    pretrain_r_max: float = 64.0
+    pretrain_big_r_min: float = 160.0
+    pretrain_big_r_max: float = 1440.0
+    pa_mask_mode: str = "single"
     # Used only when source == "synthetic"
     synthetic_videos: int = 2
     synthetic_frames: int = 64
@@ -155,12 +172,14 @@ class DataConf:
         _check_choice("data.source", self.source, SOURCES)
         _check_choice("data.policy", self.policy, POLICIES)
         _check_choice("data.lag_sampling", self.lag_sampling, LAG_SAMPLINGS)
+        _check_choice("data.pa_mask_mode", self.pa_mask_mode, PA_MASK_MODES)
         for name in (
             "static_steps",
             "chunk_size",
             "batch_size",
             "glimpse_micro_batch",
             "s_max",
+            "pretrain_k_gaze",
             "synthetic_videos",
             "synthetic_frames",
             "synthetic_eval_frames",
@@ -178,6 +197,30 @@ class DataConf:
                 "data.retention_radius and cutoff_radius must satisfy "
                 f"0 <= r < R < inf, got r={self.retention_radius}, R={self.cutoff_radius}"
             )
+        _check_nonneg_finite("data.pretrain_r_min", self.pretrain_r_min)
+        _check_nonneg_finite("data.pretrain_r_max", self.pretrain_r_max)
+        _check_pos_finite("data.pretrain_big_r_min", self.pretrain_big_r_min)
+        _check_pos_finite("data.pretrain_big_r_max", self.pretrain_big_r_max)
+        if self.pretrain_r_min > self.pretrain_r_max:
+            raise ValueError(
+                "data.pretrain_r_min must be <= pretrain_r_max, "
+                f"got {self.pretrain_r_min} > {self.pretrain_r_max}"
+            )
+        if self.pretrain_big_r_min > self.pretrain_big_r_max:
+            raise ValueError(
+                "data.pretrain_big_r_min must be <= pretrain_big_r_max, "
+                f"got {self.pretrain_big_r_min} > {self.pretrain_big_r_max}"
+            )
+        if self.pretrain_variable_fovea:
+            out_half_diag = math.hypot(
+                (self.out_size - 1) * 0.5, (self.out_size - 1) * 0.5
+            )
+            if not (self.pretrain_r_max < out_half_diag < self.pretrain_big_r_min):
+                raise ValueError(
+                    "data.pretrain_variable_fovea requires "
+                    f"pretrain_r_max ({self.pretrain_r_max}) < out_half_diag "
+                    f"({out_half_diag:.6f}) < pretrain_big_r_min ({self.pretrain_big_r_min})"
+                )
 
 
 @dataclass(kw_only=True)
@@ -191,6 +234,8 @@ class ModelConf:
     param: str = "mup"
     precision: str = "bf16"
     compile_model: bool = True
+    init_vae_pa_from: str | None = None
+    freeze_vae_pa: bool = False
 
     # Stage 1 VAE (p8c8)
     vae_patch: int = 8
@@ -294,21 +339,36 @@ class OptimConf:
     tau_v: float = 300.0
     eps: float = 1e-8
     weight_decay: float = 0.0
+    vae_warmup_s: float = 0.0
+    pa_warmup_s: float = 0.0
+    pretrain_optim: str = "adamw"
+    pretrain_lr: float | None = None
+    pretrain_decay_steps: int = 0
+    pretrain_min_lr: float = 0.0
+    pretrain_clip: float = 0.0
 
     def __post_init__(self) -> None:
         _check_choice("optim.kind", self.kind, OPTIMIZER_KINDS)
+        _check_choice(
+            "optim.pretrain_optim", self.pretrain_optim, PRETRAIN_OPTIMIZER_KINDS
+        )
         _check_pos_finite("optim.tau", self.tau)
-        for name in ("vae_tau", "pa_tau", "wm_tau"):
+        for name in ("vae_tau", "pa_tau", "wm_tau", "pretrain_lr"):
             val = getattr(self, name)
             if val is not None:
                 _check_pos_finite(f"optim.{name}", val)
         _check_pos_finite("optim.tau_m", self.tau_m)
         _check_pos_finite("optim.tau_v", self.tau_v)
         _check_pos_finite("optim.eps", self.eps)
-        if not (0.0 <= self.weight_decay < math.inf):
+        _check_nonneg_finite("optim.weight_decay", self.weight_decay)
+        _check_nonneg_finite("optim.vae_warmup_s", self.vae_warmup_s)
+        _check_nonneg_finite("optim.pa_warmup_s", self.pa_warmup_s)
+        if self.pretrain_decay_steps < 0:
             raise ValueError(
-                f"optim.weight_decay must be finite and >= 0, got {self.weight_decay!r}"
+                f"optim.pretrain_decay_steps must be >= 0, got {self.pretrain_decay_steps}"
             )
+        _check_nonneg_finite("optim.pretrain_min_lr", self.pretrain_min_lr)
+        _check_nonneg_finite("optim.pretrain_clip", self.pretrain_clip)
 
 
 @dataclass(kw_only=True)
@@ -431,6 +491,49 @@ class SaccadeConf:
         _check_choice("phase", self.phase, PHASES)
         if not _DEVICE.fullmatch(self.device):
             raise ValueError(f"device must be 'cpu' or 'cuda[:i]', not {self.device!r}")
+        if self.data.out_size % self.model.vae_patch != 0:
+            raise ValueError(
+                f"data.out_size ({self.data.out_size}) must divide model.vae_patch ({self.model.vae_patch})"
+            )
+        if self.program == "pretrain_vae_pa":
+            if self.model.use_trace:
+                raise ValueError(
+                    "program='pretrain_vae_pa' is incompatible with model.use_trace=True"
+                )
+            if self.model.learner != "bp":
+                raise ValueError(
+                    f"program='pretrain_vae_pa' requires model.learner='bp', got {self.model.learner!r}"
+                )
+            if not self.model.use_pa:
+                raise ValueError("program='pretrain_vae_pa' requires model.use_pa=True")
+            if self.data.pretrain_variable_fovea:
+                out_half_diag = math.hypot(
+                    (self.data.out_size - 1) * 0.5, (self.data.out_size - 1) * 0.5
+                )
+                if not (
+                    0.0
+                    <= self.data.pretrain_r_min
+                    <= self.data.pretrain_r_max
+                    < out_half_diag
+                    < self.data.pretrain_big_r_min
+                    <= self.data.pretrain_big_r_max
+                    < math.inf
+                ):
+                    raise ValueError(
+                        "pretrain_variable_fovea requires 0 <= pretrain_r_min <= pretrain_r_max "
+                        f"< out_half_diag ({out_half_diag:.6f}) < pretrain_big_r_min <= pretrain_big_r_max < inf"
+                    )
+            advance_dt = (
+                self.data.batch_size * self.data.pretrain_k_gaze * self.time.frame
+            )
+            for t in [*self.measure.ckpt_times, self.measure.duration]:
+                k = t / advance_dt
+                if abs(k - round(k)) > 1e-6:
+                    raise ValueError(
+                        f"{t} s is not a whole number of pretrain steps of {advance_dt} s "
+                        f"(batch_size={self.data.batch_size} * pretrain_k_gaze={self.data.pretrain_k_gaze} * frame={self.time.frame})"
+                    )
+            return
         if self.model.use_trace:
             if self.model.backbone != "mingru":
                 raise ValueError("model.use_trace requires model.backbone='mingru'")
@@ -468,10 +571,6 @@ class SaccadeConf:
             raise ValueError(
                 f"measure.eval_clip_len ({self.measure.eval_clip_len}) must be >= "
                 f"data.static_steps ({self.data.static_steps}) when data.source == 'lsdir'"
-            )
-        if self.data.out_size % self.model.vae_patch != 0:
-            raise ValueError(
-                f"data.out_size ({self.data.out_size}) must divide model.vae_patch ({self.model.vae_patch})"
             )
         advance_dt = self.data.batch_size * self.data.chunk_size * self.time.frame
         for t in [*self.measure.ckpt_times, self.measure.duration]:

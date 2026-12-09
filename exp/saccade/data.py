@@ -682,6 +682,60 @@ class JpegPackReader:
         for idx in range(start_frame, self._n):
             yield self._decode_one(idx)
 
+    def read_frame(self, index: int) -> Tensor:
+        """Read a single frame ``index`` into a ``(3, H, W)`` uint8 CPU tensor."""
+        idx = int(index)
+        _validate_indices([idx], self._n)
+        return self._decode_one(idx)
+
+    def read_hwc_into(self, index: int, out_hwc: np.ndarray | Tensor) -> None:
+        """Decode frame ``index`` directly into HWC uint8 buffer ``out_hwc``.
+
+        ``out_hwc`` must be a writable CPU ``numpy.ndarray`` or ``torch.Tensor``
+        with shape ``(H, W, 3)`` and dtype ``uint8``. Avoids CHW transposition
+        and extra contiguous copies on CPU.
+        """
+        idx = int(index)
+        _validate_indices([idx], self._n)
+        _, h, w = self.shape
+        expected_shape = (h, w, 3)
+
+        if isinstance(out_hwc, Tensor):
+            if (
+                out_hwc.device.type != "cpu"
+                or out_hwc.dtype != torch.uint8
+                or tuple(out_hwc.shape) != expected_shape
+            ):
+                raise ValueError(
+                    f"expected uint8 CPU out_hwc of shape {expected_shape}, "
+                    f"got {out_hwc.dtype} {tuple(out_hwc.shape)} on {out_hwc.device}"
+                )
+            out_np = out_hwc.numpy()
+        elif isinstance(out_hwc, np.ndarray):
+            if out_hwc.dtype != np.uint8 or out_hwc.shape != expected_shape:
+                raise ValueError(
+                    f"expected uint8 out_hwc of shape {expected_shape}, "
+                    f"got {out_hwc.dtype} {out_hwc.shape}"
+                )
+            out_np = out_hwc
+        else:
+            raise TypeError(
+                "out_hwc must be a numpy.ndarray or torch.Tensor, "
+                f"got {type(out_hwc).__name__}"
+            )
+
+        start = int(self._offsets[idx])
+        end = int(self._offsets[idx + 1])
+        raw = self._pack[start:end].numpy()
+        with Image.open(io.BytesIO(raw)) as im:
+            rgb = im if im.mode == "RGB" else im.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.uint8)
+            if arr.shape != expected_shape:
+                raise ValueError(
+                    f"decoded frame {idx} has shape {arr.shape}, expected {expected_shape}"
+                )
+            np.copyto(out_np, arr)
+
     def read_slice(self, indices: Sequence[int]) -> Tensor:
         """Read ``indices`` into ``(len(indices), 3, H, W)`` uint8 CPU tensor."""
         _validate_indices(indices, self._n)

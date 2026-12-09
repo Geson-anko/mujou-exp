@@ -28,7 +28,7 @@
 - [μP と普通の VAE の上限](project_mup_and_iid_reference.md) — 2026-11-20、μP は今後も使う。V16 でストリームの最良のモデルを、ランダムな stack と BP で学び、上限の目安にする
 - [V17 の後は JEPA へ](project_v17_to_jepa.md) — 2026-11-22、VAE の検証は V17（480 万 stack で span 0.211）で締めくくり、次は JEPA。長い単一ストリームは c = 10 の chunk で回す
 - [JEPA の計画](project_jepa_plan.md) — 2026-11-23、V18 BP・i.i.d. → V19 ストリーム → V20 時間相関の SIGReg → V21 PC-ALM。バッファは FIFO、時間相関の SIGReg は Fable の調査で考案
-- [saccade 静止画 720p 完了と次段](project_saccade_static_next.md) — 2026-12-07〜08、DIV2K（`SpatialSlot` `0.5066`・`PC-ALM` `<= 0.0001`）と LSDIR スケーリング（ヒューリスティックなし `0.3698` / 最良 `0.3674`、`PA-Full` 天井 `0.338` に迫る）が完了。次は `PA` 天井突破・`PC-ALM` スケーリング・S4 へ
+- [saccade 静止画 720p 完了と次段](project_saccade_static_next.md) — 2026-12-07〜09、DIV2K・LSDIR スケーリング（`0.3698`）に続き、可変 `(r, R)` `VAE+PA` 専用事前学習と凍結転移が完了（凍結 `768×12` `0.3555 ± 0.0047`・`2.60×` 高速、凍結 `512×8` `0.3614 ± 0.0004`・`3.10×` 高速、NAS バンドル確定）。次は S4 能動視覚・`entry_conv` 改善へ
 
 ## feedback
 

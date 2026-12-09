@@ -41,6 +41,7 @@ from exp.saccade.pc_net import (
     bp_chunk_step,
     chunk_to_sample,
 )
+from exp.saccade.pretrain import load_pretrained_vae_pa
 from exp.saccade.runner import Schedule, every
 from exp.saccade.schema import SaccadeConf
 from exp.saccade.stream import BatchedStaticSaccadeStream, CausalSaccadeStream
@@ -198,11 +199,32 @@ class SaccadeBuilt:
                 query_seed=conf.seed + 1,
             )
         self.models: SaccadeModels = build_models(conf)
+        if resume is None and conf.model.init_vae_pa_from is not None:
+            load_pretrained_vae_pa(
+                conf.model.init_vae_pa_from,
+                vae=self.models.vae,
+                pa_encoder=self.models.pa_encoder,
+                pa_predictor=self.models.pa_predictor,
+                conf=conf,
+                map_location=self._dev,
+            )
+        if conf.model.freeze_vae_pa:
+            for mod in (
+                self.models.vae,
+                self.models.pa_encoder,
+                self.models.pa_predictor,
+            ):
+                if mod is not None:
+                    mod.eval()
+                    for p in mod.parameters():
+                        p.requires_grad_(False)
+        if self._dev.type == "cuda" and torch.are_deterministic_algorithms_enabled():
+            setattr(torch.utils.deterministic, "fill_uninitialized_memory", False)
         self._eval_set = ZurichEvalSet.from_conf(conf, ev_source)
 
         self._noise_gen = torch.Generator().manual_seed(conf.seed + NOISE_SEED)
         # Running sums for log(): [elbo, nll, kl, sq, pa_loss, wm_loss*n_valid, n_valid, chunks]
-        self._acc = torch.zeros(8, dtype=torch.float64)
+        self._acc = torch.zeros(8, dtype=torch.float64, device=self._dev)
         self._last_obs: Tensor | None = None
 
         self._net: SaccadePC | None = None
@@ -225,6 +247,8 @@ class SaccadeBuilt:
                 vae_tau=conf.optim.vae_tau,
                 pa_tau=conf.optim.pa_tau,
                 wm_tau=conf.optim.wm_tau,
+                vae_warmup_s=conf.optim.vae_warmup_s,
+                pa_warmup_s=conf.optim.pa_warmup_s,
                 tau_m=conf.optim.tau_m,
                 tau_v=conf.optim.tau_v,
                 eps=conf.optim.eps,
@@ -266,6 +290,8 @@ class SaccadeBuilt:
                 vae_tau=conf.optim.vae_tau,
                 pa_tau=conf.optim.pa_tau,
                 wm_tau=conf.optim.wm_tau,
+                vae_warmup_s=conf.optim.vae_warmup_s,
+                pa_warmup_s=conf.optim.pa_warmup_s,
                 tau_m=conf.optim.tau_m,
                 tau_v=conf.optim.tau_v,
                 eps=conf.optim.eps,
@@ -294,7 +320,7 @@ class SaccadeBuilt:
                 assert self.stream is not None
                 self.stream.load_state_dict(h["stream"])
             self._noise_gen.set_state(h["noise_gen"])
-            self._acc.copy_(h["acc"])
+            self._acc.copy_(h["acc"].to(device=self._dev, dtype=torch.float64))
             self._last_obs = h["last_obs"]
             if self._learner == "bp":
                 assert self._bp_state is not None
@@ -318,13 +344,17 @@ class SaccadeBuilt:
             raw = self.batch_stream.next_batch_raw(self._chunk_len)
             if self._gpu_frames_f is None:
                 self._gpu_frames_f = (
-                    raw.frames_u8.to(device=self._dev, dtype=torch.float32) / 255.0
+                    raw.frames_u8.to(device=self._dev, non_blocking=True)
+                    .float()
+                    .div_(255.0)
                 )
             elif bool(raw.frame_changed.any()):
                 changed = raw.frame_changed
                 self._gpu_frames_f[changed] = (
-                    raw.frames_u8[changed].to(device=self._dev, dtype=torch.float32)
-                    / 255.0
+                    raw.frames_u8[changed]
+                    .to(device=self._dev, non_blocking=True)
+                    .float()
+                    .div_(255.0)
                 )
             act_f = raw.action.to(device=self._dev, dtype=torch.float32)
             focus = action_to_focus(
@@ -339,23 +369,30 @@ class SaccadeBuilt:
                 decay_rate=None,
             )
             obs_u8 = (warped * 255.0).round().clamp(0, 255).to(torch.uint8).contiguous()
-            u = torch.rand(obs_u8.shape, generator=self._noise_gen, dtype=dt).to(
-                self._dev
-            )
-            eps = torch.randn(
-                (self._batch_size, self._chunk_len, vae_grid, vae_grid, vae_ch),
-                generator=self._noise_gen,
-                dtype=dt,
-            ).to(self._dev)
-            pa_hidden = (
-                draw_spatial_rect_masks(
-                    self._batch_size * self._chunk_len,
-                    grid=PA_GRID,
-                    gen=self._noise_gen,
+            if self.conf.model.freeze_vae_pa and self._learner == "bp":
+                # Frozen BP skips VAE ELBO and PA masked prediction; avoid generating
+                # unused 50M-element CPU noise and shipping it across PCIe every step.
+                u = torch.empty((0,), dtype=dt, device=self._dev)
+                eps = torch.empty((0,), dtype=dt, device=self._dev)
+                pa_hidden = torch.empty((0,), dtype=torch.bool, device=self._dev)
+            else:
+                u = torch.rand(obs_u8.shape, generator=self._noise_gen, dtype=dt).to(
+                    self._dev, non_blocking=True
                 )
-                .reshape(self._batch_size, self._chunk_len, PA_GRID * PA_GRID)
-                .to(self._dev)
-            )
+                eps = torch.randn(
+                    (self._batch_size, self._chunk_len, vae_grid, vae_grid, vae_ch),
+                    generator=self._noise_gen,
+                    dtype=dt,
+                ).to(self._dev, non_blocking=True)
+                pa_hidden = (
+                    draw_spatial_rect_masks(
+                        self._batch_size * self._chunk_len,
+                        grid=PA_GRID,
+                        gen=self._noise_gen,
+                    )
+                    .reshape(self._batch_size, self._chunk_len, PA_GRID * PA_GRID)
+                    .to(self._dev, non_blocking=True)
+                )
             mask = torch.ones(
                 (self._batch_size, self._chunk_len), dtype=torch.bool, device=self._dev
             )
@@ -364,23 +401,35 @@ class SaccadeBuilt:
                 "u": u,
                 "eps": eps,
                 "pa_hidden": pa_hidden,
-                "a": raw.action.to(device=self._dev, dtype=dt),
-                "reset": raw.reset.to(device=self._dev, dtype=torch.bool),
-                "seg_id": raw.seg_id.to(device=self._dev, dtype=torch.long),
-                "query_valid": raw.query_valid.to(device=self._dev, dtype=torch.bool),
-                "src_offset": raw.src_offset.to(device=self._dev, dtype=torch.long),
-                "tgt_offset": raw.tgt_offset.to(device=self._dev, dtype=torch.long),
-                "delta_t": raw.delta_t.to(device=self._dev, dtype=torch.long),
-                "target_action": raw.target_action.to(device=self._dev, dtype=dt),
+                "a": raw.action.to(device=self._dev, dtype=dt, non_blocking=True),
+                "reset": raw.reset.to(
+                    device=self._dev, dtype=torch.bool, non_blocking=True
+                ),
+                "seg_id": raw.seg_id.to(
+                    device=self._dev, dtype=torch.long, non_blocking=True
+                ),
+                "query_valid": raw.query_valid.to(
+                    device=self._dev, dtype=torch.bool, non_blocking=True
+                ),
+                "src_offset": raw.src_offset.to(
+                    device=self._dev, dtype=torch.long, non_blocking=True
+                ),
+                "tgt_offset": raw.tgt_offset.to(
+                    device=self._dev, dtype=torch.long, non_blocking=True
+                ),
+                "delta_t": raw.delta_t.to(
+                    device=self._dev, dtype=torch.long, non_blocking=True
+                ),
+                "target_action": raw.target_action.to(
+                    device=self._dev, dtype=dt, non_blocking=True
+                ),
                 "mask": mask,
             }
             if self._chunk_len >= 8:
-                self._last_obs = obs_u8[0, -8:].detach().cpu().clone()
+                self._last_obs = obs_u8[0, -8:].detach()
             else:
                 flat_obs = obs_u8.reshape(-1, 3, out_sz, out_sz)
-                self._last_obs = (
-                    flat_obs[-min(8, len(flat_obs)) :].detach().cpu().clone()
-                )
+                self._last_obs = flat_obs[-min(8, len(flat_obs)) :].detach()
             if self._learner == "pc-alm":
                 sample = {k: v[0] for k, v in sample.items()}
         else:
@@ -430,6 +479,7 @@ class SaccadeBuilt:
                     1.0,
                 ],
                 dtype=torch.float64,
+                device=self._dev,
             )
         else:
             assert self._bp_state is not None
@@ -447,20 +497,24 @@ class SaccadeBuilt:
                 precision=self._precision,
                 glimpse_micro_batch=self._glimpse_micro_batch,
             )
-            n_val = float(out["n_valid"])
-            self._acc += torch.tensor(
-                [
-                    float(out["elbo"]),
-                    float(out["nll"]),
-                    float(out["kl"]),
-                    float(out["sq"]),
-                    float(out["pa_loss"]),
-                    float(out["wm_loss"]) * n_val,
-                    n_val,
-                    1.0,
-                ],
-                dtype=torch.float64,
+            n_val_t = out["n_valid"].detach().to(device=self._dev, dtype=torch.float64)
+            self._acc[0] += (
+                out["elbo"].detach().to(device=self._dev, dtype=torch.float64)
             )
+            self._acc[1] += (
+                out["nll"].detach().to(device=self._dev, dtype=torch.float64)
+            )
+            self._acc[2] += out["kl"].detach().to(device=self._dev, dtype=torch.float64)
+            self._acc[3] += out["sq"].detach().to(device=self._dev, dtype=torch.float64)
+            self._acc[4] += (
+                out["pa_loss"].detach().to(device=self._dev, dtype=torch.float64)
+            )
+            self._acc[5] += (
+                out["wm_loss"].detach().to(device=self._dev, dtype=torch.float64)
+                * n_val_t
+            )
+            self._acc[6] += n_val_t
+            self._acc[7] += 1.0
 
     def log(self) -> dict[str, float | None]:
         elbo, nll, kl, sq, pa_loss, wm_sum, n_val, chunks = self._acc.tolist()
@@ -508,13 +562,20 @@ class SaccadeBuilt:
         if self._last_obs is None:
             return
         out.mkdir(parents=True, exist_ok=True)
-        write_png(out / "recon.png", vae_picture(self.models.vae, self._last_obs))
+        write_png(
+            out / "recon.png",
+            vae_picture(self.models.vae, self._last_obs.detach().cpu()),
+        )
 
     def resume_state(self) -> tuple[Mapping[str, Any], dict[str, Any]]:
         host: dict[str, Any] = {
             "noise_gen": self._noise_gen.get_state(),
-            "acc": self._acc.clone(),
-            "last_obs": None if self._last_obs is None else self._last_obs.clone(),
+            "acc": self._acc.detach().cpu().clone(),
+            "last_obs": (
+                None
+                if self._last_obs is None
+                else self._last_obs.detach().cpu().clone()
+            ),
         }
         if self._batched:
             assert self.batch_stream is not None

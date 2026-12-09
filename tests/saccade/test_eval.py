@@ -13,7 +13,12 @@ from exp.lib.metrics import effective_rank
 from exp.lib.png import read_png
 from exp.lib.video_io import U8Writer
 from exp.saccade.compose import compose, to_dict
-from exp.saccade.data import DATA_ENV, SyntheticVideoSource, U8FrameSource
+from exp.saccade.data import (
+    DATA_ENV,
+    SyntheticVideoSource,
+    U8FrameSource,
+    open_video_source,
+)
 from exp.saccade.eval import (
     GlimpseDecoder,
     SceneDecoder,
@@ -21,6 +26,9 @@ from exp.saccade.eval import (
     ZurichEvalSet,
     _collect_posthoc_samples,
     _eval_scene_decoder,
+    _extract_oracle_features,
+    _fit_eval_matrix_ridge,
+    _fit_scene_ridge_dual,
     _open_sources_for_eval,
     _run_wm_sequences,
     _safe_effective_rank,
@@ -32,13 +40,17 @@ from exp.saccade.eval import (
     build_s1_eval_set,
     build_s2_eval_set,
     evaluate_checkpoint,
+    evaluate_pretrain_pa,
     evaluate_scene_decoder_oracle,
     fit_glimpse_decoder,
     fit_scene_decoder,
     fit_scene_ridge,
     fit_tokenwise_ridge,
     main as eval_main,
+    posthoc_run,
 )
+from exp.saccade.pa import encode_full
+from exp.saccade.vae import merge
 from exp.saccade.world_model import CausalWindowViT
 
 
@@ -1167,3 +1179,466 @@ class TestFixedTargetRidgeAndDecoders:
 
         with pytest.raises(ValueError, match="chunk_size"):
             _run_wm_sequences(vit, e_seq, a_seq, chunk_size=0)
+
+
+class TestPretrainEvalAndDualRidgeAndMultiscale:
+    def test_oracle_mode_pa_raw_returns_uncompressed_pa_features(
+        self, tmp_path: Path
+    ) -> None:
+        conf = compose(
+            [
+                "+experiment=tiny",
+                "measure.posthoc_train_clips=12",
+                "measure.posthoc_eval_clips=4",
+                "measure.posthoc_steps=6",
+                "measure.posthoc_batch=4",
+            ]
+        )
+        models = build_models(conf)
+        assert models.pa_encoder is not None
+        tr_src = [SyntheticVideoSource(12, height=128, width=128, seed=1)]
+        ev_src = SyntheticVideoSource(4, height=128, width=128, seed=2)
+
+        res_pa = evaluate_scene_decoder_oracle(
+            tr_src,
+            ev_src,
+            conf,
+            models=models,
+            oracle_mode="pa",
+            device="cpu",
+        )
+        res_raw = evaluate_scene_decoder_oracle(
+            tr_src,
+            ev_src,
+            conf,
+            models=models,
+            oracle_mode="pa_raw",
+            device="cpu",
+            out_dir=tmp_path / "oracle_pa_raw",
+        )
+        assert res_pa["oracle_feat_dim"] == conf.model.wm_entry_channels * 16
+        assert res_raw["oracle_mode"] == "pa_raw"
+        assert res_raw["oracle_feat_dim"] == 64 * conf.model.pa_width
+        assert math.isfinite(res_raw["oracle_scene_val_rel"])
+        assert math.isfinite(res_raw["oracle_scene_lin_val_rel"])
+        assert (tmp_path / "oracle_pa_raw" / "oracle_summary.json").is_file()
+
+        # Verify _extract_oracle_features(..., oracle_mode="pa_raw") matches encode_full directly.
+        frames_u8 = tr_src[0].read_slice([0, 1, 2, 3])
+        feats = _extract_oracle_features(
+            frames_u8,
+            vae=models.vae,
+            pa_encoder=models.pa_encoder,
+            world_model=models.world_model,
+            oracle_mode="pa_raw",
+            precision="fp32",
+        )
+        with torch.no_grad():
+            mu, _ = models.vae.posterior(frames_u8)
+            expected = encode_full(
+                models.pa_encoder, merge(mu), precision="fp32"
+            ).flatten(1)
+        assert torch.equal(feats, expected.cpu())
+
+        # CLI --oracle --oracle-mode pa_raw without run_dir
+        cli_out = tmp_path / "cli_pa_raw"
+        eval_main(
+            [
+                "--oracle",
+                "--oracle-mode",
+                "pa_raw",
+                "--source",
+                "synthetic",
+                "--train-clips",
+                "12",
+                "--eval-clips",
+                "4",
+                "--steps",
+                "4",
+                "--fit-batch",
+                "4",
+                "--out",
+                str(cli_out),
+            ]
+        )
+        cli_summary = json.loads((cli_out / "oracle_summary.json").read_text())
+        assert cli_summary["oracle_mode"] == "pa_raw"
+        # Default oracle conf uses default ModelConf.pa_width (384).
+        assert cli_summary["oracle_feat_dim"] == 64 * 384
+
+    def test_dual_ridge_matches_primal_to_machine_precision_and_handles_d_gt_n(
+        self,
+    ) -> None:
+        gen = torch.Generator().manual_seed(314)
+        n_clips, n_depths, d_in, side = 15, 2, 14, 8
+        n_samples = n_clips * n_depths
+        p_out = 3 * side * side
+
+        x = torch.randn((n_samples, d_in), generator=gen, dtype=torch.float64)
+        w_true = torch.randn((d_in, p_out), generator=gen, dtype=torch.float64) * 0.08
+        clip_ids = torch.arange(n_clips, dtype=torch.long).repeat_interleave(n_depths)
+        y_base = torch.sigmoid(
+            x.reshape(n_clips, n_depths, d_in)[:, 0] @ w_true
+        ).reshape(n_clips, 3, side, side)
+        y_u8 = (y_base * 255.0).round().clamp(0, 255).to(torch.uint8)
+        x = x + 0.3 * torch.randn((n_samples, d_in), generator=gen, dtype=torch.float64)
+
+        alphas = (1e-3, 1e-1, 1.0, 10.0, 100.0)
+        val_frac = 0.2
+        tr_clips, va_clips = _split_clip_ids(n_clips, val_frac=val_frac)
+        assert va_clips is not None
+        is_tr = torch.zeros(n_clips, dtype=torch.bool)
+        is_tr[tr_clips] = True
+        tr_mask = is_tr[clip_ids]
+        va_mask = ~tr_mask
+        assert int(tr_mask.sum()) > d_in  # ensures fit_scene_ridge runs Primal path
+
+        primal = fit_scene_ridge(
+            x,
+            y_u8,
+            alphas=alphas,
+            val_frac=val_frac,
+            clip_ids=clip_ids,
+            out_size=side,
+            chunk_size=7,
+            device="cpu",
+        )
+        dual = _fit_scene_ridge_dual(
+            x,
+            y_u8,
+            clip_ids,
+            tr_mask,
+            va_mask,
+            va_clips,
+            alphas=alphas,
+            out_size=side,
+            chunk_size=7,
+            device=torch.device("cpu"),
+        )
+        assert dual.alpha == primal.alpha
+        assert primal.val_rel_internal is not None
+        assert dual.val_rel_internal is not None
+        assert dual.val_rel_internal == pytest.approx(
+            primal.val_rel_internal, abs=1e-10
+        )
+        assert torch.allclose(dual.mean, primal.mean, atol=1e-10, rtol=0.0)
+        assert torch.allclose(dual.std, primal.std, atol=1e-10, rtol=0.0)
+        assert torch.allclose(dual.weight, primal.weight, atol=1e-10, rtol=0.0)
+
+        x_te = torch.randn((6, d_in), generator=gen, dtype=torch.float64)
+        assert torch.allclose(
+            dual.predict(x_te), primal.predict(x_te), atol=1e-10, rtol=0.0
+        )
+
+        # Also verify _fit_eval_matrix_ridge Primal vs Dual parity when D <= N vs D > N.
+        err_primal = _fit_eval_matrix_ridge(
+            x[:12, :4],
+            x[:12, :2],
+            x[12:, :4],
+            x[12:, :2],
+            alphas=alphas,
+            device=torch.device("cpu"),
+        )
+        assert math.isfinite(err_primal)
+
+        # D > N (D=2048, N=16) automatically routes through Dual path cleanly and
+        # satisfies the exact Primal normal equation optimality condition.
+        d_high, n_high, side_hi = 2048, 16, 4
+        x_hi = torch.randn((n_high, d_high), generator=gen, dtype=torch.float64)
+        y_hi_u8 = torch.randint(
+            0, 256, (n_high, 3, side_hi, side_hi), generator=gen, dtype=torch.uint8
+        )
+        ridge_hi = fit_scene_ridge(
+            x_hi,
+            y_hi_u8,
+            alphas=(1e-2, 1.0, 100.0),
+            val_frac=0.25,
+            out_size=side_hi,
+            chunk_size=5,
+            device="cpu",
+        )
+        assert ridge_hi.weight.shape == (d_high + 1, 3 * side_hi * side_hi)
+        assert ridge_hi.val_rel_internal is not None and math.isfinite(
+            ridge_hi.val_rel_internal
+        )
+        pred_hi = ridge_hi.predict(x_hi[:4])
+        assert pred_hi.shape == (4, 3, side_hi, side_hi)
+        assert torch.isfinite(pred_hi).all()
+
+        # Verify exact Ridge stationarity: Z^T (Z W_z + 1 b^T - Y) + lambda W_z = 0
+        # and 1^T (Z W_z + 1 b^T - Y) + eps_0 b^T = 0.
+        z_hi = (x_hi - ridge_hi.mean) / ridge_hi.std
+        w_z = ridge_hi.weight[:-1]
+        b_t = ridge_hi.weight[-1:]
+        y_hi = (y_hi_u8.double() / 255.0).reshape(n_high, -1)
+        resid = z_hi @ w_z + b_t - y_hi
+        lam = ridge_hi.alpha * n_high
+        grad_w = z_hi.T @ resid + lam * w_z
+        grad_b = resid.sum(dim=0, keepdim=True) + 1e-12 * b_t
+        assert float(grad_w.abs().max()) < 1e-9
+        assert float(grad_b.abs().max()) < 1e-9
+
+    def test_oracle_cli_valid_split_div2k_train_never_opens_valid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Build lsdir dataset WITH ONLY train and div2k_train (no valid/ split at all).
+        data_root = tmp_path / "data"
+        ds_dir = data_root / "lsdir-720p-iso"
+        gen = torch.Generator().manual_seed(77)
+        for split, n_f in (("train", 12), ("div2k_train", 4)):
+            with U8Writer(ds_dir / split, (3, 128, 128)) as w:
+                for _ in range(n_f):
+                    w.append(
+                        torch.randint(
+                            0, 256, (3, 128, 128), generator=gen, dtype=torch.uint8
+                        )
+                    )
+        (ds_dir / "index.json").write_text(
+            json.dumps(
+                {
+                    "format": "lsdir",
+                    "videos": {
+                        "train": {"format": "u8", "frames": 12},
+                        "div2k_train": {"format": "u8", "frames": 4},
+                    },
+                }
+            )
+        )
+        monkeypatch.setenv(DATA_ENV, str(data_root))
+
+        # run_dir/config.yaml explicitly specifies valid_split: valid (which does not exist!).
+        conf = compose(
+            [
+                "+experiment=tiny",
+                "data.source=lsdir",
+                "data.lsdir.data_version=lsdir-720p-iso",
+                "data.lsdir.train_split=train",
+                "data.lsdir.valid_split=valid",
+                "data.static_steps=4",
+                "data.src_width=128",
+                "data.src_height=128",
+                "data.retention_radius=16.0",
+                "data.cutoff_radius=90.0",
+                "measure.eval_clip_len=4",
+                "measure.posthoc_train_clips=12",
+                "measure.posthoc_eval_clips=4",
+                "measure.posthoc_steps=4",
+                "measure.posthoc_batch=4",
+            ]
+        )
+        run_dir = tmp_path / "run_with_valid_cfg"
+        run_dir.mkdir()
+        (run_dir / "config.yaml").write_text(json.dumps(to_dict(conf)))
+
+        # Without --valid-split override, opening valid/ must fail.
+        with pytest.raises((FileNotFoundError, KeyError, ValueError)):
+            eval_main(
+                [str(run_dir), "--oracle", "--out", str(tmp_path / "should_fail")]
+            )
+
+        # With --valid-split div2k_train, valid/ is never opened and oracle succeeds.
+        out_dir = tmp_path / "oracle_div2k_train"
+        ret = eval_main(
+            [
+                str(run_dir),
+                "--oracle",
+                "--oracle-mode",
+                "pa_raw",
+                "--valid-split",
+                "div2k_train",
+                "--out",
+                str(out_dir),
+            ]
+        )
+        assert ret == out_dir
+        summary = json.loads((out_dir / "oracle_summary.json").read_text())
+        assert summary["oracle_mode"] == "pa_raw"
+        assert summary["oracle_feat_dim"] == 64 * conf.model.pa_width
+        assert summary["oracle_n_eval"] == 4
+
+    @pytest.mark.parametrize("pa_mask_mode", ["single", "multi_block"])
+    def test_evaluate_pretrain_pa_metrics_multiscale_and_pngs_without_valid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pa_mask_mode: str
+    ) -> None:
+        # Prepare lsdir dataset with only div2k_train (no valid/ directory).
+        data_root = tmp_path / "data"
+        ds_dir = data_root / "lsdir-720p-pre"
+        gen = torch.Generator().manual_seed(55)
+        with U8Writer(ds_dir / "div2k_train", (3, 180, 320)) as w:
+            for _ in range(12):
+                w.append(
+                    torch.randint(
+                        0, 256, (3, 180, 320), generator=gen, dtype=torch.uint8
+                    )
+                )
+        (ds_dir / "index.json").write_text(
+            json.dumps(
+                {
+                    "format": "lsdir",
+                    "videos": {"div2k_train": {"format": "u8", "frames": 12}},
+                }
+            )
+        )
+        monkeypatch.setenv(DATA_ENV, str(data_root))
+
+        conf = compose(
+            [
+                "+experiment=tiny",
+                "data.source=lsdir",
+                "data.lsdir.data_version=lsdir-720p-pre",
+                "data.lsdir.valid_split=div2k_train",
+                "data.src_width=320",
+                "data.src_height=180",
+                "data.out_size=128",
+                "measure.eval_clip_len=4",
+            ]
+        )
+        models = build_models(conf)
+        assert models.pa_encoder is not None and models.pa_predictor is not None
+        ev_src = open_video_source(ds_dir, "div2k_train")
+        out_dir = tmp_path / f"pretrain_eval_{pa_mask_mode}"
+        scales = ((64.0, 200.0), (32.0, 720.0), (12.0, 1200.0))
+
+        row = evaluate_pretrain_pa(
+            conf,
+            vae=models.vae,
+            pa_encoder=models.pa_encoder,
+            pa_predictor=models.pa_predictor,
+            eval_source=ev_src,
+            n_eval_images=4,
+            n_fit_images=8,
+            pa_mask_mode=pa_mask_mode,
+            scales=scales,
+            out_dir=out_dir,
+        )
+
+        expected_keys = [
+            "pa_val_rel",
+            "vae_val_rel",
+            "pa_rank",
+            "vae_mse",
+            "used",
+            "log_sigma",
+            "hemi_vae_rel",
+            "hemi_vae_lr_rel",
+            "hemi_vae_tb_rel",
+            "hemi_inith_vae_rel",
+            "hemi_inith_lr_rel",
+            "hemi_inith_tb_rel",
+            "hemi_pa_rel",
+            "hemi_lr_rel",
+            "hemi_tb_rel",
+            "pa_hemi_pred_rel",
+        ]
+        for r_val, big_r_val in scales:
+            tag = f"r{int(r_val)}_R{int(big_r_val)}"
+            expected_keys.extend(
+                [
+                    f"vae_val_rel_{tag}",
+                    f"pa_val_rel_{tag}",
+                    f"pa_rank_{tag}",
+                ]
+            )
+        for k in expected_keys:
+            assert k in row, f"missing key {k}"
+            assert math.isfinite(row[k]), f"non-finite {k}: {row[k]}"
+        assert row["pa_val_rel"] == pytest.approx(row["pa_val_rel_r32_R720"])
+        assert row["vae_val_rel"] == pytest.approx(row["vae_val_rel_r32_R720"])
+        assert row["hemi_pa_rel"] == pytest.approx(
+            0.5 * (row["hemi_lr_rel"] + row["hemi_tb_rel"])
+        )
+
+        ms_png = read_png(out_dir / "pretrain_multiscale.png")
+        hf_png = read_png(out_dir / "pretrain_hemifield.png")
+        assert ms_png.ndim == 3 and ms_png.shape[2] == 3
+        assert hf_png.ndim == 3 and hf_png.shape[2] == 3
+        # 3 scales -> 6 rows (true, recon per scale); hemifield -> 4 rows
+        assert ms_png.shape[0] == 6 * (128 + 2)
+        assert hf_png.shape[0] == 4 * (128 + 2)
+
+        with pytest.raises(ValueError, match="pa_mask_mode"):
+            evaluate_pretrain_pa(
+                conf,
+                vae=models.vae,
+                pa_encoder=models.pa_encoder,
+                pa_predictor=models.pa_predictor,
+                eval_source=ev_src,
+                pa_mask_mode="bogus",
+            )
+
+    def test_posthoc_run_rejects_pretrain_config_and_eval_scales_records_per_scale(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. posthoc_run must reject program == "pretrain_vae_pa".
+        pre_conf = compose(
+            [
+                "+experiment=pretrain_vae_pa",
+                "data.source=synthetic",
+                "data.src_width=256",
+                "data.src_height=256",
+                "model.compile_model=false",
+                "model.precision=fp32",
+                "measure.duration=51.2",
+                "measure.every=51.2",
+                "measure.ckpt_every=51.2",
+            ]
+        )
+        pre_dir = tmp_path / "pretrain_run"
+        pre_dir.mkdir()
+        (pre_dir / "config.yaml").write_text(json.dumps(to_dict(pre_conf)))
+        with pytest.raises(ValueError, match="pretrain_vae_pa"):
+            posthoc_run(pre_dir)
+
+        # 2. --eval-scales records per-scale downstream metrics.
+        conf = compose(
+            [
+                "+experiment=tiny",
+                "data.retention_radius=32.0",
+                "data.cutoff_radius=720.0",
+                "measure.posthoc_train_clips=6",
+                "measure.posthoc_eval_clips=2",
+                "measure.posthoc_steps=4",
+                "measure.posthoc_batch=4",
+            ]
+        )
+        models = build_models(conf)
+        run_dir = tmp_path / "saccade_run"
+        run_dir.mkdir()
+        (run_dir / "config.yaml").write_text(json.dumps(to_dict(conf)))
+        ckpt.save_eval(
+            run_dir,
+            program="saccade",
+            group="g0",
+            t=0.0,
+            frame=0,
+            modules=models.modules(),
+        )
+        out = eval_main(
+            [
+                str(run_dir),
+                "--eval-scales",
+                "12:120,32:720",
+                "--fit-steps",
+                "4",
+                "--fit-batch",
+                "4",
+            ]
+        )
+        rows = [
+            json.loads(line) for line in (out / "evals.jsonl").read_text().splitlines()
+        ]
+        assert len(rows) == 1
+        r = rows[0]
+        for tag in ("r12_R120", "r32_R720"):
+            for prefix in (
+                "val_rel",
+                "fixed_val_rel",
+                "scene_val_rel",
+                "scene_lin_val_rel",
+                "pa_val_rel",
+            ):
+                key = f"{prefix}_{tag}"
+                assert key in r and math.isfinite(r[key]), f"missing/non-finite {key}"
+        assert r["val_rel_r32_R720"] == pytest.approx(r["val_rel"])
+        assert r["scene_val_rel_r32_R720"] == pytest.approx(r["scene_val_rel"])
+        assert r["val_rel_r12_R120"] != pytest.approx(r["val_rel_r32_R720"])
