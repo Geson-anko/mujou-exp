@@ -1,7 +1,22 @@
+import subprocess
+import sys
+
 import pytest
 import torch
 
-from exp.lib.mingru import MinGRU, MinGRUStack, MinGRUTrace, ResidualMinGRU
+from exp.lib.mingru import (
+    MinGRU,
+    MinGRUStack,
+    MinGRUTrace,
+    ResidualMinGRU,
+    _flatten_seq,
+    _flatten_state,
+    _LinearScan,
+    _op_scan_bwd,
+    _triton_available,
+    linear_scan,
+    triton_scan,
+)
 
 
 def _bptt(cell: MinGRU, xs: torch.Tensor, deltas: torch.Tensor) -> list[torch.Tensor]:
@@ -189,3 +204,289 @@ class TestMinGRUStack:
     def test_no_layer_is_an_error(self):
         with pytest.raises(ValueError, match="at least 1 layer"):
             MinGRUStack(3, 5, 0)
+
+
+def _reference_linear_scan(
+    a: torch.Tensor, b: torch.Tensor, s0: torch.Tensor
+) -> torch.Tensor:
+    """Naive step-by-step recurrence s_t = a_t * s_{t-1} + b_t over axis -2."""
+    out = []
+    s = s0
+    for t in range(a.shape[-2]):
+        s = a[..., t, :] * s + b[..., t, :]
+        out.append(s)
+    return torch.stack(out, dim=-2)
+
+
+class TestLinearScanEdgeAndStrided:
+    @pytest.mark.parametrize("batch", [(), (3,), (2, 3)], ids=["one", "b", "bb"])
+    def test_t_zero_boundary_forward_and_backward(self, batch: tuple[int, ...]):
+        d = 5
+        a = torch.randn(*batch, 0, d, dtype=torch.float64, requires_grad=True)
+        b = torch.randn(*batch, 0, d, dtype=torch.float64, requires_grad=True)
+        s0 = torch.randn(*batch, d, dtype=torch.float64, requires_grad=True)
+
+        out = linear_scan(a, b, s0)
+        assert out.shape == (*batch, 0, d)
+        assert out.dtype == torch.float64
+        assert out.requires_grad
+        assert out.grad_fn is not None
+
+        ga, gb, gs0 = torch.autograd.grad(out.sum(), [a, b, s0])
+        assert ga.shape == a.shape
+        assert gb.shape == b.shape
+        assert gs0.shape == s0.shape
+        assert torch.equal(gs0, torch.zeros_like(s0))
+
+        stack = MinGRUStack(4, d, layers=2).double()
+        x_empty = torch.randn(*batch, 0, 4, dtype=torch.float64, requires_grad=True)
+        y_empty = stack.scan(x_empty)
+        assert y_empty.shape == (*batch, 0, d)
+        assert y_empty.grad_fn is not None
+        (gx,) = torch.autograd.grad(y_empty.sum(), [x_empty])
+        assert gx.shape == x_empty.shape
+
+    def test_flatten_seq_and_state_leading_dims_and_non_contiguous(self):
+        # 0D batch -> unsqueeze(0)
+        x0 = torch.randn(4, 5)
+        s0 = torch.randn(5)
+        assert torch.equal(_flatten_seq(x0), x0.unsqueeze(0))
+        assert torch.equal(_flatten_state(s0), s0.unsqueeze(0))
+
+        # 1D batch -> identity
+        x1 = torch.randn(3, 4, 5)
+        s1 = torch.randn(3, 5)
+        assert _flatten_seq(x1) is x1
+        assert _flatten_state(s1) is s1
+
+        # Multi-dim contiguous -> exact flattened view
+        x2 = torch.randn(2, 3, 4, 5)
+        s2 = torch.randn(2, 3, 5)
+        assert torch.equal(_flatten_seq(x2), x2.reshape(6, 4, 5))
+        assert torch.equal(_flatten_state(s2), s2.reshape(6, 5))
+
+        # Multi-dim non-contiguous (view fails, reshape fallback succeeds)
+        x_nc = torch.randn(3, 2, 4, 5).permute(1, 0, 2, 3)
+        s_nc = torch.randn(3, 2, 5).permute(1, 0, 2)
+        assert not x_nc.is_contiguous()
+        assert not s_nc.is_contiguous()
+        assert torch.equal(_flatten_seq(x_nc), x_nc.reshape(6, 4, 5))
+        assert torch.equal(_flatten_state(s_nc), s_nc.reshape(6, 5))
+
+    @pytest.mark.parametrize("kind", ["transposed", "sliced", "multidim_permuted"])
+    def test_non_contiguous_strided_float64_parity(self, kind: str):
+        torch.manual_seed(17)
+        if kind == "transposed":
+            # Shape (3, 7, 5) via (T, B, D).transpose(0, 1)
+            a_base = torch.sigmoid(
+                torch.randn(7, 3, 5, dtype=torch.float64)
+            ).requires_grad_(True)
+            b_base = torch.randn(7, 3, 5, dtype=torch.float64, requires_grad=True)
+            s_base = torch.randn(5, 3, dtype=torch.float64, requires_grad=True)
+            a = a_base.transpose(0, 1)
+            b = b_base.transpose(0, 1)
+            s0 = s_base.transpose(0, 1)
+            w = torch.randn(3, 7, 5, dtype=torch.float64)
+        elif kind == "sliced":
+            a_base = torch.sigmoid(
+                torch.randn(4, 14, 10, dtype=torch.float64)
+            ).requires_grad_(True)
+            b_base = torch.randn(4, 14, 10, dtype=torch.float64, requires_grad=True)
+            s_base = torch.randn(4, 10, dtype=torch.float64, requires_grad=True)
+            a = a_base[::2, 1::2, ::2]
+            b = b_base[1::2, ::2, 1::2]
+            s0 = s_base[::2, ::2]
+            w = torch.randn(2, 7, 5, dtype=torch.float64)
+        else:
+            a_base = torch.sigmoid(
+                torch.randn(3, 2, 6, 5, dtype=torch.float64)
+            ).requires_grad_(True)
+            b_base = torch.randn(3, 2, 6, 5, dtype=torch.float64, requires_grad=True)
+            s_base = torch.randn(3, 2, 5, dtype=torch.float64, requires_grad=True)
+            a = a_base.permute(1, 0, 2, 3)
+            b = b_base.permute(1, 0, 2, 3)
+            s0 = s_base.permute(1, 0, 2)
+            w = torch.randn(2, 3, 6, 5, dtype=torch.float64)
+
+        assert not a.is_contiguous()
+        assert not b.is_contiguous()
+        assert not s0.is_contiguous()
+
+        got = linear_scan(a, b, s0)
+        want = _reference_linear_scan(a, b, s0)
+        torch.testing.assert_close(got, want, rtol=0, atol=1e-12)
+
+        g_got = torch.autograd.grad((got * w).sum(), [a_base, b_base, s_base])
+        g_want = torch.autograd.grad((want * w).sum(), [a_base, b_base, s_base])
+        for gg, gw in zip(g_got, g_want, strict=True):
+            torch.testing.assert_close(gg, gw, rtol=0, atol=1e-12)
+
+    def test_import_keeps_dynamo_and_triton_unloaded_in_subprocess(self):
+        code = "\n".join(
+            [
+                "import sys, torch",
+                "from exp.lib.provenance import assert_free_threaded",
+                "import exp.lib.mingru as mg",
+                "a = torch.full((2, 4, 3), 0.5)",
+                "b = torch.ones((2, 4, 3))",
+                "s0 = torch.zeros((2, 3))",
+                "y = mg.linear_scan(a, b, s0)",
+                "assert y.shape == (2, 4, 3)",
+                "assert 'torch._dynamo' not in sys.modules, 'torch._dynamo loaded'",
+                "assert 'triton' not in sys.modules, 'triton loaded'",
+                "assert_free_threaded('mingru_import')",
+            ]
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"stderr: {res.stderr}\nstdout: {res.stdout}"
+
+    def test_triton_scan_context_manager_and_empty_bwd_zero_gs0(self):
+        a = torch.sigmoid(torch.randn(2, 4, 5))
+        b = torch.randn(2, 4, 5)
+        s0 = torch.randn(2, 5)
+        with triton_scan(False):
+            y_off = linear_scan(a, b, s0)
+            with triton_scan(True):
+                y_nested = linear_scan(a, b, s0)
+        torch.testing.assert_close(y_off, y_nested)
+
+        # Direct custom_op backward with T == 0 must zero-initialize gs0.
+        a0 = torch.empty(2, 0, 5)
+        o0 = torch.empty(2, 0, 5)
+        s0_z = torch.randn(2, 5)
+        g0 = torch.empty(2, 0, 5)
+        ga, gb, gs0 = _op_scan_bwd(a0, o0, s0_z, g0)
+        assert ga.shape == (2, 0, 5)
+        assert gb.shape == (2, 0, 5)
+        assert torch.equal(gs0, torch.zeros_like(s0_z))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+class TestLinearScanCudaTriton:
+    @pytest.mark.parametrize(
+        "dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+    )
+    def test_triton_parity_vs_linear_scan_oracle(self, dtype: torch.dtype):
+        if not _triton_available():
+            pytest.skip("Triton not available")
+        torch.manual_seed(23)
+        dev = torch.device("cuda")
+        a = (
+            torch.sigmoid(torch.randn(3, 17, 300, device=dev, dtype=dtype))
+            .detach()
+            .requires_grad_(True)
+        )
+        b = torch.randn(3, 17, 300, device=dev, dtype=dtype, requires_grad=True)
+        s0 = torch.randn(3, 300, device=dev, dtype=dtype, requires_grad=True)
+        w = torch.randn(3, 17, 300, device=dev, dtype=dtype)
+
+        got = linear_scan(a, b, s0)
+
+        a_ref = a.detach().clone().requires_grad_(True)
+        b_ref = b.detach().clone().requires_grad_(True)
+        s0_ref = s0.detach().clone().requires_grad_(True)
+        want = _LinearScan.apply(
+            a_ref.movedim(-2, 0).contiguous(),
+            b_ref.movedim(-2, 0).contiguous(),
+            s0_ref,
+        ).movedim(0, -2)
+
+        tol = 1e-5 if dtype == torch.float32 else 2e-2
+        torch.testing.assert_close(got, want, rtol=tol, atol=tol)
+
+        g_got = torch.autograd.grad((got * w).sum(), [a, b, s0])
+        g_want = torch.autograd.grad((want * w).sum(), [a_ref, b_ref, s0_ref])
+        for gg, gw in zip(g_got, g_want, strict=True):
+            torch.testing.assert_close(gg, gw, rtol=tol, atol=tol)
+
+    def test_triton_non_contiguous_strided_fp32_parity(self):
+        if not _triton_available():
+            pytest.skip("Triton not available")
+        torch.manual_seed(29)
+        dev = torch.device("cuda")
+        a_base = (
+            torch.sigmoid(torch.randn(15, 6, 128, device=dev, dtype=torch.float32))
+            .detach()
+            .requires_grad_(True)
+        )
+        b_base = torch.randn(
+            15, 6, 128, device=dev, dtype=torch.float32, requires_grad=True
+        )
+        s_base = torch.randn(
+            128, 6, device=dev, dtype=torch.float32, requires_grad=True
+        )
+
+        a = a_base[::2, 1::2, ::2].transpose(0, 1)
+        b = b_base[::2, ::2, 1::2].transpose(0, 1)
+        s0 = s_base[::2, ::2].transpose(0, 1)
+        assert not a.is_contiguous()
+        assert not b.is_contiguous()
+        assert not s0.is_contiguous()
+
+        got = linear_scan(a, b, s0)
+        want = _LinearScan.apply(
+            a.detach().movedim(-2, 0).contiguous(),
+            b.detach().movedim(-2, 0).contiguous(),
+            s0.detach().contiguous(),
+        ).movedim(0, -2)
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+        w = torch.randn_like(got)
+        a_ref = a.detach().clone().requires_grad_(True)
+        b_ref = b.detach().clone().requires_grad_(True)
+        s0_ref = s0.detach().clone().requires_grad_(True)
+        want_grad_out = _LinearScan.apply(
+            a_ref.movedim(-2, 0).contiguous(),
+            b_ref.movedim(-2, 0).contiguous(),
+            s0_ref.contiguous(),
+        ).movedim(0, -2)
+        g_got = torch.autograd.grad((got * w).sum(), [a_base, b_base, s_base])
+        ga_r, gb_r, gs0_r = torch.autograd.grad(
+            (want_grad_out * w).sum(), [a_ref, b_ref, s0_ref]
+        )
+        # Compare gradients on the active strided slices
+        torch.testing.assert_close(
+            g_got[0][::2, 1::2, ::2].transpose(0, 1), ga_r, rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            g_got[1][::2, ::2, 1::2].transpose(0, 1), gb_r, rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            g_got[2][::2, ::2].transpose(0, 1), gs0_r, rtol=1e-5, atol=1e-5
+        )
+
+    def test_torch_compile_fullgraph_zero_graph_breaks(self):
+        if not _triton_available():
+            pytest.skip("Triton not available")
+        dev = torch.device("cuda")
+        torch.manual_seed(31)
+
+        def _fn(a: torch.Tensor, b: torch.Tensor, s0: torch.Tensor) -> torch.Tensor:
+            return linear_scan(a, b, s0)
+
+        compiled = torch.compile(_fn, fullgraph=True)
+        a = (
+            torch.sigmoid(torch.randn(2, 8, 64, device=dev, dtype=torch.float32))
+            .detach()
+            .requires_grad_(True)
+        )
+        b = torch.randn(2, 8, 64, device=dev, dtype=torch.float32, requires_grad=True)
+        s0 = torch.randn(2, 64, device=dev, dtype=torch.float32, requires_grad=True)
+
+        explanation = torch._dynamo.explain(_fn)(a, b, s0)
+        assert explanation.graph_count == 1
+        assert explanation.break_reasons == []
+
+        out = compiled(a, b, s0)
+        want = linear_scan(a, b, s0)
+        torch.testing.assert_close(out, want, rtol=1e-5, atol=1e-5)
+        g_got = torch.autograd.grad(out.sum(), [a, b, s0])
+        g_want = torch.autograd.grad(want.sum(), [a, b, s0])
+        for gg, gw in zip(g_got, g_want, strict=True):
+            torch.testing.assert_close(gg, gw, rtol=1e-5, atol=1e-5)
