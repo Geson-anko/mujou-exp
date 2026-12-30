@@ -99,6 +99,7 @@ def provision(
     *,
     sync: Sequence[str] = SYNC,
     gpus: int | None = None,
+    cargo_target: Path | None = None,
 ) -> str:
     """Finish the extracted code ``tree`` of the snapshot ``info`` (a
     ``Snapshot.to_dict()``) on the host with fleet root ``root``; returns its
@@ -121,7 +122,7 @@ def provision(
         env = {
             **os.environ,
             "UV_PROJECT_ENVIRONMENT": str(venv),
-            "CARGO_TARGET_DIR": str(root / "cargo-target"),
+            "CARGO_TARGET_DIR": str(cargo_target or (root / "cargo-target")),
         }
         subprocess.run(list(sync), cwd=tree, env=env, check=True)
         _verify(venv, gpus)

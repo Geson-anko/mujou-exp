@@ -1,27 +1,43 @@
 # The fleet (exp/lib/fleet, `just fleet <cmd>`): the hosts, the paths and the slots.
-nas = "/nas/geson/mujou-exp"           # shared: the queue and the finished runs (same path in the containers)
-root = "/data/geson/mujou-exp/.fleet"  # host-local: snapshots, venvs, running runs (bind-mounted with the checkout)
+nas = "/nas/geson/mujou-exp"           # shared persistent NAS (~/nas/mujou-exp, survives /destroy)
+root = "/data/geson/mujou-exp/.fleet"  # on / (cloned by /clone): git, code snapshots, venvs, state
 checkout = "/data/geson/mujou-exp"
 container = "mujou-exp-dev-1"
 user = "vscode"
-head = "std-00"                        # answers the state queries and composes the configs at submission
-hosts = ["std-00", "std-01", "std-02", "std-03", "mini-00"]
+head = "exp-3070-full"                 # answers the state queries and composes the configs at submission
+hosts = ["exp-3070-full", "exp-5070ti"]
 
 # Per host: [slots] is every host's, [slots.<host>] replaces its keys for that host.
-# To be calibrated by a sweep of bench runs (design 4.9); these are the starting values.
+# Swap is 0 on both VMs, so ram_gb keeps ~16% headroom (~0.84x total RAM).
 [slots]
-cpu = 14     # physical cores given to runs (CPU and GPU runs alike); the 2 lowest are left to the worker
+cpu = 14     # vCPUs given to runs (CPU and GPU runs alike); the lowest are left to the worker/OS
 smt = false  # true: the two threads of a core are two slots
-ram_gb = 52
+ram_gb = 38
+gpus = []
+
+# exp-3070-full: EPYC 7452 (60 vCPUs), 50 GiB RAM (0 swap), 8x RTX 3070 (8.0 GiB, 180 W cap).
+# Storage per ~/README.txt: ~/fast (/fast, 1.8 TiB SSD) holds prepared datasets, running runs,
+# and compile caches; ~/hdd (/hdd, 8.3 TiB HDD) holds large temporary logs and bulk artifacts.
+[slots.exp-3070-full]
+cpu = 56
+ram_gb = 42
+fast = "/fast/fleet"
+hdd = "/hdd/fleet"
 gpus = [
-  { index = 0, model = "4090", mem_gb = 22.0, jobs = 6 },
-  { index = 1, model = "4060", mem_gb = 7.0, jobs = 2 },
+  { index = 0, model = "3070", mem_gb = 7.0, jobs = 2 },
+  { index = 1, model = "3070", mem_gb = 7.0, jobs = 2 },
+  { index = 2, model = "3070", mem_gb = 7.0, jobs = 2 },
+  { index = 3, model = "3070", mem_gb = 7.0, jobs = 2 },
+  { index = 4, model = "3070", mem_gb = 7.0, jobs = 2 },
+  { index = 5, model = "3070", mem_gb = 7.0, jobs = 2 },
+  { index = 6, model = "3070", mem_gb = 7.0, jobs = 2 },
+  { index = 7, model = "3070", mem_gb = 7.0, jobs = 2 },
 ]
 
-# mini-00: Ryzen 7 8700G (8 cores), 60.5 GiB, RTX 5070 Ti (15.9 GiB). Derived from the
-# std hosts: cores - 2, RAM x 0.84 (52 of std's 61.9 GiB), GPU memory - 2 GiB (the
-# 4090's headroom), jobs = round(mem_gb / 3.5) (the 4090's 6 and the 4060's 2).
-[slots.mini-00]
-cpu = 6
-ram_gb = 50
+# exp-5070ti: Ryzen 7 8700G (16 vCPUs), 46 GiB RAM (0 swap), 1x RTX 5070 Ti (15.9 GiB).
+# No ~/fast or ~/hdd (/ is 118 GiB), so read prepared datasets directly from ~/nas.
+[slots.exp-5070ti]
+cpu = 14
+ram_gb = 38
+data = "/nas/geson/mujou-exp/data"
 gpus = [{ index = 0, model = "5070ti", mem_gb = 13.9, jobs = 4 }]

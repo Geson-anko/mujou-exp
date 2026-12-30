@@ -5,7 +5,7 @@ metadata:
   type: feedback
 ---
 
-ルーティンワークは、`run_workflow` でもよいので軽量モデル（`flash`）に任せる（ユーザー、2026-11-18、exp/vision の計画のとき。旧 Claude 運用では sonnet を指定）。run は std-00〜03 に ssh で並列に組み、mini-00（5070 Ti）は試しの run とデバッグに使う。
+ルーティンワークは、`run_workflow` でもよいので軽量モデル（`flash`）に任せる（ユーザー、2026-11-18、exp/vision の計画のとき。旧 Claude 運用では sonnet を指定）。現行 fleet は `exp-3070-full`（8× RTX 3070、head）と `exp-5070ti`（1× RTX 5070 Ti、16 GB VRAM・単発/高 VRAM 実験や試し）を使う（2026-12-30 更新）。
 
 **Why:** 4 台への並列の投入や posthoc・集計は手順が決まっていて、メインの context と時間を使うほどではないため。
 

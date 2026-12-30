@@ -258,6 +258,30 @@ class TestState:
         assert json.loads(capsys.readouterr().out)["counts"] == {"lost?": 1}
         assert job["run_id"]
 
+    def test_per_host_fast_hdd_and_data_paths(self, tmp_path: Path, capsys):
+        fast = tmp_path / "fast_h0"
+        hdd = tmp_path / "hdd_h0"
+        nas_data = tmp_path / "nas_data"
+        more = (
+            f'\n[slots.h0]\nfast = "{fast}"\nhdd = "{hdd}"\n'
+            f'[slots.h1]\ndata = "{nas_data}"\n'
+        )
+        fleet = Fleet(tmp_path, more=more)
+        job = fleet.submit(name="fastjob", host="h0", seconds=60, frames=600)
+        w = fleet.worker("h0")
+        run_until([w], lambda: bool(w.running))
+        assert _fleet(fleet, "locate", job["run_id"]) == 0
+        loc = json.loads(capsys.readouterr().out)
+        assert Path(loc["run_dir"]) == fast / "runs" / "b" / job["run_id"]
+        assert (Path(loc["run_dir"]) / "job.json").exists()
+        assert not (fleet.conf.root / "runs" / "b" / job["run_id"]).exists()
+        assert fleet.conf.data_dir("h0") == fast / "data"
+        assert fleet.conf.data_dir("h1") == nas_data
+        assert fleet.conf.hdd_dir("h0") == hdd
+        assert fleet.conf.hdd_dir("h1") is None
+        _fleet(fleet, "stop", "--now", job["run_id"])
+        run_until([w], lambda: not w.running)
+
 
 class TestMac:
     def test_a_command_is_forwarded_to_the_heads_latest_venv(self, fleet: Fleet, capfd):

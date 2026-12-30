@@ -14,7 +14,7 @@ just tb view                                                                # ht
 
 - `export` は `--batch B...`（`--root` の下、既定は `runs/`）か `--runs DIR...`（run か batch のディレクトリ）を受け取り、`--out`（既定は `tb/`）の下に run ごとのディレクトリ `<batch>/<run_id>/` を作る。`job.json` に `label`（batch の中で run を分ける override）があれば、ディレクトリの名前は `<run_id> <label>` になり、TensorBoard の run の名前で設定が読める。同じ run を書き出し直すと、前の event ファイルを消して書き直す
 - `view` は `tensorboard --logdir tb --port 6006` を起動する。`tb/` は git に入れない
-- std-00 で書き出して Mac で見るときは `ssh -L 6006:localhost:6006 std-00` で転送する
+- head（`exp-3070-full`）で書き出して Mac で見るときは `ssh -L 6006:localhost:6006 exp-3070-full` で転送する
 
 ## 書き出すもの
 

@@ -1,4 +1,4 @@
-"""The fleet: run many experiments on the hosts std-00..03 (standard library only).
+"""The fleet: run many experiments on the fleet hosts in ``fleet.toml`` (standard library only).
 
 The Mac makes a git snapshot of the working tree and pushes it to every host
 (``snapshot``, ``provision``). Jobs wait in a queue of small files on the NAS

@@ -1,6 +1,6 @@
 # フリート（`exp/lib/fleet/`）
 
-5 台のホスト（std-00〜03 と mini-00）に多数の run を並べて回す仕組み。Mac は snapshot を配って job を投げ、あとで結果を読むだけでよい。job は NAS 上のキューに置かれ、各ホストの worker がそこから取っていく。Mac がスリープしていても run は止まらない。設計は `memory/agents/orchestrator/design-final.md` の 4 節（初版で省いたものは `design-decisions.md`）。
+2 台のホスト（`exp-3070-full` と `exp-5070ti`、`fleet.toml` で管理）に多数の run を並べて回す仕組み。Mac は snapshot を配って job を投げ、あとで結果を読むだけでよい。job は NAS 上のキューに置かれ、各ホストの worker がそこから取っていく。Mac がスリープしていても run は止まらない。設計は `memory/agents/orchestrator/design-final.md` の 4 節（初版で省いたものは `design-decisions.md`）。
 
 標準ライブラリだけで書いてあり、torch・hydra・`exp.lib` の他のモジュールを import しない。Mac の素の Python 3.14 でも動く。
 
@@ -8,15 +8,16 @@
 
 ```text
 Mac   just fleet push / up / doctor / pull / x / logs   ssh でホストへ（ControlMaster つき）
-      just fleet <その他>                                std-00 のコンテナへ転送して実行
+      just fleet <その他>                                head（exp-3070-full）のコンテナへ転送して実行
 NAS   /nas/geson/mujou-exp/                             全ホストのコンテナに同じパスでマウント
         queue/<prio>-<ns>-<run_id>.json   claimed/<host>/   done/<run_id>.json
         holds/<batch>   failures/<batch>/<sig>/   hosts/<host>.json   hosts/<host>.cordon
         live/<run_id>/{status.json,evals.jsonl}   runs/<batch>/<run_id>/
-ホスト /data/geson/mujou-exp/.fleet/（コンテナ mujou-exp-dev-1 の中で同じパス）
+ホスト /data/geson/mujou-exp/.fleet/（コンテナ mujou-exp-dev-1 の中で同じパス、/ 上で /clone 複製対象）
         git/{repo,mujou}.git   code/<snap12>/（読み取り専用）  code/latest
-        venv/<envkey>/   runs/<batch>/<run_id>/（実行中の run）  state/   worker.{log,pid,lock}
-        data/<data_version>/（準備したデータのローカルの複製。job には MUJOU_EXP_DATA で渡す）
+        venv/<envkey>/   runs/<batch>/<run_id>/（fast 無しホストの実行中 run）  state/   worker.{log,pid,lock}
+高速SSD /fast/fleet/（exp-3070-full のみ: ~/fast をマウント。runs/・data/・cache/・cargo-target/）
+大容量  /hdd/fleet/（exp-3070-full のみ: ~/hdd をマウント。MUJOU_EXP_HDD として job に渡す）
 ```
 
 - snapshot: `push` は作業ツリーをそのまま（未追跡のファイルも、mujou の変更も）一時 index で commit にし、HEAD・ブランチ・本物の index は動かさない。ツリーがきれいなら HEAD そのもの。各ホストへ git push し、`code/<snap12>/` に展開して読み取り専用にする
@@ -36,7 +37,7 @@ just fleet pull --batch m14-s1-v1     # 完了した run を NAS から ./runs/ 
 just fleet table --batch m14-s1-v1 --rows config.optim.lr --cols config.learner.kind --value roll10/cv10
 ```
 
-`submit` は head（std-00）の `code/<snap>` の中で、その snapshot の venv の python が、entry（`--entry`、既定は `exp.vision.main`）の隣の compose モジュール（`exp.vision.compose`）を呼んで設定を解決する。設定の誤りはキューに入る前に落ちる。同じ (設定, snapshot, 資源の種類, seed) は同じ `run_id` になる。それがキューにあるか、実行中か、completed・diverged で終わっていれば `duplicate` と出して飛ばす。failed などで終わったものは投げ直せる。
+`submit` は head（`exp-3070-full`）の `code/<snap>` の中で、その snapshot の venv の python が、entry（`--entry`、既定は `exp.vision.main`）の隣の compose モジュール（`exp.vision.compose`）を呼んで設定を解決する。設定の誤りはキューに入る前に落ちる。同じ (設定, snapshot, 資源の種類, seed) は同じ `run_id` になる。それがキューにあるか、実行中か、completed・diverged で終わっていれば `duplicate` と出して飛ばす。failed などで終わったものは投げ直せる。
 
 ## コマンド
 
@@ -45,7 +46,7 @@ just fleet table --batch m14-s1-v1 --rows config.optim.lr --cols config.learner.
 | `doctor` | Mac | 各ホストの ssh、コンテナ（running と `unless-stopped`）、user、GPU の並び、NAS への書き込みと rename、root、時計のずれ、道具、物理コアの数 |
 | `push` | Mac | snapshot → 各ホストへ git push → 展開 → venv（無ければ `uv sync --frozen --no-editable`）→ 検証 → `code/latest` |
 | `up [--restart]` | Mac | 各ホストで `up-local`。worker が動いていれば何もしない。`--restart` は止めてから `code/latest` で起動し直す |
-| `submit --batch B [overrides...]` | head | `--sweep k=a,b`（直積）、`--seeds 0,1,2`、`--res cpu\|any_gpu\|4090\|4060\|5070ti`、`--ram G`、`--gpu-mem G`、`--prio P`（小さいほど先）、`--after RUN_ID`、`--host H`、`--avoid-host H`、`--tag T`、`--snap S`、`--dry` |
+| `submit --batch B [overrides...]` | head | `--sweep k=a,b`（直積）、`--seeds 0,1,2`、`--res cpu\|any_gpu\|3070\|5070ti`、`--ram G`、`--gpu-mem G`、`--prio P`（小さいほど先）、`--after RUN_ID`、`--host H`、`--avoid-host H`、`--tag T`、`--snap S`、`--dry` |
 | `status [--batch B] [--json]` | head | 数、ホストの心拍と枠、hold、走っている run の t/of・fps・ETA・最新の roll10/cv10 |
 | `ls [--batch B] [--state S]` | head | run の一覧 |
 | `logs RUN [--err] [--tail N]` | Mac | 走っていればそのホストのローカルから、終わっていれば NAS から |
@@ -63,7 +64,7 @@ just fleet table --batch m14-s1-v1 --rows config.optim.lr --cols config.learner.
 
 ## 資源と枠
 
-`fleet.toml` の `[slots]` が全ホストの既定で、`[slots.<host>]` に書いたキーだけがそのホストで置き換わる（mini-00 は `cpu`・`ram_gb`・`gpus` を置き換え、`smt` は既定のまま）。1 台で `cpu` 個の物理コアを run に与え、低い番号の残りの 2 コアは worker などに残す（std は 16 のうち 14、mini-00 は 8 のうち 6）。CPU の run も GPU の run も 1 本が CPU を 1 単位とる（`smt=false` なら物理コア 1 つで、その 2 つの論理 CPU の両方に `taskset` で縛る。std では i と i+16、mini-00 では i と i+8）。GPU の run はさらに GPU を 1 枚とる。`any_gpu` はそのホストの GPU のうち空きメモリの多い方。GPU の型（`4090`・`4060`・`5070ti`）を指定した run は、その型を持つホストだけが取る。GPU ごとに本数（`jobs`）とメモリ（`mem_gb`）、ホストごとに RAM（`ram_gb`）の予算を超えない。
+`fleet.toml` の `[slots]` が全ホストの既定で、`[slots.<host>]` に書いたキーだけがそのホストで置き換わる（`exp-3070-full` は 60 vCPU のうち 56・RAM 42 GB・RTX 3070 × 8、`exp-5070ti` は 16 vCPU のうち 14・RAM 38 GB・RTX 5070 Ti × 1）。低い番号の残りのコアは worker と OS に残す。CPU の run も GPU の run も 1 本が CPU を 1 単位とる。GPU の run はさらに GPU を 1 枚とる。`any_gpu` はそのホストの GPU のうち空きメモリの多い方。GPU の型（`3070`・`5070ti`）を指定した run は、その型を持つホストだけが取る。GPU ごとに本数（`jobs`）とメモリ（`mem_gb`）、ホストごとに RAM（`ram_gb`）の予算を超えない。
 
 run の環境: `OMP_NUM_THREADS=1` など、`CUDA_VISIBLE_DEVICES=<その GPU>`（CPU の run は空）、`PYTHONPYCACHEPREFIX=/tmp/pycache`、`CUBLAS_WORKSPACE_CONFIG=:4096:8`、`FLEET_HOST`。`PYTHON_GIL` は消す。`job.json` の `config.device` は GPU の run で `cuda`、CPU の run で `cpu` に書き換える。
 
@@ -96,16 +97,17 @@ NAS の `runs/<batch>/<run_id>/` へ写すときは、前の attempt のファ�
 - 1 ホスト 1 本。`.fleet/worker.lock` を flock で持つので、2 本目は起動してすぐ終わる。ログは `.fleet/worker.log`
 - 起動: `just fleet up`。worker は `code/latest`（起動した時点の snapshot）から動く。`push` で新しい snapshot を配っても、走っている worker は替わらない。worker のコードを替えるときは `just fleet up --restart`
 - 再起動しても run は止まらない（run は別の session で、pid を `.fleet/state/<run_id>.json` に残す）。新しい worker は生きている run を引き取る（`adopted`）。死んでいた run は `resume/latest` から再開する
+- コンテナの起動・再構築: 各ホストの `~/mujou-exp` に `.env` を用意し、`exp-5070ti` では `docker compose -f compose.yaml -f compose.fleet.yaml up -d --build`、`~/fast`・`~/hdd` を持つ `exp-3070-full` では `docker compose -f compose.yaml -f compose.fleet.yaml -f compose.fleet.storage.yaml up -d --build` で `mujou-exp-dev-1` を起動する（ホスト側に `/data/geson/mujou-exp -> ~/mujou-exp` のシンボリックリンクを用意しておく）
 - コンテナやホストが再起動したとき: コンテナは `restart: unless-stopped` で戻る。その後 Mac から `just fleet up` を叩くと worker が戻り、上の手順で run も戻る
-- ホストが戻らないとき: `just fleet requeue --host std-0X`。job は最初からやり直しになる。再開用の checkpoint はそのホストのローカルにしかないため
-- worker を止めるだけなら `just fleet x std-0X -- bash -c 'kill $(cat /data/geson/mujou-exp/.fleet/worker.pid)'`（SIGTERM。run はそのまま走り続け、次の `up` で引き取られる）
+- ホストが戻らないとき: `just fleet requeue --host <host>`。job は最初からやり直しになる。再開用の checkpoint はそのホストのローカルにしかないため
+- worker を止めるだけなら `just fleet x <host> -- bash -c 'kill $(cat /data/geson/mujou-exp/.fleet/worker.pid)'`（SIGTERM。run はそのまま走り続け、次の `up` で引き取られる）
 
 ## 偽の program（`fake.py`）
 
 `--raw --entry exp.lib.fleet.fake` で投げると、run の契約を守る偽の program が走る（設定の compose は飛ばす）。振る舞いは `--set fake.<key>=<json>` か override の `fake.<key>=<json>` で決める（`--sweep fake.exit=0,3` も使える）: `seconds`、`frames`、`exit`（0・3・4・1、または attempt ごとのリスト `[4,0]`）、`kill`、`no_manifest`、`hang_at`、`ignore_stop`、`child`、`resume_every`。
 
 ```bash
-just fleet submit --batch smoke --raw --entry exp.lib.fleet.fake --name smoke --res 4090 \
+just fleet submit --batch smoke --raw --entry exp.lib.fleet.fake --name smoke --res 5070ti \
   --set fake.seconds=20 --sweep fake.exit=0,3
 ```
 

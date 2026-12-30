@@ -29,11 +29,12 @@
 - [V17 の後は JEPA へ](project_v17_to_jepa.md) — 2026-11-22、VAE の検証は V17（480 万 stack で span 0.211）で締めくくり、次は JEPA。長い単一ストリームは c = 10 の chunk で回す
 - [JEPA の計画](project_jepa_plan.md) — 2026-11-23、V18 BP・i.i.d. → V19 ストリーム → V20 時間相関の SIGReg → V21 PC-ALM。バッファは FIFO、時間相関の SIGReg は Fable の調査で考案
 - [saccade 静止画 720p 完了と次段](project_saccade_static_next.md) — 2026-12-07〜09、DIV2K・LSDIR スケーリング（`0.3698`）に続き、可変 `(r, R)` `VAE+PA` 専用事前学習と凍結転移が完了（凍結 `768×12` `0.3555 ± 0.0047`・`2.60×` 高速、凍結 `512×8` `0.3614 ± 0.0004`・`3.10×` 高速、NAS バンドル確定）。次は S4 能動視覚・`entry_conv` 改善へ
+- [新実験用計算機フリート](project_fleet_hosts.md) — 2026-12-30、`exp-3070-full`（head・8× RTX 3070 8 GB・`/fast` 1.8 TiB・`/hdd` 8.3 TiB）と `exp-5070ti`（1× RTX 5070 Ti 16 GB・`fast`/`hdd` なし・`data=/nas/...`）へ移行。Docker コンテナ `mujou-exp-dev-1` 維持
 
 ## feedback
 
-- [CPU の試しは fleet で](feedback_cpu_trials_on_fleet.md) — 2026-11-26、数分を超える CPU の計算・並列は Mac でなく std-00〜03・mini-00 のコンテナで回す
-- [ルーティンは flash に](feedback_routine_to_flash.md) — 2026-11-18、run の投入・監視・posthoc・集計は flash のサブエージェントか Workflow に任せる。std-00〜03 に並列、mini-00 は試し
+- [CPU の試しは fleet で](feedback_cpu_trials_on_fleet.md) — 2026-11-26（12-30 更新）、数分を超える CPU の計算・並列は Mac でなく `exp-3070-full`・`exp-5070ti` のコンテナで回す
+- [ルーティンは flash に](feedback_routine_to_flash.md) — 2026-11-18（12-30 更新）、run の投入・監視・posthoc・集計は flash のサブエージェントか Workflow に任せる。`exp-3070-full` と `exp-5070ti` で運用
 - [質問は最後にまとめる](feedback_questions_at_end.md) — 推奨案で進み、質問は区切りにまとめて出す
 - [ドキュメントは日本語](feedback_docs_in_japanese.md) — README・規約・計画書・skill・memory は日本語。docstring とコメントは英語
 - [指標は定性評価と照合](feedback_metrics_need_qualitative_check.md) — 予測の数値はデコードした画像と合うか確かめてから条件に使う

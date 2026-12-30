@@ -62,26 +62,36 @@ _X_SH = (
     'root=$1; shift; cd "$root/code/latest" && '
     'export PATH="$root/venv/$(cat .envkey)/bin:$PATH" && exec "$@"'
 )
-# argv: tree root info gpus. The interpreter uv manages (the container has no
-# python3) runs this module from the extracted tree, under the host's provision
-# lock (fd 9, held until that python exits), so two pushes never sync one venv.
+# argv: tree root info gpus host. The interpreter uv manages (the container has
+# no python3) runs this module from the extracted tree, under the host's
+# provision lock (fd 9, held until that python exits), so two pushes never sync
+# one venv.
 _PROVISION_SH = (
-    "tree=$1 root=$2 info=$3 gpus=$4; py=${FLEET_PYTHON:-$(uv python find 3.14t)}; "
+    "tree=$1 root=$2 info=$3 gpus=$4 host=$5; py=${FLEET_PYTHON:-$(uv python find 3.14t)}; "
     'mkdir -p "$root/locks" && exec 9>"$root/locks/provision.lock" && '
     "{ if command -v flock > /dev/null; then flock 9; fi; } && "
     'cd "$tree" && exec "$py" -m exp.lib.fleet --local --config "$tree/fleet.toml" '
-    'provision --tree "$tree" --info "$info" --gpus "$gpus"'
+    'provision --tree "$tree" --info "$info" --gpus "$gpus" --host "$host"'
 )
 _DOCTOR_SH = r"""
-nas=$1 root=$2 host=$3
+nas=$1 root=$2 host=$3 fast=$4 hdd=$5 data=$6
 echo "user=$(id -un)"
 echo "gpus=$(nvidia-smi --query-gpu=index,name --format=csv,noheader 2>&1 | tr '\n' ';')"
 d="$nas/.doctor"; f="$d/$host.$$"
 if mkdir -p "$d" && echo x > "$f.tmp" && mv "$f.tmp" "$f" && [ ! -e "$f.tmp" ] && rm "$f"; then
   echo nas=ok; else echo nas=fail; fi
 if mkdir -p "$root" && touch "$root/.doctor" && rm "$root/.doctor"; then echo root=ok; else echo root=fail; fi
+if [ -n "$fast" ]; then
+  if mkdir -p "$fast" && touch "$fast/.doctor" && rm "$fast/.doctor"; then echo fast=ok; else echo fast=fail; fi
+fi
+if [ -n "$hdd" ]; then
+  if mkdir -p "$hdd" && touch "$hdd/.doctor" && rm "$hdd/.doctor"; then echo hdd=ok; else echo hdd=fail; fi
+fi
+if [ -n "$data" ]; then
+  if [ -d "$data" ] || mkdir -p "$data" 2>/dev/null; then echo data=ok; else echo data=fail; fi
+fi
 echo "clock=$(date +%s.%N)"
-for x in git uv flock taskset tar nvidia-smi; do
+for x in git uv flock taskset tar nvidia-smi cargo gcc; do
   if command -v "$x" > /dev/null; then echo "tool_$x=ok"; else echo "tool_$x=missing"; fi; done
 echo "python=$(uv python find 3.14t 2>&1)"
 echo "cores=$(cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list | sort -u | wc -l)"
@@ -216,6 +226,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--gpus", type=int, default=-1, help="CUDA devices to expect (-1: any)"
     )
+    p.add_argument("--host", help="the host name (for per-host cargo target)")
     return ap
 
 
@@ -268,17 +279,31 @@ def _doctor(conf: FleetConf, t: Transport, args: argparse.Namespace) -> int:
         rows.append(("container", out == "true unless-stopped", out))
         if not out.startswith("true"):
             return rows
+        slots = conf.slots[host]
+        fast_arg = str(slots.fast) if slots.fast is not None else ""
+        hdd_arg = str(slots.hdd) if slots.hdd is not None else ""
+        data_arg = str(conf.data_dir(host))
         t0 = time.time()
         r = t.container(
             host,
-            ["bash", "-c", _DOCTOR_SH, "_", str(conf.nas), str(conf.root), host],
+            [
+                "bash",
+                "-c",
+                _DOCTOR_SH,
+                "_",
+                str(conf.nas),
+                str(conf.root),
+                host,
+                fast_arg,
+                hdd_arg,
+                data_arg,
+            ],
             timeout=60,
         )
         t1 = time.time()
         kv = dict(line.split("=", 1) for line in _text(r).splitlines() if "=" in line)
         rows.append(("user", kv.get("user") == conf.user, kv.get("user", "?")))
         gpus = [g for g in kv.get("gpus", "").split(";") if g]
-        slots = conf.slots[host]
         want = [f"{g.index}: {g.model}" for g in slots.gpus]
         ok = len(gpus) == len(want) and all(
             m.matches(g) for m, g in zip(slots.gpus, gpus, strict=False)
@@ -286,6 +311,11 @@ def _doctor(conf: FleetConf, t: Transport, args: argparse.Namespace) -> int:
         rows.append(("gpus", ok, f"{gpus} (want {want})"))
         rows.append(("nas write+rename", kv.get("nas") == "ok", str(conf.nas)))
         rows.append(("root", kv.get("root") == "ok", str(conf.root)))
+        if slots.fast is not None:
+            rows.append(("fast", kv.get("fast") == "ok", str(slots.fast)))
+        if slots.hdd is not None:
+            rows.append(("hdd", kv.get("hdd") == "ok", str(slots.hdd)))
+        rows.append(("data", kv.get("data") == "ok", data_arg))
         skew = float(kv.get("clock", "nan")) - (t0 + t1) / 2
         rows.append(("clock", abs(skew) < 2 + (t1 - t0) / 2, f"{skew:+.2f} s"))
         missing = [k[5:] for k, v in kv.items() if k.startswith("tool_") and v != "ok"]
@@ -347,7 +377,7 @@ def _push(conf: FleetConf, t: Transport, args: argparse.Namespace) -> int:
         gpus = str(len(conf.slots[host].gpus))
         r = t.container(
             host,
-            ["bash", "-c", _PROVISION_SH, "_", tree, str(conf.root), info, gpus],
+            ["bash", "-c", _PROVISION_SH, "_", tree, str(conf.root), info, gpus, host],
             env={"PYTHONPYCACHEPREFIX": "/tmp/pycache"},
         )
         if r.returncode != 0:
@@ -693,7 +723,7 @@ def _locate(conf: FleetConf, args: argparse.Namespace) -> int:
         job = r["job"]
         if job["run_id"] != args.run_id:
             continue
-        run_dir = conf.root / "runs" / job["batch"] / job["run_id"]
+        run_dir = conf.runs_dir(r["host"]) / job["batch"] / job["run_id"]
         loc = {
             "state": r["state"],
             "host": r["host"],
@@ -911,6 +941,7 @@ def _provision(conf: FleetConf, args: argparse.Namespace) -> int:
         args.tree,
         json.loads(args.info),
         gpus=None if args.gpus < 0 else args.gpus,
+        cargo_target=conf.cargo_target_dir(args.host),
     )
     print(f"code {args.tree.name} venv {key}")
     return 0
