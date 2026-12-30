@@ -33,6 +33,7 @@
 
 ## feedback
 
+- [テストの前提を確かめる](feedback_test_contracts.md) — 仕様にない仮定や重複を整理し、数値的な等価性と実際の失敗を検証する
 - [CPU の試しは fleet で](feedback_cpu_trials_on_fleet.md) — 2026-11-26（12-30 更新）、数分を超える CPU の計算・並列は Mac でなく `exp-3070-full`・`exp-5070ti` のコンテナで回す
 - [ルーティンは flash に](feedback_routine_to_flash.md) — 2026-11-18（12-30 更新）、run の投入・監視・posthoc・集計は flash のサブエージェントか Workflow に任せる。`exp-3070-full` と `exp-5070ti` で運用
 - [質問は最後にまとめる](feedback_questions_at_end.md) — 推奨案で進み、質問は区切りにまとめて出す

@@ -2,6 +2,8 @@
 
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,8 +12,7 @@ from torch import nn
 
 from exp.lib import ckpt
 from exp.lib.png import read_png
-from exp.lib.rundir import Exit, verify_manifest
-from exp.saccade import runner
+from exp.lib.rundir import verify_manifest
 from exp.saccade.compose import compose, to_dict
 from exp.saccade.pa import PA_GRID, build_pa
 from exp.saccade.pretrain import (
@@ -24,13 +25,6 @@ from exp.saccade.pretrain import (
 )
 from exp.saccade.program import SaccadeBuilt, SaccadeProgram
 from exp.saccade.vae import build_vae
-
-
-@pytest.fixture(autouse=True)
-def _mock_runner_free_threaded_and_omp(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Earlier tests in the pytest session may have loaded torch._dynamo."""
-    monkeypatch.setenv("OMP_NUM_THREADS", "1")
-    monkeypatch.setattr(runner, "assert_free_threaded", lambda where: None)
 
 
 def _tiny_pretrain_overrides(*extra: str) -> list[str]:
@@ -365,8 +359,20 @@ class TestPretrainBuiltAndProgram:
 
         run_dir = tmp_path / f"run_{pretrain_optim}"
         job = _write_job(run_dir, overrides, run_id=f"pretrain-{pretrain_optim}")
-        rc = runner.run(PretrainProgram(), job, attempt=1)
-        assert rc == Exit.OK
+        # A fleet job starts in a fresh interpreter with its own GIL state.
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "exp.saccade.main",
+                "--job",
+                str(job),
+                "--attempt",
+                "1",
+            ],
+            check=True,
+            timeout=180,
+        )
 
         verify_manifest(run_dir)
         result = json.loads((run_dir / "result.json").read_text())

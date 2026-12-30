@@ -1,7 +1,6 @@
 """Tests for ``exp.saccade.schema``, ``exp.saccade.compose``, and ``exp.saccade.conf``."""
 
 import sys
-import sysconfig
 from pathlib import Path
 
 import pytest
@@ -418,11 +417,3 @@ class TestRoundTripAndFleetCompatibility:
         assert c.name == "saccade/s2"
         assert c.data.policy == "r2"
         assert c.data.source == "tours"
-
-
-@pytest.mark.skipif(
-    not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="not a free-threaded build"
-)
-def test_gil_stays_disabled_after_compose() -> None:
-    compose(["+experiment=s3", "data.policy=fixation_saccade"])
-    assert not sys._is_gil_enabled()

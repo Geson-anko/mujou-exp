@@ -3,7 +3,6 @@
 import json
 import subprocess
 import sys
-import sysconfig
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -187,7 +186,7 @@ class TestJpegPack:
             assert torch.equal(picked[slot], all_decoded[idx])
         assert torch.equal(reader[-1], all_decoded[-1])
 
-    def test_concurrent_decode_and_free_threaded_gil(self, tmp_path: Path):
+    def test_concurrent_decode_matches_serial(self, tmp_path: Path):
         src = SyntheticVideoSource(12, height=480, width=854, seed=3)
         pack_dir = tmp_path / "mt_pack"
         with JpegPackWriter(pack_dir, (3, 480, 854), quality=95) as w:
@@ -204,10 +203,6 @@ class TestJpegPack:
 
         with ThreadPoolExecutor(max_workers=6) as ex:
             list(ex.map(_worker, range(6)))
-
-        if sysconfig.get_config_var("Py_GIL_DISABLED"):
-            is_enabled = getattr(sys, "_is_gil_enabled")
-            assert not is_enabled()
 
     def test_module_imports_do_not_enable_gil_or_import_dynamo(self, tmp_path: Path):
         pack_dir = tmp_path / "subproc_pack"
@@ -437,7 +432,7 @@ class TestU8FrameSource:
         mae = (tr[2].float() - frames[2].float()).abs().mean().item()
         assert mae < 2.0
 
-    def test_concurrent_u8_reads_keep_gil_disabled(self, tmp_path: Path):
+    def test_concurrent_u8_reads_match_serial(self, tmp_path: Path):
         src = SyntheticVideoSource(12, height=48, width=64, seed=5)
         u8_dir = tmp_path / "mt_u8"
         with U8Writer(u8_dir, (3, 48, 64)) as w:
@@ -457,10 +452,6 @@ class TestU8FrameSource:
 
         with ThreadPoolExecutor(max_workers=6) as ex:
             list(ex.map(_worker, range(6)))
-
-        if sysconfig.get_config_var("Py_GIL_DISABLED"):
-            is_enabled = getattr(sys, "_is_gil_enabled")
-            assert not is_enabled()
 
 
 class TestEvalClipsCache:
@@ -487,6 +478,4 @@ class TestBenchIOSmoke:
         by_mode = {row["mode"]: row for row in report["results"]}
         assert set(by_mode) == {"A", "B", "C"}
         assert by_mode["C"]["frame_exact"] is True
-        if sysconfig.get_config_var("Py_GIL_DISABLED"):
-            assert by_mode["C"]["gil_disabled"] is True
-            assert not getattr(sys, "_is_gil_enabled")()
+        assert by_mode["C"]["gil_disabled"] == (not sys._is_gil_enabled())

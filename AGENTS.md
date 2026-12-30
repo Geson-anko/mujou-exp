@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ルール。詳細な手順は `.agents/skills/`、設計判断と経緯の正本は [memory/MEMORY.md](memory/MEMORY.md) に置き、ここには常に守るべき判断基準と不変条件だけを書く。
+Codex（Astra）と Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ルール。詳細な手順は `.agents/skills/`、設計判断と経緯の正本は [memory/MEMORY.md](memory/MEMORY.md) に置き、ここには常に守るべき判断基準と不変条件だけを書く。
 
 ## 応答と言語
 
@@ -75,7 +75,17 @@ mujou の hook と skill は、このリポジトリのルートで起動した�
 - **コミット**：`<種別>(<スコープ>): <内容>`、1 commit 1 関心事。`just run` 通過前に commit しない
 - **禁止**：force push、`git reset --hard`、`--no-verify`、未確認の破壊的操作
 
-## エージェント運用（Antigravity / Gemini）
+## エージェント運用
+
+### Codex での読み替え
+
+以下の運用規則と `.agents/skills/` で Gemini 固有の指示が出たら、Codex では次のように扱う。
+
+- 既定は `solo-dev-cycle`。投入・監視・集計も自分で進める。`run_command` はシェルで実行し、`run_workflow` の一括処理には既存のスクリプトを使う。
+- チーム作業や並列作業を明示された場合だけ、`invoke_subagent` に相当する `spawn_agent` で委譲する。`.agents/agents/<役割>.md` を担当者に読ませ、編集対象を分ける。Gemini のモデル指定は適用せず、既定のモデルを使う。
+- `update_steps` が使えない場合はチャットで進捗を伝える。中間メモは `memory/agents/` に残し、確認事項はメインエージェントから質問する。
+
+### 共通の進め方と Gemini でのツール指定
 
 - **既定はシングルエージェント**：明示指定がない限り skill `solo-dev-cycle` で 計画 → テスト → 実装 → リファクタ → 記録 を自分で回す。ただし手順が決まったルーティンワーク（run の投入・監視・posthoc・集計）は `flash` サブエージェントまたは `run_workflow` に任せてよい（[memory/feedback_routine_to_flash.md](memory/feedback_routine_to_flash.md)）
 - **複数エージェントの使い分け**：
@@ -90,13 +100,13 @@ mujou の hook と skill は、このリポジトリのルートで起動した�
 - **ユーザーへの質問**：メインエージェントだけが `ask_question` 等で直接質問する。サブエージェントの確認事項は報告に含めてメインが中継する
 - **セカンドオピニオン**：実験が詰まったとき・結果の読みに自信がないときは、1 人で抱えず Claude に読み取り専用で相談し、反論を受けて考え直す（skill `ask-claude`）
 
-## Hooks（`.agents/hooks.json`）
+## Hooks
 
-| hook                          | 発火タイミング                | 役割                                                   |
-| ----------------------------- | ----------------------------- | ------------------------------------------------------ |
-| `pretooluse-guard-command.py` | `PreToolUse`（`run_command`） | `pip install` 系と `git commit --no-verify` をブロック |
+| hook                          | 発火タイミング                                           | 役割                                                   |
+| ----------------------------- | -------------------------------------------------------- | ------------------------------------------------------ |
+| `pretooluse-guard-command.py` | `PreToolUse`（Codex は `Bash`、Gemini は `run_command`） | `pip install` 系と `git commit --no-verify` をブロック |
 
-純 Python（標準ライブラリのみ）・fail-open。テストは `tests/test_agent_hooks.py`。
+Codex は [.codex/hooks.json](.codex/hooks.json)、Gemini は [.agents/hooks.json](.agents/hooks.json) から同じスクリプトを呼ぶ。純 Python（標準ライブラリのみ）・fail-open。テストは `tests/test_agent_hooks.py`。
 
 ## メモリ参照
 

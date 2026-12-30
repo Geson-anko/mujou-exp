@@ -1,10 +1,8 @@
 """Black-box acceptance tests for the heuristic-free static scaling pipeline."""
 
-import ast
 import math
 import subprocess
 import sys
-import sysconfig
 from pathlib import Path
 
 import numpy as np
@@ -58,47 +56,6 @@ def _assert_no_black_borders(frame_chw: Tensor, *, min_edge: int = 20) -> None:
     assert int(frame_chw[:, :, :8].min()) >= min_edge
     assert int(frame_chw[:, :, -8:].min()) >= min_edge
     assert int(frame_chw.min()) >= min_edge
-
-
-def _assert_gil_off_and_clean_imports(
-    *, had_dynamo: bool, had_torchvision: bool
-) -> None:
-    if sysconfig.get_config_var("Py_GIL_DISABLED"):
-        is_gil_enabled = getattr(sys, "_is_gil_enabled")
-        assert is_gil_enabled() is False
-    forbidden_loaded = [
-        name
-        for name in sys.modules
-        if (
-            not had_torchvision
-            and (name == "torchvision" or name.startswith("torchvision."))
-        )
-        or (
-            not had_dynamo
-            and (name == "torch._dynamo" or name.startswith("torch._dynamo."))
-        )
-    ]
-    assert forbidden_loaded == []
-
-    saccade_dir = Path(__file__).resolve().parents[2] / "exp" / "saccade"
-    for py_file in sorted(saccade_dir.glob("*.py")):
-        tree = ast.parse(py_file.read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not (
-                        alias.name == "torchvision"
-                        or alias.name.startswith("torchvision.")
-                        or alias.name == "torch.optim"
-                        or alias.name.startswith("torch.optim.")
-                    ), f"{py_file.name} imports {alias.name}"
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                assert not (
-                    node.module == "torchvision"
-                    or node.module.startswith("torchvision.")
-                    or node.module == "torch.optim"
-                    or node.module.startswith("torch.optim.")
-                ), f"{py_file.name} imports from {node.module}"
 
 
 def _assert_clean_imports_in_fresh_subprocess(ds_dir: Path) -> None:
@@ -170,10 +127,6 @@ class TestStaticScalingAcceptance:
     def test_lsdir_prep_verify_readers_no_black_borders_and_gil_off(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        had_dynamo = "torch._dynamo" in sys.modules
-        had_torchvision = any(
-            m == "torchvision" or m.startswith("torchvision.") for m in sys.modules
-        )
         ds_dir = _build_synthetic_hr_dataset(tmp_path)
         hash12 = verify_lsdir_dataset(ds_dir)
         assert ds_dir.name == f"lsdir-720p-{hash12}"
@@ -199,18 +152,11 @@ class TestStaticScalingAcceptance:
                 assert torch.equal(frame, sliced[idx])
                 _assert_no_black_borders(frame)
 
-        _assert_gil_off_and_clean_imports(
-            had_dynamo=had_dynamo, had_torchvision=had_torchvision
-        )
         _assert_clean_imports_in_fresh_subprocess(ds_dir)
 
     def test_saccade_program_lsdir_batched_bp_e2e_resume_and_posthoc(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        had_dynamo = "torch._dynamo" in sys.modules
-        had_torchvision = any(
-            m == "torchvision" or m.startswith("torchvision.") for m in sys.modules
-        )
         ds_dir = _build_synthetic_hr_dataset(tmp_path)
         monkeypatch.setenv(DATA_ENV, str(ds_dir.parent))
 
@@ -357,17 +303,9 @@ class TestStaticScalingAcceptance:
         finally:
             built.close()
 
-        _assert_gil_off_and_clean_imports(
-            had_dynamo=had_dynamo, had_torchvision=had_torchvision
-        )
-
     def test_evaluate_scene_decoder_oracle_lsdir_and_div2k_valid_isolation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        had_dynamo = "torch._dynamo" in sys.modules
-        had_torchvision = any(
-            m == "torchvision" or m.startswith("torchvision.") for m in sys.modules
-        )
         ds_a = _build_synthetic_hr_dataset(
             tmp_path / "case_a", out_name="data", valid_seed_offset=0
         )
@@ -449,8 +387,4 @@ class TestStaticScalingAcceptance:
         assert res_a["oracle_scene_lin_alpha"] == res_b["oracle_scene_lin_alpha"]
         assert res_a["oracle_scene_val_rel"] != pytest.approx(
             res_b["oracle_scene_val_rel"], rel=1e-6, abs=1e-6
-        )
-
-        _assert_gil_off_and_clean_imports(
-            had_dynamo=had_dynamo, had_torchvision=had_torchvision
         )

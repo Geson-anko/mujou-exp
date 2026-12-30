@@ -5,6 +5,7 @@
 - 全体計画（問い・仮説・センサー仕様・3 段 5 ノード PC-ALM 構成・評価プロトコル・S0〜S3 + S4 ロードマップ・確定した設計判断）: [PLAN.md](PLAN.md)
 - 直交する 4 走査ポリシーの比較実験計画（S0〜S3 詳細、S4 は今後の発展）: [plans/policy-comparison.md](plans/policy-comparison.md)
 - Stage 0〜3 の定量的実験結果と仮説 H1〜H5 判定の正本: [results/README.md](results/README.md)
+- [S3 のコンパイルと GIL の速度比較](results/compile.md)（RTX 5070 Ti、合成入力）。PC-ALM では既定の `model.compile_model=false` が最速だった。
 - Stage 0〜3 の結果を、構成図・学習曲線・3 seed 分布・posthoc 再構成画像つきで読める 1 枚の HTML レポート: [report.html](report.html)（ブラウザで開く。再生成: `uv run python -m exp.saccade.report.build`）
 - DIV2K 静止画（720p）の空間統合と 5 ノード局所 `PC-ALM` の実験計画（Stage D0〜D3・`SpatialSlotMinGRU`・仮説 `H_D1`〜`H_D5`）: [plans/div2k-static.md](plans/div2k-static.md)
 - DIV2K 静止画（720p）の定量的実験結果と仮説 `H_D1`〜`H_D5` 判定の正本: [results/div2k_static/README.md](results/div2k_static/README.md)

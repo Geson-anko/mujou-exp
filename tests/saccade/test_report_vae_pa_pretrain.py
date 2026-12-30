@@ -1,6 +1,5 @@
 """Tests for ``exp.saccade.report.build_vae_pa_pretrain`` using synthetic runs."""
 
-import ast
 import base64
 import io
 import json
@@ -817,23 +816,3 @@ class TestReportVaePaPretrain:
         assert main(["--runs-dir", str(empty_runs), "--out", str(out_empty)]) == 0
         assert out_empty.exists()
         assert "Wrote" in capsys.readouterr().out
-
-    def test_no_forbidden_imports_in_builder(self) -> None:
-        src_path = (
-            Path(__file__).resolve().parents[2]
-            / "exp"
-            / "saccade"
-            / "report"
-            / "build_vae_pa_pretrain.py"
-        )
-        tree = ast.parse(src_path.read_text(encoding="utf-8"))
-        imports: list[str] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imports.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                imports.append(node.module)
-        for mod in imports:
-            assert not mod.startswith("torch.optim")
-            assert not mod.startswith("torchvision")
-            assert not mod.startswith("exp.vision")

@@ -151,9 +151,12 @@ class TestInProcess:
         assert e.value.code == 2
         assert "holds the run" in capsys.readouterr().err
 
-    def test_a_worker_job_runs_by_its_path_and_attempt(self, tmp_path):
+    def test_a_worker_job_runs_by_its_path_and_attempt(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
         """``--job``/``--attempt`` as the worker starts it, on a job.json the
         way ``make_job`` writes it (from another directory's local job)."""
+        monkeypatch.chdir(tmp_path)
         src = tmp_path / "src"
         job = json.loads(main.local_job(SMALL, src).read_text())
         run_dir = tmp_path / "runs" / "b" / job["run_id"]

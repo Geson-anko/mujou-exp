@@ -22,6 +22,8 @@ import copy
 import json
 import math
 import random
+import subprocess
+import sys
 
 import mujou.pc as pc
 import pytest
@@ -2255,6 +2257,19 @@ class TestPCEncMaskTokenAndBF16:
         )
 
     def test_pc_alm_compile_preserves_locality_and_clean_state_dict(self):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from tests.vision.test_pa_pc import TestPCEncMaskTokenAndBF16; "
+                "TestPCEncMaskTokenAndBF16.check_compiled_step()",
+            ],
+            check=True,
+            timeout=300,
+        )
+
+    @staticmethod
+    def check_compiled_step():
         conf, shape, (vae_e, mods_e), (vae_c, mods_c) = _make_pair(
             "t8c8",
             dtype=torch.float32,
