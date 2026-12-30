@@ -1,4 +1,4 @@
-"""Tests for the Antigravity agent hooks under .agents/hooks/."""
+"""Tests for the Gemini and Codex agent hooks under .agents/hooks/."""
 
 import json
 import os
@@ -136,3 +136,45 @@ class TestPreToolUseGuardCommand:
         response = json.loads(result.stdout)
         assert response["decision"] == "deny"
         assert "uv add" in str(response["reason"])
+
+
+class TestCodexHook:
+    @pytest.mark.parametrize(
+        ("command", "hint"),
+        [
+            ("uv run python -m pip install numpy", "uv add"),
+            ("git -C repo commit -n", "pre-commit"),
+            ("uv sync", None),
+            ("echo '", None),
+            (None, None),
+        ],
+    )
+    def test_pre_tool_use(self, command: str | None, hint: str | None):
+        config = json.loads((REPO_ROOT / ".codex/hooks.json").read_text())
+        pre = config["hooks"]["PreToolUse"][0]
+        assert pre["matcher"] == "Bash"
+        hook = pre["hooks"][0]
+        assert hook["type"] == "command"
+        result = subprocess.run(
+            ["sh", "-c", hook["command"]],
+            cwd=REPO_ROOT / "tests",
+            input=json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": command},
+                }
+            ),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        response = json.loads(result.stdout)
+        if hint is None:
+            assert response == {}
+        else:
+            decision = response["hookSpecificOutput"]
+            assert decision["hookEventName"] == "PreToolUse"
+            assert decision["permissionDecision"] == "deny"
+            assert hint in decision["permissionDecisionReason"]

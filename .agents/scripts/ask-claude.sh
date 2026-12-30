@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ask Claude Code (Anthropic CLI) a question from Antigravity (Gemini), read-only.
+# Ask Claude Code (Anthropic CLI) a question, read-only.
 #
 # Usage:
 #   ask-claude.sh [-r SESSION_ID] [-e EFFORT] [PROMPT...]
@@ -55,18 +55,18 @@ opts=(
 if [ -z "$session" ]; then
   # First turn: tell Claude who is asking and how to answer.
   cat >"$work/prompt.md" <<EOF
-You are being consulted by Gemini (Google Antigravity), another AI agent working in this
+You are being consulted by another AI agent working in this
 repository (${root}). Act as a peer reviewer and discussion partner.
 
 - Read AGENTS.md first; it holds the project's conventions. Read any files you
   need, but do not modify anything (read-only consultation).
-- Think independently. If Gemini's premise, hypothesis or reading of results
+- Think independently. If the requesting agent's premise, hypothesis or reading of results
   looks wrong, say so plainly and explain why. Do not just agree.
 - Ground claims in the code, theory or numbers; say what you are unsure of and
   what experiment or check would settle it.
 - Answer in Japanese (keep code, identifiers and paths as-is). Be concise.
 
---- Question from Gemini ---
+--- Question ---
 ${question}
 EOF
 else

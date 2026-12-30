@@ -14,6 +14,12 @@ just setup   # git submodule update --init, uv venv --clear, uv sync, pre-commit
 
 `uv sync` は mujou のネイティブモジュール（Rust、maturin 経由）をビルドする。そのため [uv](https://docs.astral.sh/uv/)、[just](https://just.systems/) 1.58 以上、[rustup](https://rustup.rs/) が要る。dev container には全部入っている。
 
+## Codex（Astra）で開発する
+
+リポジトリのルートを Codex で開く。Gemini と同じ [開発規約](AGENTS.md)、[スキル](.agents/skills/)、[実験の記録と判断の索引](memory/MEMORY.md) を使う。セットアップ済みの環境はそのまま使える。
+
+初回は Codex の設定画面の Hooks（CLI では `/hooks`）で [PreToolUse の設定](.codex/hooks.json) と [実行するスクリプト](.agents/hooks/pretooluse-guard-command.py) を確認し、信頼する場合に有効にする。フックは `python3` と Git を使い、`pip install` や `git commit --no-verify` を止める。設定と判定のテストは `uv run pytest tests/test_agent_hooks.py` で実行できる。
+
 ## Dev container
 
 `.devcontainer/` は mujou と同じ環境で、Ubuntu に uv、just、gh、Rust ツールチェーン、Claude Code が入っている。チェックアウトを VS Code で開いて "Reopen in Container" を選ぶか、[Dev Container CLI](https://github.com/devcontainers/cli) 経由で任意のコマンドを実行する。

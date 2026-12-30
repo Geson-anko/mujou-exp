@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (matcher: run_command): block commands that bypass project tooling.
+"""Guard Antigravity and Codex shell commands before execution.
 
 Blocks:
 - ``pip install`` variants (dependencies are managed with ``uv add`` / ``uv sync``,
@@ -7,8 +7,7 @@ Blocks:
 - ``git commit --no-verify`` / ``-n`` (pre-commit must not be bypassed, including
   global git options such as ``git -c k=v commit -n``).
 
-Follows the Antigravity PreToolUse JSON contract on stdin/stdout and fails open
-(returns ``{"decision": "allow"}``) on parse errors. Uses the stdlib only.
+Uses the stdlib only and fails open on parse errors in both clients.
 """
 
 import json
@@ -100,34 +99,50 @@ def _is_commit_no_verify(tokens: list[str]) -> bool:
     return False
 
 
-def _emit(payload: dict[str, object]) -> None:
-    print(json.dumps(payload))
-
-
-def main() -> int:
+def _denial_reason(codex: bool) -> str:
     try:
-        data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-        command = data["toolCall"]["args"]["CommandLine"]
+        data = json.load(sys.stdin.buffer)
+        command = (
+            data["tool_input"]["command"]
+            if codex
+            else data["toolCall"]["args"]["CommandLine"]
+        )
         if not isinstance(command, str):
-            _emit({"decision": "allow"})
-            return 0
+            return ""
         commands = _split_commands(command)
     except Exception:
-        _emit({"decision": "allow"})
-        return 0
+        return ""
 
     for raw in commands:
         tokens = _strip_uv_run(_strip_env_prefix(raw))
         if _is_pip_install(tokens):
-            _emit({"decision": "deny", "reason": _PIP_HINT})
-            return 0
+            return _PIP_HINT
         if _is_commit_no_verify(tokens):
-            _emit({"decision": "deny", "reason": _NO_VERIFY_HINT})
-            return 0
+            return _NO_VERIFY_HINT
+    return ""
 
-    _emit({"decision": "allow"})
-    return 0
+
+def main() -> None:
+    codex = "--codex" in sys.argv
+    reason = _denial_reason(codex)
+    if codex:
+        response = (
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+            if reason
+            else {}
+        )
+    else:
+        response = (
+            {"decision": "deny", "reason": reason} if reason else {"decision": "allow"}
+        )
+    print(json.dumps(response))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
