@@ -1,0 +1,7 @@
+# Additional volume mounts for ML VMs equipped with ~/fast (SSD) and ~/hdd (HDD),
+# such as exp-3070-full. Omit this file on hosts without ~/fast and ~/hdd (e.g. exp-5070ti).
+services:
+  dev:
+    volumes:
+      - ${FAST_DIR:-/home/geson/fast}:/fast
+      - ${HDD_DIR:-/home/geson/hdd}:/hdd

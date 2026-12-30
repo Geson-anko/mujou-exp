@@ -578,7 +578,7 @@ class Worker:
                 self._launch(job, claim, slot)
 
     def _run_dir(self, job: dict[str, Any]) -> Path:
-        return self._root / "runs" / job["batch"] / job["run_id"]
+        return self._conf.runs_dir(self._host) / job["batch"] / job["run_id"]
 
     def _launch(self, job: dict[str, Any], claim: Path, slot: Slot) -> None:
         run_dir = self._run_dir(job)
@@ -619,7 +619,15 @@ class Worker:
             CUDA_VISIBLE_DEVICES="" if slot.gpu is None else str(slot.gpu),
             FLEET_HOST=self._host,
         )
-        env.setdefault("MUJOU_EXP_DATA", str(self._root / "data"))
+        env.setdefault("MUJOU_EXP_DATA", str(self._conf.data_dir(self._host)))
+        env.setdefault("MUJOU_EXP_NAS", str(self._conf.nas))
+        if (fast := self._conf.fast_dir(self._host)) is not None:
+            env.setdefault("MUJOU_EXP_FAST", str(fast))
+            cache = fast / "cache"
+            env.setdefault("TRITON_CACHE_DIR", str(cache / "triton"))
+            env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(cache / "inductor"))
+        if (hdd := self._conf.hdd_dir(self._host)) is not None:
+            env.setdefault("MUJOU_EXP_HDD", str(hdd))
         logs = run_dir / "logs"
         with (
             (logs / f"attempt-{attempt}.out").open("wb") as out,

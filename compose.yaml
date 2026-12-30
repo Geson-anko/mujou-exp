@@ -14,6 +14,7 @@ services:
       # Writable: the videos are downloaded (and blurred) from inside the container.
       # Without WALKING_TOURS_DIR, datasets/walking_tours of this checkout is mounted.
       - ${WALKING_TOURS_DIR:-./datasets/walking_tours}:/datasets/walking_tours
-      # The fleet's queue and finished runs (exp/lib/fleet), at the same path as on
-      # the host. Without FLEET_NAS, .fleet-nas of this checkout is mounted.
-      - ${FLEET_NAS:-./.fleet-nas}:${FLEET_NAS:-/fleet-nas}
+      # The fleet's queue and finished runs (exp/lib/fleet).
+      # Without FLEET_NAS, .fleet-nas of this checkout is mounted.
+      # Set FLEET_NAS_CONTAINER when the host path differs from fleet.toml's nas.
+      - ${FLEET_NAS:-./.fleet-nas}:${FLEET_NAS_CONTAINER:-${FLEET_NAS:-/fleet-nas}}

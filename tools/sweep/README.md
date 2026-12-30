@@ -1,13 +1,13 @@
 # optuna の調整役（`tools/sweep/`）
 
-optuna の study を 1 つ受け持ち、trial の run をフリートのキューに入れ、run の評価を読んで optuna に報告する常駐プロセス。std-00 のコンテナで動く。設計は `memory/agents/orchestrator/design-final.md` の 5 節（初版で省いたものは `design-decisions.md`）。フリートとのやりとりは NAS のファイル（`queue/`、`claimed/`、`live/`、`done/`、`runs/`）と `exp.lib.fleet`（`jobs`、`queue`）だけで行う。ファイルの形は `exp/lib/fleet/README.md` にある。
+optuna の study を 1 つ受け持ち、trial の run をフリートのキューに入れ、run の評価を読んで optuna に報告する常駐プロセス。head（`exp-3070-full`）のコンテナで動く。設計は `memory/agents/orchestrator/design-final.md` の 5 節（初版で省いたものは `design-decisions.md`）。フリートとのやりとりは NAS のファイル（`queue/`、`claimed/`、`live/`、`done/`、`runs/`）と `exp.lib.fleet`（`jobs`、`queue`）だけで行う。ファイルの形は `exp/lib/fleet/README.md` にある。
 
 学習の venv とは別の uv プロジェクトにしてある（Python 3.14 の GIL あり版、`optuna==5.0.0`、`hydra-core==1.3.8`）。optuna・numpy・sqlalchemy は学習のプロセスに入らない。
 
 ## コマンド
 
 ```bash
-just sweep run exp/video/studies/m14_s1_big_trace_bp.toml      # 調整役を起動する（std-00 で切り離して動く）
+just sweep run exp/video/studies/m14_s1_big_trace_bp.toml      # 調整役を起動する（head で切り離して動く）
 just sweep status m14-s1-big-trace-bp-v1                       # trial の数、上位 5 つ、走っている trial
 just sweep confirm m14-s1-big-trace-bp-v1 --top 3 --learners bp,pc --seeds 0,1,2 \
     --res 4090 --batch m14-s1-confirm-v1                        # 3 x 2 x 3 = 18 本
@@ -15,9 +15,9 @@ just sweep bracket m14-s1-big-trace-bp-v1 --best --param optim.lr --factors 0.5,
     --learners bp,pc --seeds 0,1,2 --res 4090 --batch m14-s1-bracket-v1
 ```
 
-Mac で打ったコマンドはすべて std-00 のコンテナに転送され、`code/latest` の `tools/sweep` で動く。venv は `<root>/venv/sweep-<lock の hash>` で、初回に `uv run` が作る。
+Mac で打ったコマンドはすべて head（`exp-3070-full`）のコンテナに転送され、`code/latest` の `tools/sweep` で動く。venv は `<root>/venv/sweep-<lock の hash>` で、初回に `uv run` が作る。
 
-- `run`: study ごとに 1 プロセス。すでに動いていれば pid を出して終わるので、何度打ってもよい。ログは `<root>/optuna/<name>.log`、storage は `<root>/optuna/<name>.db`（std-00 のローカルの sqlite）。1 時間ごとと終了時に NAS の `studies/<name>/<name>.db` へ写す。`studies/<name>/RUNNING` は study が終わるまで残る。止めるときは `<root>/optuna/<name>.pid` の pid に SIGTERM を送る。次の `run` で続きから再開する。調整役自身のコードは起動したときの `code/latest` なので、その snapshot を `RUNNING` の `coordinator_code` と study の user attribute `coordinators`（起動ごとに 1 件）に残す
+- `run`: study ごとに 1 プロセス。すでに動いていれば pid を出して終わるので、何度打ってもよい。ログは `<root>/optuna/<name>.log`、storage は `<root>/optuna/<name>.db`（head のローカルの sqlite）。1 時間ごとと終了時に NAS の `studies/<name>/<name>.db` へ写す。`studies/<name>/RUNNING` は study が終わるまで残る。止めるときは `<root>/optuna/<name>.pid` の pid に SIGTERM を送る。次の `run` で続きから再開する。調整役自身のコードは起動したときの `code/latest` なので、その snapshot を `RUNNING` の `coordinator_code` と study の user attribute `coordinators`（起動ごとに 1 件）に残す
 - `confirm` と `bracket` は `phase=confirm` の run をキューに入れる。clean で mujou を push 済みの snapshot だけを受け付け、資源の種類は 1 つに固定する（`any_gpu` は拒む。study の `res` が `any_gpu` なら `--res` で決める）。snapshot は既定で study のものを使う。`--snap` で別の clean な snapshot を選べる。優先度は 20 で、探索（60）より先に走る。`--dry` で投入せずに一覧だけを出す
 - `--seeds` に探索の seed（100、101）が入っていると拒む。run の hash は `phase` を含まないので、探索の run の重複とみなされて飛ばされるため
 - `confirm --top k` は parameter の同じ trial を 1 つに数え、異なる parameter の上位 k 個を確かめる

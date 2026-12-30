@@ -1,4 +1,5 @@
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -18,17 +19,31 @@ def _toml(more: str = "") -> dict:
 class TestConfig:
     def test_the_fleet_toml_of_the_repo(self):
         conf = FleetConf.load(REPO / "fleet.toml")
+        assert conf.head == "exp-3070-full"
         assert conf.head in conf.hosts
+        assert conf.hosts == ("exp-3070-full", "exp-5070ti")
         assert set(conf.slots) == set(conf.hosts)
-        for host in ("std-00", "std-01", "std-02", "std-03"):
-            s = conf.slots[host]
-            assert (s.cpu, s.smt, s.ram_gb) == (14, False, 52.0)
-            assert s.models == ("4090", "4060")
-            assert [g.index for g in s.gpus] == [0, 1]
-        mini = conf.slots["mini-00"]
-        assert (mini.cpu, mini.smt, mini.ram_gb) == (6, False, 50.0)
-        assert mini.gpus == (Gpu(index=0, model="5070ti", mem_gb=13.9, jobs=4),)
-        assert conf.models == ("4090", "4060", "5070ti")
+        s3070 = conf.slots["exp-3070-full"]
+        assert (s3070.cpu, s3070.smt, s3070.ram_gb) == (56, False, 42.0)
+        assert s3070.models == ("3070",) * 8
+        assert [g.index for g in s3070.gpus] == list(range(8))
+        assert all(g.mem_gb == 7.0 and g.jobs == 2 for g in s3070.gpus)
+        assert conf.fast_dir("exp-3070-full") == Path("/fast/fleet")
+        assert conf.hdd_dir("exp-3070-full") == Path("/hdd/fleet")
+        assert conf.runs_dir("exp-3070-full") == Path("/fast/fleet/runs")
+        assert conf.data_dir("exp-3070-full") == Path("/fast/fleet/data")
+        assert conf.cargo_target_dir("exp-3070-full") == Path(
+            "/fast/fleet/cargo-target"
+        )
+        s5070 = conf.slots["exp-5070ti"]
+        assert (s5070.cpu, s5070.smt, s5070.ram_gb) == (14, False, 38.0)
+        assert s5070.gpus == (Gpu(index=0, model="5070ti", mem_gb=13.9, jobs=4),)
+        assert conf.fast_dir("exp-5070ti") is None
+        assert conf.hdd_dir("exp-5070ti") is None
+        assert conf.runs_dir("exp-5070ti") == conf.root / "runs"
+        assert conf.data_dir("exp-5070ti") == Path("/nas/geson/mujou-exp/data")
+        assert conf.cargo_target_dir("exp-5070ti") == conf.root / "cargo-target"
+        assert conf.models == ("3070", "5070ti")
 
     def test_a_host_table_replaces_only_its_keys(self):
         conf = FleetConf.from_dict(_toml("[slots.b]\ncpu = 6\ngpus = []\n"))
@@ -43,6 +58,8 @@ class TestConfig:
     @pytest.mark.parametrize(
         ("model", "name", "want"),
         [
+            ("3070", "NVIDIA GeForce RTX 3070", True),
+            ("3070", "NVIDIA GeForce RTX 5070 Ti", False),
             ("4090", "NVIDIA GeForce RTX 4090", True),
             ("4060", "NVIDIA GeForce RTX 4090", False),
             ("5070ti", "NVIDIA GeForce RTX 5070 Ti", True),

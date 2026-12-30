@@ -29,12 +29,16 @@ class Gpu:
 class SlotsConf:
     """What one host gives to runs: ``cpu`` physical cores (the others are left
     to the worker), both SMT threads of a core as two slots when ``smt``, a RAM
-    budget, and the GPUs."""
+    budget, the GPUs, and optional per-host storage paths (``fast`` SSD,
+    ``hdd`` bulk storage, and prepared ``data`` directory)."""
 
     cpu: int
     smt: bool
     ram_gb: float
     gpus: tuple[Gpu, ...]
+    fast: Path | None = None
+    hdd: Path | None = None
+    data: Path | None = None
 
     @property
     def models(self) -> tuple[str, ...]:
@@ -64,6 +68,41 @@ class FleetConf:
         """The resource classes of the GPUs of all hosts, each once, in host
         order."""
         return tuple(dict.fromkeys(m for s in self.slots.values() for m in s.models))
+
+    def fast_dir(self, host: str | None) -> Path | None:
+        """Per-host fast SSD directory (``~/fast/...``), or ``None``."""
+        if host is None or host not in self.slots:
+            return None
+        return self.slots[host].fast
+
+    def hdd_dir(self, host: str | None) -> Path | None:
+        """Per-host bulk HDD directory (``~/hdd/...``), or ``None``."""
+        if host is None or host not in self.slots:
+            return None
+        return self.slots[host].hdd
+
+    def runs_dir(self, host: str | None = None) -> Path:
+        """Where running runs live on ``host``: ``<fast>/runs`` when ``fast`` is
+        configured, else ``<root>/runs``."""
+        fast = self.fast_dir(host)
+        return fast / "runs" if fast is not None else self.root / "runs"
+
+    def data_dir(self, host: str | None = None) -> Path:
+        """Prepared data directory (``MUJOU_EXP_DATA``) on ``host``: explicit
+        ``data``, else ``<fast>/data`` when ``fast`` is set, else ``<root>/data``."""
+        if host is not None and host in self.slots:
+            s = self.slots[host]
+            if s.data is not None:
+                return s.data
+            if s.fast is not None:
+                return s.fast / "data"
+        return self.root / "data"
+
+    def cargo_target_dir(self, host: str | None = None) -> Path:
+        """Cargo build directory on ``host``: ``<fast>/cargo-target`` when
+        ``fast`` is set, else ``<root>/cargo-target``."""
+        fast = self.fast_dir(host)
+        return fast / "cargo-target" if fast is not None else self.root / "cargo-target"
 
     @classmethod
     def load(cls, path: Path) -> FleetConf:
@@ -95,6 +134,10 @@ class FleetConf:
         )
 
 
+def _opt_path(v: Any) -> Path | None:
+    return Path(str(v)) if v else None
+
+
 def _slots(s: Mapping[str, Any]) -> SlotsConf:
     return SlotsConf(
         cpu=int(s["cpu"]),
@@ -109,6 +152,9 @@ def _slots(s: Mapping[str, Any]) -> SlotsConf:
             )
             for g in s.get("gpus", [])
         ),
+        fast=_opt_path(s.get("fast")),
+        hdd=_opt_path(s.get("hdd")),
+        data=_opt_path(s.get("data")),
     )
 
 
