@@ -2,12 +2,10 @@
 ``TimeScaled`` / ``ScaledLR`` ODE equivalence, and ``state_dict`` resume).
 """
 
-import ast
 import copy
 import math
 import subprocess
 import sys
-from pathlib import Path
 
 import mujou.pc as pc
 import pytest
@@ -416,16 +414,6 @@ class TestTimeScaledODEAndResume:
             )
 
     def test_make_optimizers_keeps_torch_dynamo_unloaded_in_fresh_process(self):
-        optim_src = Path(__file__).resolve().parents[2] / "exp" / "saccade" / "optim.py"
-        tree = ast.parse(optim_src.read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                assert all(
-                    not alias.name.startswith("torch.optim") for alias in node.names
-                )
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                assert not node.module.startswith("torch.optim")
-
         code = "\n".join(
             [
                 "import sys, torch",

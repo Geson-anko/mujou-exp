@@ -19,6 +19,8 @@
 import copy
 import math
 import random
+import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from typing import Any, override
 
@@ -842,7 +844,7 @@ class TestStateDictResumeAndPrecision:
         ):
             assert torch.equal(sa, sb)
 
-    def test_bf16_keeps_pc_states_fp32_and_compile_preserves_clean_state_dict(self):
+    def test_bf16_keeps_pc_states_fp32(self):
         tau = default_tau()
         learn_interval = STEPS_PER_BATCH * tau.period
         chunk_size = 2
@@ -920,74 +922,6 @@ class TestStateDictResumeAndPrecision:
         assert net_bf.wm.lam.dtype == torch.float32
         assert vae_bf.log_sigma.dtype == torch.float32
         assert net_bf.wm.ring.b.dtype == torch.float32
-
-        # Verify compile_model=True matches eager and keeps clean state_dict keys.
-        vae_c, enc_c, pred_c, wm_c, act_c = _build_small_models(
-            backbone="window_vit", seed=9, dtype=torch.float32, window=4
-        )
-        vae_ref = copy.deepcopy(vae_c)
-        enc_ref = copy.deepcopy(enc_c)
-        pred_ref = copy.deepcopy(pred_c)
-        wm_ref = copy.deepcopy(wm_c)
-        act_ref = copy.deepcopy(act_c)
-
-        opts_ref = make_optimizers(
-            vae=vae_ref,
-            pa_encoder=enc_ref,
-            pa_predictor=pred_ref,
-            world_model=wm_ref,
-            action_predictor=act_ref,
-            time_scale=float(chunk_size) * (0.1 / learn_interval),
-        )
-        opts_c = make_optimizers(
-            vae=vae_c,
-            pa_encoder=enc_c,
-            pa_predictor=pred_c,
-            world_model=wm_c,
-            action_predictor=act_c,
-            time_scale=float(chunk_size) * (0.1 / learn_interval),
-        )
-        net_ref = SaccadePC(
-            vae_ref,
-            enc_ref,
-            pred_ref,
-            wm_ref,
-            act_ref,
-            chunk_size=chunk_size,
-            tau=tau,
-            optimizers=opts_ref,
-            learn_interval=learn_interval,
-            compile_model=False,
-        )
-        net_c = SaccadePC(
-            vae_c,
-            enc_c,
-            pred_c,
-            wm_c,
-            act_c,
-            chunk_size=chunk_size,
-            tau=tau,
-            optimizers=opts_c,
-            learn_interval=learn_interval,
-            compile_model=True,
-        )
-        with mujou.run_manually(net_ref) as r_ref, mujou.run_manually(net_c) as r_c:
-            r_ref.step(tau.period)
-            r_c.step(tau.period)
-            for chunk in chunks:
-                r_ref.write({net_ref.prev: chunk})
-                r_c.write({net_c.prev: chunk})
-                for _ in range(STEPS_PER_BATCH):
-                    r_ref.step(tau.period)
-                    r_c.step(tau.period)
-            ws_ref = r_ref.read(net_ref.wm_stats)
-            ws_c = r_c.read(net_c.wm_stats)
-
-        assert torch.isfinite(ws_c["loss"])
-        torch.testing.assert_close(ws_c["loss"], ws_ref["loss"], rtol=1e-5, atol=1e-5)
-        for mod in (vae_c, enc_c, pred_c, wm_c, act_c):
-            assert mod is not None
-            assert not any("_orig_mod" in k for k in mod.state_dict())
 
     def test_spatial_slot_rejects_use_trace_and_runs_bf16_pc_alm(self):
         vae, enc, pred, wm, act = _build_small_models(
@@ -1839,7 +1773,7 @@ class TestMaskAndFrozenVaePa:
                 for p, p0 in zip(mod.parameters(), snap0, strict=True)
             )
 
-    def test_saccade_pc_freeze_vae_pa_matches_bp_and_resumes_and_compiles(
+    def test_saccade_pc_freeze_vae_pa_matches_bp_and_resumes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         dt_step = 0.1
@@ -2010,6 +1944,28 @@ class TestMaskAndFrozenVaePa:
                 assert torch.equal(pa, pb)
         assert torch.equal(net.wm.ring.b, net_res.wm.ring.b)
 
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_compiled_pc_step(frozen: bool):
+    """Keep Dynamo's process-wide state and native crashes out of other tests."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.saccade.test_pc_net import _compiled_pc_step; "
+            f"_compiled_pc_step({frozen})",
+        ],
+        check=True,
+        timeout=300,
+    )
+
+
+def _compiled_pc_step(frozen: bool):
+    tau = default_tau()
+    learn_interval = STEPS_PER_BATCH * tau.period
+    chunk_size = 2
+    if frozen:
+        dt_step = 0.1
         # compile_model=True (_warmup_compile) must not crash when Stage 1/2 _params are empty.
         vae_c, enc_c, pred_c, wm_c, act_c = _build_small_models(
             backbone="mingru", no_pa=False, seed=23, dtype=torch.float32
@@ -2051,3 +2007,76 @@ class TestMaskAndFrozenVaePa:
             ws_c = run_c.read(net_c.wm_stats)
         assert torch.isfinite(ws_c["loss"])
         _assert_params_unchanged([vae_c, enc_c, pred_c], snaps_c)
+
+        return
+
+    chunks = _make_synthetic_chunks(
+        chunk_size, 2, seed=63, dtype=torch.float32, s_max=4
+    )
+    # Verify compile_model=True matches eager and keeps clean state_dict keys.
+    vae_c, enc_c, pred_c, wm_c, act_c = _build_small_models(
+        backbone="window_vit", seed=9, dtype=torch.float32, window=4
+    )
+    vae_ref = copy.deepcopy(vae_c)
+    enc_ref = copy.deepcopy(enc_c)
+    pred_ref = copy.deepcopy(pred_c)
+    wm_ref = copy.deepcopy(wm_c)
+    act_ref = copy.deepcopy(act_c)
+
+    opts_ref = make_optimizers(
+        vae=vae_ref,
+        pa_encoder=enc_ref,
+        pa_predictor=pred_ref,
+        world_model=wm_ref,
+        action_predictor=act_ref,
+        time_scale=float(chunk_size) * (0.1 / learn_interval),
+    )
+    opts_c = make_optimizers(
+        vae=vae_c,
+        pa_encoder=enc_c,
+        pa_predictor=pred_c,
+        world_model=wm_c,
+        action_predictor=act_c,
+        time_scale=float(chunk_size) * (0.1 / learn_interval),
+    )
+    net_ref = SaccadePC(
+        vae_ref,
+        enc_ref,
+        pred_ref,
+        wm_ref,
+        act_ref,
+        chunk_size=chunk_size,
+        tau=tau,
+        optimizers=opts_ref,
+        learn_interval=learn_interval,
+        compile_model=False,
+    )
+    net_c = SaccadePC(
+        vae_c,
+        enc_c,
+        pred_c,
+        wm_c,
+        act_c,
+        chunk_size=chunk_size,
+        tau=tau,
+        optimizers=opts_c,
+        learn_interval=learn_interval,
+        compile_model=True,
+    )
+    with mujou.run_manually(net_ref) as r_ref, mujou.run_manually(net_c) as r_c:
+        r_ref.step(tau.period)
+        r_c.step(tau.period)
+        for chunk in chunks:
+            r_ref.write({net_ref.prev: chunk})
+            r_c.write({net_c.prev: chunk})
+            for _ in range(STEPS_PER_BATCH):
+                r_ref.step(tau.period)
+                r_c.step(tau.period)
+        ws_ref = r_ref.read(net_ref.wm_stats)
+        ws_c = r_c.read(net_c.wm_stats)
+
+    assert torch.isfinite(ws_c["loss"])
+    torch.testing.assert_close(ws_c["loss"], ws_ref["loss"], rtol=1e-5, atol=1e-5)
+    for mod in (vae_c, enc_c, pred_c, wm_c, act_c):
+        assert mod is not None
+        assert not any("_orig_mod" in k for k in mod.state_dict())

@@ -395,6 +395,23 @@ def joint(name: str, b: int = 2):
     return conf, vae, mods, (x, u, eps, hidden)
 
 
+def _check_micro_batch(vae, mods, x, u, eps, hidden, **options):
+    """Compare accumulation with the gradient of the full mean in float64."""
+    vae.double()
+    for module in mods.modules().values():
+        module.double()
+    params = [*vae.parameters(), *mods.parameters()]
+    args = (vae, mods, x, u.double(), eps.double(), hidden)
+    full = joint_terms(*args, times=4, **options)
+    expected = torch.autograd.grad(full["loss"], params, allow_unused=True)
+    actual = joint_backward(*args, times=4, micro_batch=2, **options)
+    for key, value in actual.items():
+        torch.testing.assert_close(value, full[key], rtol=1e-12, atol=1e-12)
+    for param, grad in zip(params, expected, strict=True):
+        torch.testing.assert_close(param.grad, grad, rtol=1e-12, atol=1e-12)
+    return actual
+
+
 class TestJoint:
     @pytest.mark.parametrize("name", list(tok_vae.SHAPES))
     def test_pa_loss_alone_reaches_no_vae_parameter(self, name):
@@ -454,26 +471,10 @@ class TestJoint:
     @pytest.mark.parametrize("name", list(tok_vae.SHAPES))
     @pytest.mark.parametrize("again", [False, True])
     def test_micro_batch_matches_full_batch_gradients(self, name, again):
-        conf, vae, mods, args = joint(name, b=4)
-        params = [*vae.parameters(), *mods.parameters()]
-        results = []
-        for mb in (None, 2):
-            for p in params:
-                p.grad = None
-            out = joint_backward(
-                vae, mods, *args, heads=conf.model.head_count, times=4,
-                again=again, micro_batch=mb,
-            )  # fmt: skip
-            results.append(
-                (out, [None if p.grad is None else p.grad.clone() for p in params])
-            )
-        (o0, g0), (o1, g1) = results
-        for k in o0:
-            torch.testing.assert_close(o0[k], o1[k], rtol=1e-5, atol=1e-6)
-        for a, b in zip(g0, g1, strict=True):
-            assert (a is None) == (b is None)
-            if a is not None:
-                torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
+        conf, vae, mods, (x, u, eps, hidden) = joint(name, b=4)
+        _check_micro_batch(
+            vae, mods, x, u, eps, hidden, heads=conf.model.head_count, again=again
+        )
 
     @pytest.mark.parametrize("bad", [0, -2, 3])
     def test_invalid_micro_batch_rejected(self, bad):
@@ -483,29 +484,21 @@ class TestJoint:
                 vae, mods, *args, heads=conf.model.head_count, times=4, micro_batch=bad
             )
 
-    def test_micro_batch_matches_full_batch_with_ell_and_vis_weight(self):
+    def test_micro_batch_with_lookahead_and_visible_tokens(self):
         conf, vae, mods, (x, u, eps, _) = joint("t8c8", b=4)
         hidden = draw_extrap_masks(4, 4, 8, torch.Generator().manual_seed(5))
-        ell = torch.tensor([0.0, 1.0, 2.5, 4.0])
-        params = [*vae.parameters(), *mods.parameters()]
-        results = []
-        for mb in (None, 2):
-            for p in params:
-                p.grad = None
-            out = joint_backward(
-                vae, mods, x, u, eps, hidden, heads=conf.model.head_count, times=4,
-                ell=ell, vis_weight=0.5, again=True, micro_batch=mb,
-            )  # fmt: skip
-            results.append(
-                (out, [None if p.grad is None else p.grad.clone() for p in params])
-            )
-        (o0, g0), (o1, g1) = results
-        for k in o0:
-            torch.testing.assert_close(o0[k], o1[k], rtol=1e-5, atol=1e-6)
-        for a, b in zip(g0, g1, strict=True):
-            assert (a is None) == (b is None)
-            if a is not None:
-                torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
+        _check_micro_batch(
+            vae,
+            mods,
+            x,
+            u,
+            eps,
+            hidden,
+            heads=conf.model.head_count,
+            ell=torch.tensor([0.0, 1.0, 2.5, 4.0]),
+            vis_weight=0.5,
+            again=True,
+        )
 
     def test_optimizer_decouples_vae_and_pa_lr(self):
         conf, vae, mods, _ = joint("t8c8", b=2)
@@ -1330,29 +1323,6 @@ class TestBetaAndScaling:
         for k in ("loss", "elbo", "pa", "nll", "kl"):
             assert torch.equal(o_def[k], o_one[k]), k
 
-    def test_joint_backward_micro_batch_matches_with_beta(self):
-        conf, vae, mods, (x, u, eps, _) = joint("t8c8", b=4)
-        hidden = draw_general_masks(4, 4, 8, torch.Generator().manual_seed(15))
-        params = [*vae.parameters(), *mods.parameters()]
-        results = []
-        for mb in (None, 2):
-            for p in params:
-                p.grad = None
-            out = joint_backward(
-                vae, mods, x, u, eps, hidden, heads=conf.model.head_count, times=4,
-                beta=2.5, micro_batch=mb,
-            )  # fmt: skip
-            results.append(
-                (out, [None if p.grad is None else p.grad.clone() for p in params])
-            )
-        (o0, g0), (o1, g1) = results
-        for k in o0:
-            torch.testing.assert_close(o0[k], o1[k], rtol=1e-5, atol=1e-6)
-        for a, b_g in zip(g0, g1, strict=True):
-            assert (a is None) == (b_g is None)
-            if a is not None and b_g is not None:
-                torch.testing.assert_close(a, b_g, rtol=1e-5, atol=1e-6)
-
     def test_val_rows_beta_scales_val_loss_only(self, tmp_path):
         root = tours_128(tmp_path / "d", n=24)
         conf = from_dict(small_conf())
@@ -1704,7 +1674,7 @@ class TestG2Arm:
         )
         assert all(torch.isfinite(g).all() for g in g_allmasked)
 
-    def test_joint_terms_and_micro_batch_g2_zero_x_target_vae_grad(self):
+    def test_g2_target_does_not_change_vae_gradients(self):
         conf = from_dict(small_conf())
         shape = tok_vae.SHAPES["t8c8"]
         vae = tok_vae.build(shape, seed=3, device="cpu", width=WIDTH).double()
@@ -1798,43 +1768,6 @@ class TestG2Arm:
         assert "tokens_target" not in o_legacy and "tokens_target" not in o_none
         assert torch.equal(o_legacy["loss"], o_none["loss"])
 
-        # 4. joint_backward micro_batch=2 matches full batch (b=4) for again in (False, True).
-        vae32 = tok_vae.build(shape, seed=3, device="cpu", width=WIDTH)
-        mods32 = build(
-            conf, seed=5, norm="hybrid", enc_width=PA_WIDTH, enc_blocks=2,
-            pred_width=64, pred_blocks=1,
-        )  # fmt: skip
-        x4 = stacks(4, 8, 128, seed=10)
-        xt4 = stacks(4, 8, 128, seed=11)
-        g4 = torch.Generator().manual_seed(21)
-        u4 = torch.rand(x4.shape, generator=g4)
-        eps4 = torch.randn(4, 4, g, g, shape.channels, generator=g4)
-        _, _, ell4, hid4, pmask4 = pa.draw_g2_masks(4, 4, 8, 8, g4)
-        params = [*vae32.parameters(), *mods32.parameters()]
-        for again in (False, True):
-            results = []
-            for mb in (None, 2):
-                for p in params:
-                    p.grad = None
-                out_jb = joint_backward(
-                    vae32, mods32, x4, u4, eps4, hid4, heads=heads, times=4,
-                    ell=ell4, pred_mask=pmask4, x_target=xt4, beta=2.0,
-                    again=again, micro_batch=mb,
-                )  # fmt: skip
-                results.append(
-                    (
-                        out_jb,
-                        [None if p.grad is None else p.grad.clone() for p in params],
-                    )
-                )
-            (o0, g0), (o1, g1) = results
-            for k in o0:
-                torch.testing.assert_close(o0[k], o1[k], rtol=1e-5, atol=1e-6)
-            for a, b_g in zip(g0, g1, strict=True):
-                assert (a is None) == (b_g is None)
-                if a is not None and b_g is not None:
-                    torch.testing.assert_close(a, b_g, rtol=1e-5, atol=1e-6)
-
     def test_draw_stack_pairs_boundaries_short_video_exclusion_and_shifts(
         self, tmp_path
     ):
@@ -1916,15 +1849,15 @@ class TestG2Arm:
                 draw_stack_pairs(units, bad)
 
     @pytest.mark.parametrize(
-        "pick_rows",
+        "pick_rows,again",
         [
-            [0, 1, 2, 0],  # chunk 0: 0 tubes, chunk 1: 1 tube
-            [0, 2, 2, 2],  # chunk 0: 1 tube, chunk 1: 2 tubes
-            [0, 1, 0, 1],  # chunk 0: 0 tubes, chunk 1: 0 tubes
+            ([0, 1, 2, 0], True),  # chunk 0: 0 tubes, chunk 1: 1 tube
+            ([0, 2, 2, 2], True),  # chunk 0: 1 tube, chunk 1: 2 tubes
+            ([0, 1, 0, 1], False),  # chunk 0: 0 tubes, chunk 1: 0 tubes
         ],
     )
     def test_joint_backward_g2_micro_batch_vis_weight_matches_full_batch_float64(
-        self, pick_rows
+        self, pick_rows, again
     ):
         conf = from_dict(small_conf())
         shape = tok_vae.SHAPES["t8c8"]
@@ -1959,38 +1892,21 @@ class TestG2Arm:
             if k == 2:
                 xt[row_i] = x[row_i]
 
-        params = [*vae.parameters(), *mods.parameters()]
-        results = []
-        for mb in (None, 2):
-            for p in params:
-                p.grad = None
-            out = joint_backward(
-                vae,
-                mods,
-                x,
-                u,
-                eps,
-                hid,
-                heads=heads,
-                times=4,
-                ell=ell,
-                vis_weight=0.5,
-                pred_mask=pmask,
-                x_target=xt,
-                beta=2.0,
-                again=True,
-                micro_batch=mb,
-            )
-            results.append(
-                (out, [None if p.grad is None else p.grad.clone() for p in params])
-            )
-        (o0, g0), (o1, g1) = results
-        for k in o0:
-            torch.testing.assert_close(o0[k], o1[k], rtol=1e-12, atol=1e-12)
-        for a, b_g in zip(g0, g1, strict=True):
-            assert (a is None) == (b_g is None)
-            if a is not None and b_g is not None:
-                torch.testing.assert_close(a, b_g, rtol=1e-12, atol=1e-12)
+        o0 = _check_micro_batch(
+            vae,
+            mods,
+            x,
+            u,
+            eps,
+            hid,
+            heads=heads,
+            ell=ell,
+            vis_weight=0.5,
+            pred_mask=pmask,
+            x_target=xt,
+            beta=2.0,
+            again=again,
+        )
 
         # Confirm vis_weight=0.5 actually changes pa loss when any tube row exists.
         if 2 in pick_rows:

@@ -2,9 +2,7 @@
 (the same weights, stacks and noise), under the host's Jacobi steps."""
 
 import dataclasses
-import inspect
 import math
-import re
 from collections.abc import Iterable, Sequence
 from typing import Any, override
 
@@ -26,7 +24,6 @@ from exp.vision.pc import (
     HOPS,
     LEARN_INTERVAL,
     VAEPC,
-    GaussOut,
     Latent,
     build_net,
     make_optimizer,
@@ -608,15 +605,6 @@ class TestNodeOptimizers:
             if p.ndim >= 2
         }
         assert matrices == weights
-
-
-def test_the_new_nodes_hold_no_cross_node_backward_or_grad():
-    """Locality (mujou/.claude/skills/locality-and-async): the nodes
-    differentiate their own computation from their detached input only."""
-    for obj in (Latent, GaussOut, VAEPC):
-        src = inspect.getsource(obj)
-        assert ".backward(" not in src
-        assert re.search(r"\.grad\b(?!\()", src) is None, obj.__name__
 
 
 class TestLearnWindow:

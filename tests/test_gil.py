@@ -78,3 +78,25 @@ def test_a_run_stays_free_threaded_until_torch_optim():
     assert got["gil_after_steps"] is False
     assert got["error"] is not None
     assert got["error"].startswith("torch.optim:")
+
+
+@pytest.mark.parametrize(
+    ("experiment", "overrides"),
+    [
+        ("vision", ["+experiment=v0/base", "optim=adamw"]),
+        ("saccade", ["+experiment=s3", "data.policy=fixation_saccade"]),
+    ],
+)
+def test_compose_preserves_free_threading(experiment, overrides):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"from exp.{experiment}.compose import compose\n"
+            "from exp.lib.provenance import assert_free_threaded\n"
+            f"compose({overrides!r})\nassert_free_threaded('compose')",
+        ],
+        cwd=ROOT,
+        check=True,
+        timeout=60,
+    )

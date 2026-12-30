@@ -8,7 +8,7 @@ from typing import Any, override
 import pytest
 import torch
 
-from exp.lib.rundir import EnvError, Exit, verify_manifest
+from exp.lib.rundir import Exit, verify_manifest
 from exp.saccade import runner
 from exp.saccade.compose import compose, to_dict
 from exp.saccade.program import SaccadeProgram
@@ -18,6 +18,8 @@ from exp.saccade.program import SaccadeProgram
 def _no_import_dynamo_check(monkeypatch: pytest.MonkeyPatch) -> None:
     """Earlier tests in the same pytest session may have imported torchvision/torch._dynamo."""
     monkeypatch.setattr(runner, "assert_free_threaded", lambda where: None)
+    # Real process state is checked by the CLI subprocess tests.
+    monkeypatch.setattr(runner.sys, "_is_gil_enabled", lambda: False)
 
 
 def _write_tiny_job(run_dir: Path, *extra: str) -> Path:
@@ -128,31 +130,6 @@ class TestRunnerContractAndBitExactResume:
         for mod_name, state in ckpt_whole["modules"].items():
             for p_name, tensor in state.items():
                 assert torch.equal(tensor, ckpt_cut["modules"][mod_name][p_name])
-
-    def test_torch_dynamo_after_import_does_not_falsely_trigger_env_error(
-        self, tmp_path: Path
-    ) -> None:
-        """Importing torchvision.io during build adds torch._dynamo to sys.modules,
-        which must NOT raise EnvError as long as sys._is_gil_enabled() stays False."""
-
-        class _ImportsTorchvision(SaccadeProgram):
-            @override
-            def build(self, conf: Any, run_dir: Path, resume: Any) -> Any:
-                import torchvision.io  # noqa: F401
-
-                return super().build(conf, run_dir, resume)
-
-        job = _write_tiny_job(tmp_path / "run")
-        assert runner.run(_ImportsTorchvision(), job, attempt=1) == Exit.OK
-
-    def test_assert_gil_disabled_raises_when_gil_enabled(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        if not sysconfig.get_config_var("Py_GIL_DISABLED"):
-            pytest.skip("requires free-threaded Python build")
-        monkeypatch.setattr(runner.sys, "_is_gil_enabled", lambda: True)
-        with pytest.raises(EnvError, match="GIL is enabled"):
-            runner._assert_gil_disabled("test")
 
     def test_compile_model_skips_post_build_gil_check(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

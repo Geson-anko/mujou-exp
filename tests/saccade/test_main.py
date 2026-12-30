@@ -26,23 +26,38 @@ def _clean_env() -> dict[str, str]:
 
 
 class TestSubprocessCLI:
-    @pytest.mark.parametrize("learner", ["bp", "pc-alm"])
+    @pytest.mark.parametrize(
+        ("learner", "device"),
+        [
+            ("bp", "cpu"),
+            ("pc-alm", "cpu"),
+            pytest.param("pc-alm", "cuda", marks=pytest.mark.cuda),
+        ],
+    )
     def test_local_run_executes_free_threaded_end_to_end(
-        self, tmp_path: Path, learner: str
+        self, tmp_path: Path, learner: str, device: str
     ) -> None:
         out = tmp_path / f"run_{learner}"
-        overrides = [*TINY, f"model.learner={learner}"]
+        overrides = [*TINY, f"model.learner={learner}", f"device={device}"]
+        env = _clean_env()
+        if device == "cuda":
+            env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         proc = subprocess.run(
             [
                 sys.executable,
-                "-m",
-                "exp.saccade.main",
+                "-c",
+                "import sys, sysconfig\n"
+                "from exp.saccade.main import main\n"
+                "rc = main()\n"
+                "if sysconfig.get_config_var('Py_GIL_DISABLED'):\n"
+                "    assert not sys._is_gil_enabled(), 'GIL enabled during run'\n"
+                "sys.exit(rc)",
                 "--out",
                 str(out),
                 *overrides,
             ],
             cwd=ROOT,
-            env=_clean_env(),
+            env=env,
             capture_output=True,
             text=True,
             timeout=180,
@@ -54,7 +69,7 @@ class TestSubprocessCLI:
             program="saccade",
             config=job["config"],
             snap=job["code"]["snap"],
-            res_class="cpu",
+            res_class="cpu" if device == "cpu" else "any_gpu",
             entry="exp.saccade.main",
         )
         assert job["group"] == group
@@ -91,8 +106,13 @@ class TestInProcessCLI:
     @pytest.fixture(autouse=True)
     def _no_gil_check(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(runner, "assert_free_threaded", lambda where: None)
+        # Real process state is checked by the CLI subprocess tests.
+        monkeypatch.setattr(runner.sys, "_is_gil_enabled", lambda: False)
 
-    def test_worker_job_flag_and_finished_idempotence(self, tmp_path: Path) -> None:
+    def test_worker_job_flag_and_finished_idempotence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
         src = tmp_path / "src"
         job = json.loads(main.local_job(TINY, src).read_text())
         run_dir = tmp_path / "runs" / "b" / job["run_id"]

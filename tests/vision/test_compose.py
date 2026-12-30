@@ -1,6 +1,3 @@
-import sys
-import sysconfig
-
 import pytest
 from hydra import initialize_config_module
 from hydra.errors import ConfigCompositionException
@@ -245,11 +242,3 @@ class TestRepeated:
     def test_after_hydra_was_left_initialized(self) -> None:
         initialize_config_module(config_module="exp.vision.conf", version_base="1.3")
         assert compose([BASE]).name == "v0/base"
-
-
-@pytest.mark.skipif(
-    not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="not a free-threaded build"
-)
-def test_gil_stays_disabled_after_compose() -> None:
-    compose([BASE, "optim=adamw"])
-    assert not sys._is_gil_enabled()
